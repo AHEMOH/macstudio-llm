@@ -3146,8 +3146,9 @@ ditto -x -k "$tmp/app.zip" "$HOME/Applications"
 xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
 cfg="$HOME/Library/Application Support/MeetingRecorder/config.json"
 mkdir -p "$(dirname "$cfg")"
-if [ -f "$cfg" ]; then plutil -replace server -string "$server" "$cfg"
-else printf '{\\n  "server" : "%%s"\\n}\\n' "$server" > "$cfg"; fi
+if ! { [ -f "$cfg" ] && plutil -replace server -string "$server" "$cfg" 2>/dev/null; }; then
+  printf '{\\n  "server" : "%%s"\\n}\\n' "$server" > "$cfg"
+fi
 open "$app"
 echo "Meeting Recorder installed: look for the microphone icon in the menu bar."
 echo "Allow 'Microphone' and 'System Audio Recording' when macOS asks (first Teams call or 'Start recording now')."
