@@ -295,20 +295,20 @@ async function translateBlock(items,speaker){
   const a=Math.min(...items.map(s=>s.i)),b=Math.max(...items.map(s=>s.i));
   toast={a,b,title:(speaker?speaker+' · ':'')+clock(items[0].wall)+'–'+clock(items[items.length-1].wall).slice(0,5)};
   showToast();
-  if(items.some(s=>!s.tr)){
+  if(items.some(s=>s.tr==null)){
     try{await api('/api/session/'+cur+'/translate',{from:a,to:b})}catch(e){$('#toastB').textContent='Translation failed: '+e.message;return}
     // poll faster than the page tick until this block is translated
     for(let k=0;k<40&&toast&&toast.a===a;k++){await new Promise(r=>setTimeout(r,1000));
-      try{const d=await api('/api/session/'+cur);lastD=d;showToast();if(d.segments.filter(s=>!s.draft&&s.i>=a&&s.i<=b).every(s=>s.tr))break}catch(_){}}
+      try{const d=await api('/api/session/'+cur);lastD=d;showToast();if(d.segments.filter(s=>!s.draft&&s.i>=a&&s.i<=b).every(s=>s.tr!=null))break}catch(_){}}
   }
 }
 function showToast(){
   if(!toast||toast.upload||!lastD)return;
   const items=lastD.segments.filter(s=>!s.draft&&s.i>=toast.a&&s.i<=toast.b);
-  const done=items.length&&items.every(s=>s.tr);
+  const done=items.length&&items.every(s=>s.tr!=null);
   $('#toastT').textContent=(LN[lastD.ai.translate]||lastD.ai.translate)+' · '+toast.title;
   const B=$('#toastB');B.className='tb'+(done?'':' wait');
-  B.textContent=done?items.map(s=>s.tr).join(' '):'Translating…';
+  B.textContent=done?items.map(s=>s.tr).filter(Boolean).join(' '):'Translating…';
   $('#toastC').hidden=!done;
   $('#toast').hidden=false;
   placeToast();
@@ -333,7 +333,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')hideToast()});
 
 /* --- right: options + summary --- */
 function renderOptions(d){
-  const fin=d.segments.filter(s=>!s.draft),untr=fin.filter(s=>!s.tr).length;
+  const fin=d.segments.filter(s=>!s.draft),untr=new Set(fin.filter(s=>s.tr==null).map(s=>s.i)).size;
   const k=JSON.stringify([d.meta,d.files,d.ai.translating,untr]);if(keys.o===k)return;keys.o=k;
   const o=$('#opt');o.textContent='';
   const dl=el('div','opt');dl.append(el('span','lbl','Downloads'));

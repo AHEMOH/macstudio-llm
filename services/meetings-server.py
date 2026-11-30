@@ -357,7 +357,8 @@ class Transient(Exception):
 def stt(path, lang, timeout):
     """POST the file to the speech server (OpenAI shape) → [{start,end,text}]."""
     boundary = uuid.uuid4().hex
-    fields = [("model", "whisper-1"), ("response_format", "verbose_json")]
+    fields = [("model", "whisper-1"), ("response_format", "verbose_json"),
+              ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment")]
     if lang and lang != "auto":
         fields.append(("language", lang))
     body = bytearray()
@@ -384,11 +385,26 @@ def stt(path, lang, timeout):
     for s in d.get("segments") or []:
         t = clean(s.get("text", ""))
         if t:
-            segs.append({"start": float(s.get("start") or 0), "end": float(s.get("end") or 0), "text": t})
+            segs.append({"start": float(s.get("start") or 0), "end": float(s.get("end") or 0), "text": t, "words": []})
     if not segs:
         t = clean(d.get("text", ""))
         if t:
-            segs.append({"start": 0.0, "end": float(d.get("duration") or 0), "text": t})
+            segs.append({"start": 0.0, "end": float(d.get("duration") or 0), "text": t, "words": []})
+    # word timings → the segment they start in (used to split a line where the speaker changes)
+    k = 0
+    for w in d.get("words") or []:
+        try:
+            ws, we, wt = float(w["start"]), float(w["end"]), str(w["word"]).strip()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not wt or not segs:
+            continue
+        while k < len(segs) - 1 and ws >= segs[k + 1]["start"] - 0.01:
+            k += 1
+        segs[k]["words"].append([ws, we, wt])
+    for s in segs:   # only keep word lists that really spell the segment
+        if len(s["words"]) != len(s["text"].split()):
+            s["words"] = []
     return segs
 
 
@@ -556,7 +572,8 @@ def stt_entries(meta, audio, off0, block, rev, lang, timeout):
     """Transcribe audio that starts at audio-second off0 as refined lines (not yet numbered)."""
     return [{"session": meta["id"], "kind": "refined", "block": block, "rev": rev,
              "wall": round(audio_to_wall(meta, off0 + s["start"]), 2),
-             "start": round(off0 + s["start"], 2), "end": round(off0 + s["end"], 2), "text": s["text"]}
+             "start": round(off0 + s["start"], 2), "end": round(off0 + s["end"], 2), "text": s["text"],
+             "w": [[round(off0 + a, 2), round(off0 + b, 2), t] for a, b, t in s["words"]]}
             for s in stt(audio, lang, timeout)]
 
 
@@ -843,18 +860,32 @@ def parse_json_reply(raw):
     s = t[a:b + 1]
     try:
         return json.loads(s)
+    except ValueError as e:
+        first = e
+    s = re.sub(r",\s*([}\]])", r"\1", s)                                    # trailing commas
+    s = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', s)  # unquoted keys
+    try:
+        return json.loads(s, strict=False)
     except ValueError:
-        return json.loads(re.sub(r",\s*([}\]])", r"\1", s), strict=False)
+        pos = getattr(first, "pos", 0) or 0
+        raise ValueError("%s — near: %r" % (first, t[a:b + 1][max(0, pos - 60):pos + 60]))
 
 
 def llm(messages, max_tokens, temperature, timeout=900, tag="AI"):
-    """→ (parsed JSON object, raw reply text). One retry (more room, cooler) when the reply
-    is cut off or not valid JSON — the identical prompt keeps the retry cache-friendly."""
+    """→ (parsed JSON object, raw reply text). One retry when the reply is cut off (more
+    room) or not valid JSON (the bad reply + a short correction request are appended, so
+    the prompt prefix — and with it the KV/SSD cache — stays the same)."""
     try:
         return llm_once(messages, max_tokens, temperature, timeout, tag)
     except ValueError as e:
         log("%s: %s — retrying once" % (tag, e))
-        return llm_once(messages, int(max_tokens * 1.5), min(temperature, 0.1), timeout, tag + " (retry)")
+        bad = getattr(e, "raw", None)
+        retry = list(messages)
+        if bad:
+            retry += [{"role": "assistant", "content": bad},
+                      {"role": "user", "content": "That reply was not valid JSON (%s). Answer again with the "
+                                                  "complete reply as valid JSON only." % str(e).split(" — near")[0]}]
+        return llm_once(retry, int(max_tokens * 1.5), min(temperature, 0.1), timeout, tag + " (retry)")
 
 
 def llm_once(messages, max_tokens, temperature, timeout, tag):
@@ -882,7 +913,11 @@ def llm_once(messages, max_tokens, temperature, timeout, tag):
         u.get("completion_tokens")))
     if choice.get("finish_reason") == "length":
         raise ValueError("reply cut off at max_tokens=%d" % max_tokens)
-    return parse_json_reply(raw), raw
+    try:
+        return parse_json_reply(raw), raw
+    except ValueError as e:
+        e.raw = raw
+        raise
 
 
 def notes_block(notes):
@@ -1246,6 +1281,67 @@ def srt_time(t):
     return "%02d:%02d:%02d,%03d" % (ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000)
 
 
+SENT_END_RE = re.compile(r"[.?!…][\"')\]]*$")
+
+
+def _map_index(ops, k, n):
+    """Position in the corrected word list that corresponds to original word k."""
+    for tag, i1, i2, j1, j2 in ops:
+        if i1 <= k < i2:
+            return j1 + (k - i1) if tag == "equal" else j1
+    return n
+
+
+def split_entry(e, turns, fixed, tr):
+    """A refined line spoken by more than one person (Parakeet does not cut at speaker
+    changes): split it at sentence borders where the diarization changes speaker, using
+    the stt's word timestamps. The AI-corrected text is cut at the matching word via a
+    word alignment; a translation is cut per sentence when the sentence counts match.
+    Returns None when the line stays whole."""
+    words = e.get("w")
+    if not words or len(words) < 4 or not turns:
+        return None
+    sents, cur = [], []
+    for k, w in enumerate(words):
+        cur.append(k)
+        if SENT_END_RE.search(w[2]):
+            sents.append(cur)
+            cur = []
+    if cur:
+        sents.append(cur)
+    if len(sents) < 2:
+        return None
+    groups = []   # [label, word indices, sentence indices]
+    for si, s in enumerate(sents):
+        lbl = speaker_for(turns, words[s[0]][0], words[s[-1]][1])
+        if groups and (lbl is None or groups[-1][0] == lbl):
+            groups[-1][1].extend(s)
+            groups[-1][2].append(si)
+        else:
+            groups.append([lbl, list(s), [si]])
+    if len(groups) < 2:
+        return None
+    orig = [w[2] for w in words]
+    fx = fixed.split() if fixed else orig
+    ops = difflib.SequenceMatcher(None, [norm_word(x) for x in orig], [norm_word(x) for x in fx],
+                                  autojunk=False).get_opcodes()
+    tr_sents = re.split(r"(?<=[.?!…])\s+", tr.strip()) if tr else []
+    pieces = []
+    for g, (lbl, idx, sidx) in enumerate(groups):
+        a, b = idx[0], idx[-1] + 1
+        ja = 0 if g == 0 else _map_index(ops, a, len(fx))
+        jb = len(fx) if g == len(groups) - 1 else _map_index(ops, b, len(fx))
+        if tr is None:
+            ptr = None
+        elif len(tr_sents) == len(sents):
+            ptr = " ".join(tr_sents[i] for i in sidx)
+        else:
+            ptr = tr if g == 0 else ""   # cannot cut it: whole translation on the first piece
+        pieces.append({"start": words[a][0], "end": words[b - 1][1], "orig": " ".join(orig[a:b]),
+                       "text": " ".join(fx[ja:jb]) or " ".join(orig[a:b]), "label": lbl, "tr": ptr})
+    return pieces
+
+
 def session_segments(meta):
     d = sdir(meta["id"])
     turns, _c = load_turns(d)
@@ -1253,22 +1349,34 @@ def session_segments(meta):
     ai = ai_map(d)
     trs = tr_map(d)
     out = []
+
+    def add(e, start, end, orig, text, tr, topic, lbl):
+        parts = None
+        if text != orig:
+            parts = diff_parts(orig, text)
+            if all(p[1] is None for p in parts):
+                parts = None
+        out.append({"i": e["i"], "wall": round(audio_to_wall(meta, start), 2) if start != e["start"] else e["wall"],
+                    "start": start, "end": end, "text": text, "parts": parts, "tr": tr, "topic": topic,
+                    "draft": e["draft"], "label": lbl, "speaker": display_name(names, lbl),
+                    "speaker_plain": display_name(names, lbl, False),
+                    "auto": bool(lbl and names.get(lbl, {}).get("auto"))})
+
     for e in merged_entries(meta):
-        lbl = speaker_for(turns, e["start"], e["end"])
         a = None if e["draft"] else ai.get(e["i"])
-        text, parts, tr, topic = e["text"], None, None, None
+        tr, topic, fixed = None, None, None
         if a:
-            tr = trs.get(e["i"]) or a.get("tr") or None
+            tr = trs.get(e["i"]) or a.get("tr")
             topic = a.get("topic") or None
             if a.get("fixed") and not a.get("rejected"):
-                text = a["fixed"]
-                parts = diff_parts(e["text"], text)
-                if all(p[1] is None for p in parts):
-                    parts = None
-        out.append({"i": e["i"], "wall": e["wall"], "start": e["start"], "end": e["end"], "text": text,
-                    "parts": parts, "tr": tr, "topic": topic, "draft": e["draft"], "label": lbl,
-                    "speaker": display_name(names, lbl), "speaker_plain": display_name(names, lbl, False),
-                    "auto": bool(lbl and names.get(lbl, {}).get("auto"))})
+                fixed = a["fixed"]
+        pieces = None if e["draft"] else split_entry(e, turns, fixed, tr)
+        if pieces:
+            for p in pieces:
+                add(e, p["start"], p["end"], p["orig"], p["text"], p["tr"], topic, p["label"])
+        else:
+            add(e, e["start"], e["end"], e["text"], fixed or e["text"], tr, topic,
+                speaker_for(turns, e["start"], e["end"]))
     return out
 
 
