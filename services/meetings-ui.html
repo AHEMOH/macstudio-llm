@@ -222,6 +222,7 @@ async function list(){
   const up=el('a','next');up.href='#';up.append(el('div','d','⇪ Upload recording'),el('div','m','iPhone memo, m4a, mp3, wav, …'));
   up.onclick=e=>{e.preventDefault();$('#file').click()};nav.append(up);
   const ak=el('a','next'+(cur==='ask'?' on':''));ak.href='#ask';ak.append(el('div','d','✦ Ask all meetings'),el('div','m','questions across every meeting'));nav.append(ak);
+  const dl=el('a','next'+(cur==='apps'?' on':''));dl.href='#apps';dl.append(el('div','d','⬇ Recorder apps'),el('div','m','record Teams calls on a PC or Mac'));nav.append(dl);
   if(!ss.length)nav.append(el('div','empty','No meetings yet'));
   for(const s of ss){
     const a=el('a');a.href='#'+s.id;if(s.id===cur)a.className='on';
@@ -736,8 +737,32 @@ async function indexStatus(){
   b.onclick=async()=>{if(!confirm('Rebuild the search index of all meetings? It runs in the background.'))return;b.disabled=true;await api('/api/reindex',{});keys.ix=''};
   m.append(b);
 }
+async function buildApps(){
+  const v=$('#view');keys={};hideToast();built='apps';
+  let files=[];try{files=await api('/api/downloads')}catch(_){}
+  const size=n=>(n/1048576).toFixed(1)+' MB',date=t=>day(t)+', '+hm(t);
+  const win=files.find(f=>f.kind==='windows'),mac=files.find(f=>f.kind==='mac');
+  const cmd='curl -fsSL '+location.origin+'/download/install-mac.sh | bash';
+  v.innerHTML='<div class="pane" style="padding:12px 22px 40px;max-width:760px"><h2>⬇ Recorder apps</h2>'+
+    '<div class="sub">Small tray / menu bar apps that record Teams calls on another computer — the call audio and your microphone — and send them here. Recording starts and stops with the call by itself.</div>'+
+    '<h3>Windows</h3><div id="dlwin"></div>'+
+    '<h3>Mac (macOS 14.4 or newer)</h3><div id="dlmac"></div></div>';
+  const w=$('#dlwin'),m=$('#dlmac');
+  if(win){const a=el('a',null,'Download '+win.name);a.href='/download/'+encodeURIComponent(win.name);
+    w.append(a,el('div','meta',size(win.size)+' · built '+date(win.mtime)),
+      el('p','sub','Run it, keep the server address, finish. If Windows SmartScreen warns: "More info" → "Run anyway" (the installer is not code-signed). The app sits in the tray next to the clock.'))}
+  else w.append(el('div','empty','Not built yet.'));
+  if(mac){const p=el('p','sub','Open Terminal on the Mac and paste this line (installs into ~/Applications and starts it):');
+    const c=el('pre',null,cmd);c.style.cssText='white-space:pre-wrap;padding:8px 10px;border-radius:6px;background:var(--bg2,#8881);user-select:all';
+    const b=el('button',null,'Copy');b.onclick=()=>{copyText(cmd);b.textContent='Copied'};
+    const a=el('a',null,'or download the app as zip');a.href='/download/'+encodeURIComponent(mac.name);
+    m.append(p,c,b,el('div','meta',size(mac.size)+' · built '+date(mac.mtime)),
+      el('p','sub','On the first call macOS asks twice: allow "Microphone" and "System Audio Recording". The app is the microphone icon in the menu bar; there you can switch on "Open at login". A downloaded zip is blocked by Gatekeeper (not notarized) — use the Terminal line, or right-click the app → Open.'),a)}
+  else m.append(el('div','empty','Not built yet.'));
+}
 async function view(){
   const v=$('#view');
+  if(cur==='apps'){if(built!=='apps')await buildApps();return}
   if(cur==='ask'){if(built!=='ask')buildAsk();indexStatus();return}
   if(cur==='next'){if(built!=='next'){build('next');const n=await api('/api/next');setNotes(n.memo,n.agenda)}return}
   if(!cur){built=null;v.innerHTML='<div class="pane"><div class="empty">Meetings appear here as soon as someone speaks.</div></div>';return}

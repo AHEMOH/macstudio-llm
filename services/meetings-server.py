@@ -3110,6 +3110,50 @@ def recover():
 UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meetings-ui.html")
 
 
+# Recorder apps for other computers (clients/windows, clients/macos), copied here after a build.
+DOWNLOADS = os.path.join(DATA, "downloads")
+DOWNLOAD_RE = re.compile(r"^MeetingRecorder[A-Za-z0-9._-]*\.(exe|zip)$")
+HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}(:\d{1,5})?$")
+
+
+def list_downloads():
+    out = []
+    for name in sorted(os.listdir(DOWNLOADS) if os.path.isdir(DOWNLOADS) else []):
+        path = os.path.join(DOWNLOADS, name)
+        if DOWNLOAD_RE.match(name) and os.path.isfile(path):
+            out.append({"name": name, "size": os.path.getsize(path), "mtime": os.path.getmtime(path),
+                        "kind": "windows" if name.endswith(".exe") else "mac"})
+    return out
+
+
+def mac_install_script(host):
+    """One-line install for a Mac: curl … | bash. curl sets no quarantine flag, so the ad-hoc
+    signed app opens without the Gatekeeper 'unidentified developer' block."""
+    host = host if host and HOST_RE.match(host) else "mac.home.arpa:%d" % PORT
+    server = "http://" + host
+    return ("""#!/bin/bash
+# Meeting Recorder for macOS — installs into ~/Applications and starts it.
+set -euo pipefail
+server="%s"
+app="$HOME/Applications/Meeting Recorder.app"
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+echo "downloading from $server ..."
+curl -fsSL "$server/download/MeetingRecorder-mac.zip" -o "$tmp/app.zip"
+pkill -x MeetingRecorder 2>/dev/null && sleep 1 || true
+mkdir -p "$HOME/Applications"
+rm -rf "$app"
+ditto -x -k "$tmp/app.zip" "$HOME/Applications"
+xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
+cfg="$HOME/Library/Application Support/MeetingRecorder/config.json"
+mkdir -p "$(dirname "$cfg")"
+if [ -f "$cfg" ]; then plutil -replace server -string "$server" "$cfg"
+else printf '{\\n  "server" : "%%s"\\n}\\n' "$server" > "$cfg"; fi
+open "$app"
+echo "Meeting Recorder installed: look for the microphone icon in the menu bar."
+echo "Allow 'Microphone' and 'System Audio Recording' when macOS asks (first Teams call or 'Start recording now')."
+""" % server)
+
+
 def page():
     try:
         with open(UI_FILE, "rb") as f:
@@ -3185,6 +3229,13 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send(400, {"error": "start and end (seconds) required"})
                 data = clip_wav(m.group(1), a, b)
                 return self.send(200, data, "audio/wav") if data else self.send(404, {"error": "no audio"})
+            if p == "/api/downloads":
+                return self.send(200, list_downloads())
+            if p == "/download/install-mac.sh":
+                return self.send(200, mac_install_script(self.headers.get("Host")), "text/plain; charset=utf-8")
+            m = re.match(r"^/download/([A-Za-z0-9][A-Za-z0-9._-]{0,80})$", p)
+            if m and DOWNLOAD_RE.match(m.group(1)):
+                return self.download(m.group(1))
             m = re.match(r"^/files/([0-9_-]+)/([a-z.]+)$", p)
             if m and SID_RE.match(m.group(1)) and m.group(2) in FILES:
                 return self.file(m.group(1), m.group(2))
@@ -3533,6 +3584,19 @@ class Handler(BaseHTTPRequestHandler):
                                "lines_busy": bool(ai_busy(sid, "lines")),
                                "translating": [list(r) for r in ai_busy(sid, "translate")],
                                "reblocking": [[a, b] for s_, a, b in list(REBLOCK_PENDING) if s_ == sid]}})
+
+    def download(self, name):
+        path = os.path.join(DOWNLOADS, name)
+        if not os.path.isfile(path):
+            return self.send(404, {"error": "not found"})
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip" if name.endswith(".zip") else "application/octet-stream")
+        self.send_header("Content-Length", str(os.path.getsize(path)))
+        self.send_header("Content-Disposition", 'attachment; filename="%s"' % name)
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, 1 << 16)
 
     def file(self, sid, name):
         path = os.path.join(sdir(sid), name)

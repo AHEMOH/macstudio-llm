@@ -444,7 +444,40 @@ the recording half (`com.local.meetings.capture`) runs in the auto-login session
 | `POST /api/upload` (raw body, headers `X-Requested-With: meetings`, `X-Filename`, optional `X-File-Date` ms, `X-Language`) | import a recording → `{"id": …}` |
 | `GET /api/live?since=<i>` | new live lines of all meetings after index `i` (`kind`: `draft` or `refined`; a `refined` line's `block` = the chunk range whose drafts it replaces) |
 | `GET /files/<id>/transcript.txt` · `transcript.<lang>.txt` · `.srt` · `summary.md` · `audio.flac` | downloads |
-| `POST /api/pause` `{"paused":true}` · `/api/language` `{"language":"de"}` · `/api/end` | controls (JSON body required) |
+| `POST /api/pause` `{"paused":true}` · `/api/language` `{"language":"de"}` · `/api/end` `{"session":"<id>"}` | controls (JSON body required) |
+| `POST /api/ingest?source=<name>&start=<ms>` (WAV 16-bit 16 kHz, 1 or 2 channels: left = mic, right = call; header `X-Requested-With: meetings`) · `POST /api/ingest/end?source=<name>` | audio from a capture app; one meeting stream per source |
+| `GET /api/downloads` · `GET /download/<file>` · `GET /download/install-mac.sh` | recorder apps (from `MEETINGS_DATA_DIR/downloads`) |
+
+### Recording Teams calls on a PC or Mac (capture apps)
+
+A tray app (Windows) / menu bar app (macOS 14.4+) records **the call audio and your own
+microphone** while Teams is in a call — it starts when Teams opens the microphone and stops
+~8 s after the call — and sends 10-s chunks to `/api/ingest` (kept on disk while the Mac
+is unreachable). No USB mic needed. Each computer is its own source (its host name), so a
+call and a room meeting can run at the same time. "Me" = the speaker who is loudest on the
+mic channel — someone else in the room still gets their own speaker label.
+
+The page's **⬇ Recorder apps** view offers both:
+
+- **Windows:** `MeetingRecorder-Setup-<version>.exe` — per user, no admin rights; asks for
+  the server address; settings in `%APPDATA%\MeetingRecorder\config.json`, log in
+  `%LOCALAPPDATA%\MeetingRecorder\log.txt`.
+- **Mac:** in Terminal: `curl -fsSL http://mac.home.arpa:8765/download/install-mac.sh | bash`
+  (installs `~/Applications/Meeting Recorder.app` — curl sets no quarantine flag, so the
+  ad-hoc signed app opens without Gatekeeper's block). On the first recording macOS asks
+  for **Microphone** and **System Audio Recording** — allow both. Settings in
+  `~/Library/Application Support/MeetingRecorder/config.json`, log next to it. A new build
+  has a new ad-hoc signature, so macOS may ask again after an update.
+
+**Build and publish** (both are built from `clients/`, then copied into the download dir):
+
+```bash
+# Mac app — on the Mac Studio (Command Line Tools are enough):
+cd ~/macstudio-llm && git pull && bash clients/macos/build.sh /Users/Shared/meetings/downloads
+# Windows installer — on a Windows PC with .NET 9 SDK + Inno Setup 6, then copy it over:
+powershell -File clients\windows\build-installer.ps1
+scp clients\windows\dist\MeetingRecorder-Setup-*.exe mac@mac.home.arpa:/Users/Shared/meetings/downloads/
+```
 
 **Vector index:** every meeting is cut into ~1-minute passages, embedded with the gateway's
 `embed` alias and stored with the model id (`vectors.json` per meeting). Only changed
