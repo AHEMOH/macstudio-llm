@@ -114,6 +114,7 @@ SUMMARY_MIN = max(1, env_int("MEETINGS_SUMMARY_MIN", 5))
 AI_BATCH = 10
 
 SPOOL = os.path.join(DATA, "spool")
+INGEST = os.path.join(DATA, "ingest")   # chunks from capture apps (Teams calls on a PC/Mac), one dir per source
 FAILED = os.path.join(SPOOL, "failed")
 SESSIONS = os.path.join(DATA, "sessions")
 RUN = os.path.join(DATA, "run")
@@ -152,16 +153,54 @@ AI_PENDING = set()
 
 
 class S:
-    session = None      # meta dict of the open meeting
-    end_cutoff = None   # epoch: chunks that started before this still belong to it
-    end_reason = ""
     last_error = ""
     ai_error = ""
     stt_retry_at = 0.0
     live_i = 0
-    capture_prev = ""
-    last_summary_enq = 0.0
-    summary_mark = {}
+
+
+class Stream:
+    """One live meeting stream. 'room' = the USB microphone on this Mac (capture agent →
+    SPOOL); any other name = a capture app on a computer (e.g. Teams calls on a PC or
+    MacBook → INGEST/<name>). Each stream has its own open meeting; streams that record
+    at the same time stay separate meetings."""
+
+    def __init__(self, name, spool):
+        self.name, self.spool = name, spool
+        self.session = None       # meta dict of the open meeting
+        self.end_cutoff = None    # epoch: chunks that started before this still belong to it
+        self.end_reason = ""
+        self.capture_prev = ""    # room: last capture-agent state
+        self.last_seen = 0.0      # capture apps: last chunk received
+        self.last_summary_enq = 0.0
+        self.summary_mark = 0
+
+
+STREAMS = {}
+STREAM_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+
+
+def get_stream(name):
+    with LOCK:
+        st = STREAMS.get(name)
+        if not st:
+            spool = SPOOL if name == "room" else os.path.join(INGEST, name)
+            os.makedirs(spool, exist_ok=True)
+            st = STREAMS[name] = Stream(name, spool)
+        return st
+
+
+def live_sessions():
+    with LOCK:
+        return [st.session for st in STREAMS.values() if st.session]
+
+
+def stream_of(sid):
+    with LOCK:
+        for st in STREAMS.values():
+            if st.session and st.session["id"] == sid:
+                return st
+    return None
 
 
 def log(*a):
@@ -229,19 +268,21 @@ def save_meta(meta):
 
 
 def load_meta(sid):
-    """The open meeting from memory (a copy), any other from disk."""
+    """An open meeting from memory (a copy), any other from disk."""
     with LOCK:
-        if S.session and S.session["id"] == sid:
-            return json.loads(json.dumps(S.session))
+        for st in STREAMS.values():
+            if st.session and st.session["id"] == sid:
+                return json.loads(json.dumps(st.session))
     return read_json(os.path.join(sdir(sid), "meta.json"))
 
 
 def update_meta(sid, **kv):
-    """Set fields on a meeting's meta — the open meeting in memory, any other on disk."""
+    """Set fields on a meeting's meta — an open meeting in memory, any other on disk."""
     with LOCK:
-        if S.session and S.session["id"] == sid:
-            S.session.update(kv)
-            save_meta(S.session)
+        st = stream_of(sid)
+        if st:
+            st.session.update(kv)
+            save_meta(st.session)
             return
         meta = read_json(os.path.join(sdir(sid), "meta.json"))
         if meta:
@@ -278,9 +319,9 @@ def set_language(lang):
     st["language"] = lang
     write_json(STATE_FILE, st)
     with LOCK:
-        if S.session:
-            S.session["language"] = lang
-            save_meta(S.session)
+        for sess in live_sessions():
+            sess["language"] = lang
+            save_meta(sess)
 
 
 def is_paused():
@@ -360,6 +401,75 @@ def concat_wav(files, out):
         if w_out is not None:
             w_out.close()
     return w_out is not None
+
+
+def _dbfs(x, step=4):
+    acc, cnt = 0, 0
+    for i in range(0, len(x), step):
+        v = x[i]
+        acc += v * v
+        cnt += 1
+    rms = math.sqrt(acc / cnt) if cnt else 0.0
+    return 20 * math.log10(rms / 32768.0) if rms > 0 else -120.0
+
+
+def mix_chunk(frames, ch, rate):
+    """Capture-app chunk → (16 kHz mono s16 bytes, loudness profile or None). Stereo =
+    left: the user's microphone, right: the call audio. Per 100 ms the microphone is ducked
+    while the call audio dominates (the mic then mostly carries the loudspeaker's echo)."""
+    a = array.array("h")
+    a.frombytes(frames[: len(frames) - len(frames) % (2 * ch)])
+    mic, call = (a[0::2], a[1::2]) if ch == 2 else (a, None)
+
+    def to16k(x):
+        if x is None or rate == 16000:
+            return x
+        n, step = int(len(x) * 16000 / rate), rate / 16000.0
+        out = array.array("h", bytes(2 * n))
+        last = len(x) - 1
+        for i in range(n):
+            p = i * step
+            j = int(p)
+            out[i] = x[j] if j >= last else int(x[j] + (x[j + 1] - x[j]) * (p - j))
+        return out
+
+    mic, call = to16k(mic), to16k(call)
+    if call is None:
+        return mic.tobytes(), None
+    n = min(len(mic), len(call))
+    out = array.array("h", bytes(2 * n))
+    pm, pc, F = [], [], 1600
+    for f0 in range(0, n, F):
+        m, c = mic[f0:min(f0 + F, n)], call[f0:min(f0 + F, n)]
+        md, cd = _dbfs(m), _dbfs(c)
+        pm.append(round(md, 1))
+        pc.append(round(cd, 1))
+        g = 0.2 if (cd > -50 and cd >= md - 3) else 1.0
+        for i in range(len(m)):
+            v = c[i] + int(m[i] * g)
+            out[f0 + i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+    return out.tobytes(), {"mic": pm, "call": pc, "frame": 0.1}
+
+
+def load_me(d):
+    """Loudness profiles of a capture-app meeting: [(audio offset, mic dB list, call dB list)]."""
+    return sorted((r.get("off", 0.0), r.get("mic") or [], r.get("call") or [])
+                  for r in read_jsonl(os.path.join(d, "me.jsonl")))
+
+
+def is_me(me, a, b):
+    """True if the user's own microphone clearly dominates [a, b] (audio seconds)."""
+    voiced = mine = 0
+    for off, mic, call in me:
+        if off > b or off + len(mic) * 0.1 < a:
+            continue
+        for k in range(max(0, int((a - off) / 0.1)), min(len(mic), int((b - off) / 0.1) + 1)):
+            m, c = mic[k], call[k] if k < len(call) else -120.0
+            if max(m, c) > -48:
+                voiced += 1
+                if m > c + 6:
+                    mine += 1
+    return voiced >= 3 and mine >= 0.6 * voiced
 
 
 def clean(text):
@@ -466,25 +576,28 @@ def chunk_epoch(stamp):
     return time.mktime(time.strptime(stamp, "%Y%m%d-%H%M%S"))
 
 
-def spool_chunks():
+def spool_chunks(st):
     out = []
     try:
-        names = sorted(os.listdir(SPOOL))
+        names = sorted(os.listdir(st.spool))
     except OSError:
         return out
     for n in names:
         m = CHUNK_RE.match(n)
         if m:
-            out.append((chunk_epoch(m.group(1)), n, os.path.join(SPOOL, n)))
+            out.append((chunk_epoch(m.group(1)), n, os.path.join(st.spool, n)))
     return out
 
 
-def ready_chunks():
-    """Chunks ffmpeg has finished writing. While the capture agent records, the
-    newest file is the one being written — never touch it then. Otherwise a
-    file counts as finished once it has not changed for 10 s."""
+def ready_chunks(st):
+    """Chunks that are complete. Capture apps upload whole chunks (written atomically),
+    so all of theirs are ready. Room: while the capture agent records, the newest file is
+    the one ffmpeg is writing — never touch it then; otherwise a file counts as finished
+    once it has not changed for 10 s."""
     now, out = time.time(), []
-    chunks = spool_chunks()
+    chunks = spool_chunks(st)
+    if st.name != "room":
+        return chunks
     recording = capture_status()["state"] == "recording"
     for k, (ep, n, p) in enumerate(chunks):
         if recording and k == len(chunks) - 1:
@@ -502,7 +615,7 @@ def first_words(text, n=12):
     return " ".join(w[:n]) + (" …" if len(w) > n else "")
 
 
-def new_session(epoch, lang):
+def new_session(epoch, lang, st):
     sid = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(epoch))
     while os.path.exists(sdir(sid)):
         epoch += 1
@@ -514,19 +627,19 @@ def new_session(epoch, lang):
         write_json(NEXT, {"memo": "", "agenda": ""})
     meta = {"id": sid, "started": epoch, "ended": None, "last_speech": epoch, "audio_sec": 0.0,
             "language": lang, "status": "live", "final": False, "first_words": "", "chunks": [],
-            "refined_upto": 0, "text_rev": 0}
-    S.session = meta
+            "refined_upto": 0, "text_rev": 0, "stream": st.name}
+    st.session = meta
     save_meta(meta)
-    log("meeting %s started" % sid)
+    log("meeting %s started (%s)" % (sid, st.name))
     return meta
 
 
-def end_session(reason):
-    """Close the open meeting (caller holds LOCK) and finalize it in the background."""
-    sess = S.session
+def end_session(reason, st):
+    """Close the stream's open meeting (caller holds LOCK) and finalize it in the background."""
+    sess = st.session
     if not sess:
         return
-    S.session = None
+    st.session = None
     sess["status"] = "finalizing"
     sess["ended"] = sess["last_speech"]
     sess["end_reason"] = reason
@@ -535,13 +648,13 @@ def end_session(reason):
     threading.Thread(target=finalize, args=(sess["id"],), daemon=True).start()
 
 
-def request_end(reason):
+def request_end(reason, st):
     with LOCK:
-        if not S.session:
-            return False
-        if S.end_cutoff is None:
-            S.end_cutoff, S.end_reason = time.time(), reason
-        if capture_status()["state"] == "recording":
+        if not st.session and not spool_chunks(st):
+            return False   # nothing open and nothing waiting (a capture app's chunks may still be queued)
+        if st.end_cutoff is None:
+            st.end_cutoff, st.end_reason = time.time(), reason
+        if st.name == "room" and capture_status()["state"] == "recording":
             open(os.path.join(RUN, "rotate"), "w").close()   # close the chunk being recorded
         return True
 
@@ -556,17 +669,21 @@ def write_entries(sid, entries):
         append_jsonl(LIVE, entries)
 
 
-def add_speech(epoch, name, path, secs, segs, lang):
+def add_speech(epoch, name, path, secs, segs, lang, st):
     with LOCK:
-        sess = S.session
+        sess = st.session
         if sess and epoch - sess["last_speech"] > GAP_SEC:
-            end_session("silence")
+            end_session("silence", st)
             sess = None
         if sess is None:
-            sess = new_session(epoch, lang)
+            sess = new_session(epoch, lang, st)
         d = sdir(sess["id"])
         os.replace(path, os.path.join(d, "chunks", name))
         off = sess["audio_sec"]
+        prof = read_json(path + ".me.json", None)   # capture apps: mic vs. call loudness per 100 ms
+        if prof:
+            append_jsonl(os.path.join(d, "me.jsonl"), [dict(prof, off=round(off, 3))])
+            os.remove(path + ".me.json")
         cidx = len(sess["chunks"])
         tail = max(0.0, secs - max(s["end"] for s in segs))   # trailing silence → block border
         sess["chunks"].append({"file": name, "wall": epoch, "off": round(off, 3), "dur": round(secs, 3),
@@ -582,11 +699,17 @@ def add_speech(epoch, name, path, secs, segs, lang):
         save_meta(sess)
 
 
-def process_chunk(epoch, name, path):
+def drop_chunk(path):
+    for p in (path, path + ".me.json"):
+        if os.path.exists(p):
+            os.remove(p)
+
+
+def process_chunk(epoch, name, path, st):
     """Returns False when the STT is unreachable (stop and retry later)."""
     secs, dbfs = wav_info(path)
     if secs < 0.5 or dbfs < MIN_DBFS:
-        os.remove(path)
+        drop_chunk(path)
         return True
     lang = get_language()
     try:
@@ -598,14 +721,15 @@ def process_chunk(epoch, name, path):
     except ValueError as e:
         os.makedirs(FAILED, exist_ok=True)
         os.replace(path, os.path.join(FAILED, name))
+        drop_chunk(path)
         S.last_error = str(e)
         log(e)
         return True
     S.last_error = ""
     if not segs:
-        os.remove(path)
+        drop_chunk(path)
         return True
-    add_speech(epoch, name, path, secs, segs, lang)
+    add_speech(epoch, name, path, secs, segs, lang, st)
     return True
 
 
@@ -646,11 +770,11 @@ def refine_range(meta, first, last):
             os.remove(tmp)
 
 
-def maybe_refine():
+def maybe_refine(st):
     if REFINE_SEC <= 0:
         return
     with LOCK:
-        sess = S.session
+        sess = st.session
         if not sess:
             return
         first = sess.get("refined_upto", 0)
@@ -667,7 +791,7 @@ def maybe_refine():
         S.last_error = str(e)
         return
     with LOCK:
-        cur = S.session
+        cur = st.session
         if not cur or cur["id"] != meta["id"]:
             return   # meeting ended meanwhile — finalize refines the rest
         write_entries(cur["id"], entries)
@@ -782,10 +906,10 @@ def diarize_live(sid):
     tmp = os.path.join(sdir(sid), "diar.wav")
     try:
         with LOCK:
-            meta = S.session
-            if not meta or meta["id"] != sid:
+            st = stream_of(sid)
+            if not st:
                 return
-            files = [os.path.join(sdir(sid), "chunks", c["file"]) for c in meta["chunks"]]
+            files = [os.path.join(sdir(sid), "chunks", c["file"]) for c in st.session["chunks"]]
         if concat_wav(files, tmp):
             write_json(os.path.join(sdir(sid), "speakers.json"), diarize(tmp, sdir(sid)))
             recognize(sdir(sid))
@@ -2227,14 +2351,14 @@ def _map_index(ops, k, n):
     return n
 
 
-def split_entry(e, turns, fixed, tr):
+def split_entry(e, label_of, fixed, tr):
     """A refined line spoken by more than one person (Parakeet does not cut at speaker
     changes): split it at sentence borders where the diarization changes speaker, using
     the stt's word timestamps. The AI-corrected text is cut at the matching word via a
     word alignment; a translation is cut per sentence when the sentence counts match.
     Returns None when the line stays whole."""
     words = e.get("w")
-    if not words or len(words) < 4 or not turns:
+    if not words or len(words) < 4 or not label_of:
         return None
     sents, cur = [], []
     for k, w in enumerate(words):
@@ -2248,7 +2372,7 @@ def split_entry(e, turns, fixed, tr):
         return None
     groups = []   # [label, word indices, sentence indices]
     for si, s in enumerate(sents):
-        lbl = speaker_for(turns, words[s[0]][0], words[s[-1]][1])
+        lbl = label_of(words[s[0]][0], words[s[-1]][1])
         if groups and (lbl is None or groups[-1][0] == lbl):
             groups[-1][1].extend(s)
             groups[-1][2].append(si)
@@ -2287,7 +2411,13 @@ def session_segments(meta, include_deleted=False):
     trs = tr_map(d)
     edits = edit_map(d)
     dels = del_map(d)
+    me = load_me(d)   # capture-app meetings: where the user's own microphone dominates → "Me"
     out = []
+
+    def label_of(a, b):
+        if me and is_me(me, a, b):
+            return "Me"
+        return speaker_for(turns, a, b) if turns else None
 
     def add(e, start, end, orig, text, tr, topic, lbl):
         key = edit_key(e["i"], start)
@@ -2318,13 +2448,12 @@ def session_segments(meta, include_deleted=False):
             topic = a.get("topic") or None
             if a.get("fixed") and not a.get("rejected"):
                 fixed = a["fixed"]
-        pieces = None if e["draft"] else split_entry(e, turns, fixed, tr)
+        pieces = None if e["draft"] else split_entry(e, label_of if (turns or me) else None, fixed, tr)
         if pieces:
             for p in pieces:
                 add(e, p["start"], p["end"], p["orig"], p["text"], p["tr"], topic, p["label"])
         else:
-            add(e, e["start"], e["end"], e["text"], fixed or e["text"], tr, topic,
-                speaker_for(turns, e["start"], e["end"]))
+            add(e, e["start"], e["end"], e["text"], fixed or e["text"], tr, topic, label_of(e["start"], e["end"]))
     return out
 
 
@@ -2824,15 +2953,15 @@ def list_sessions():
     except OSError:
         return out
     with LOCK:
-        live = dict(S.session) if S.session else None
+        live = {s["id"]: dict(s) for s in live_sessions()}
     for n in names:
         if not SID_RE.match(n):
             continue
-        meta = live if live and live["id"] == n else read_json(os.path.join(sdir(n), "meta.json"))
+        meta = live.get(n) or read_json(os.path.join(sdir(n), "meta.json"))
         if not meta:
             continue
         row = {k: meta.get(k) for k in ("id", "started", "ended", "audio_sec", "status", "final",
-                                        "first_words", "language", "source", "filename", "progress")}
+                                        "first_words", "language", "source", "filename", "progress", "stream")}
         row["title"] = meeting_title(meta)
         out.append(row)
     out.sort(key=lambda m: m["started"] or 0, reverse=True)
@@ -2841,37 +2970,46 @@ def list_sessions():
 
 # --- background loops -------------------------------------------------------
 
+CLIENT_SILENT_SEC = 180   # a capture app that sent nothing for this long has gone away
+
+
 def worker_tick():
+    room = get_stream("room")
     cap = capture_status()["state"]
     with LOCK:
-        if S.capture_prev == "recording" and cap == "no-mic":
-            request_end("mic unplugged")
-        S.capture_prev = cap
+        if room.capture_prev == "recording" and cap == "no-mic":
+            request_end("mic unplugged", room)
+        room.capture_prev = cap
+        streams = list(STREAMS.values())
     if time.time() >= S.stt_retry_at:
-        chunks = ready_chunks()
-        if chunks:
-            ep, n, p = chunks[0]
-            ok = process_chunk(ep, n, p)
+        # the oldest ready chunk over all streams first (fair when two record at once)
+        ready = sorted((ep, n, p, st) for st in streams for ep, n, p in ready_chunks(st)[:1])
+        if ready:
+            ep, n, p, st = ready[0]
+            ok = process_chunk(ep, n, p, st)
             if ok:
-                maybe_refine()
+                maybe_refine(st)
             return ok
+    now = time.time()
     with LOCK:
-        sess = S.session
-        if S.end_cutoff is not None:
-            if not any(ep < S.end_cutoff for ep, _n, _p in spool_chunks()):
-                if sess and sess["started"] < S.end_cutoff:
-                    end_session(S.end_reason)
-                S.end_cutoff = None
-        elif sess and time.time() - sess["last_speech"] > GAP_SEC:
-            end_session("silence")
-        sess = S.session
-        if AI_ON and sess:
-            mark = sess.get("refined_upto", 0)
-            if (time.time() - S.last_summary_enq >= SUMMARY_MIN * 60
-                    and mark > S.summary_mark.get(sess["id"], 0)):
-                S.last_summary_enq = time.time()
-                S.summary_mark[sess["id"]] = mark
-                ai_enqueue("summary", sess["id"], "live")
+        for st in streams:
+            sess = st.session
+            if st.end_cutoff is not None:
+                if not any(ep < st.end_cutoff for ep, _n, _p in spool_chunks(st)):
+                    if sess and sess["started"] < st.end_cutoff:
+                        end_session(st.end_reason, st)
+                    st.end_cutoff = None
+            elif sess and now - sess["last_speech"] > GAP_SEC:
+                end_session("silence", st)
+            elif (sess and st.name != "room" and st.last_seen and now - st.last_seen > CLIENT_SILENT_SEC
+                  and not spool_chunks(st)):
+                end_session("capture app silent", st)
+            sess = st.session
+            if AI_ON and sess:
+                mark = sess.get("refined_upto", 0)
+                if now - st.last_summary_enq >= SUMMARY_MIN * 60 and mark > st.summary_mark:
+                    st.last_summary_enq, st.summary_mark = now, mark
+                    ai_enqueue("summary", sess["id"], "live")
     return False
 
 
@@ -2913,23 +3051,28 @@ def recover():
     """After a restart: resume a meeting that is still within the gap, finalize the rest."""
     for m in read_jsonl(LIVE)[-1:]:
         S.live_i = int(m.get("i", 0))
-    resume = None
+    get_stream("room")
+    for name in (os.listdir(INGEST) if os.path.isdir(INGEST) else []):   # capture apps seen before
+        if STREAM_RE.match(name) and name != "room":
+            get_stream(name)
+    resume = {}   # stream → meta
     for m in sorted(list_sessions(), key=lambda m: m["started"] or 0):
         meta = read_json(os.path.join(sdir(m["id"]), "meta.json"))
-        if not meta or meta.get("status") == "done":
+        if not meta or meta.get("status") not in ("live", "finalizing"):
             continue
+        st = get_stream(meta.get("stream") or "room")
         if meta.get("status") == "live" and time.time() - meta.get("last_speech", 0) <= GAP_SEC:
-            if resume:
-                S.session = resume
-                end_session("superseded")
-            resume = meta
+            if st.name in resume:
+                st.session = resume[st.name]
+                end_session("superseded", st)
+            resume[st.name] = meta
         else:
-            S.session = meta
-            end_session("restart")
-    S.session = resume
-    if resume:
-        log("resuming meeting %s" % resume["id"])
-        ai_enqueue("lines", resume["id"])
+            st.session = meta
+            end_session("restart", st)
+    for name, meta in resume.items():
+        get_stream(name).session = meta
+        log("resuming meeting %s (%s)" % (meta["id"], name))
+        ai_enqueue("lines", meta["id"])
     for m in list_sessions():   # uploads a restart interrupted
         if m["status"] == "processing":
             meta = read_json(os.path.join(sdir(m["id"]), "meta.json")) or {}
@@ -3104,10 +3247,67 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(202, b"", "application/json")
         self.send(200, out)
 
+    def ingest(self, end=False):
+        """Capture apps (Teams calls on a PC/Mac): POST /api/ingest?source=<name>&start=<epoch ms>
+        with a WAV chunk — 16-bit, 2 channels (left = the user's microphone, right = the call
+        audio), any rate. Stored as a mono mix (call audio + microphone, the microphone ducked
+        while the call is loud so a loudspeaker's echo does not double voices) at 16 kHz, plus
+        a loudness profile per 100 ms of both channels for the 'Me' labels.
+        POST /api/ingest/end?source=<name>: the call ended (sent after the last chunk)."""
+        q = parse_qs(urlparse(self.path).query)
+        name = (q.get("source") or [""])[0]
+        if self.headers.get("X-Requested-With") != "meetings":
+            return self.send(403, {"error": "missing X-Requested-With"})
+        if not STREAM_RE.match(name) or name == "room":
+            return self.send(400, {"error": "source = letters, digits, _ . - (not 'room')"})
+        st = get_stream(name)
+        if end:
+            st.last_seen = time.time()
+            return self.send(200, {"ending": request_end("call ended", st)})
+        try:
+            start = float((q.get("start") or ["0"])[0]) / 1000.0
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self.send(400, {"error": "start (epoch ms) and a body required"})
+        if not (946684800 < start < time.time() + 3600) or not 0 < n <= 64 * 1024 * 1024:
+            return self.send(400, {"error": "bad start or size"})
+        data = self.rfile.read(n)
+        try:
+            with wave.open(io.BytesIO(data), "rb") as w:
+                ch, width, rate = w.getnchannels(), w.getsampwidth(), w.getframerate()
+                frames = w.readframes(w.getnframes())
+        except (wave.Error, EOFError) as e:
+            return self.send(400, {"error": "not a WAV: %s" % e})
+        if width != 2 or ch not in (1, 2) or not 8000 <= rate <= 96000:
+            return self.send(400, {"error": "need 16-bit PCM, 1 or 2 channels"})
+        mono, prof = mix_chunk(frames, ch, rate)
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(start))
+        path = os.path.join(st.spool, stamp + ".wav")
+        k = 0
+        while os.path.exists(path):   # same second twice (rare): next second
+            k += 1
+            stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(start + k))
+            path = os.path.join(st.spool, stamp + ".wav")
+        if prof:
+            write_json(path + ".me.json", prof)
+        tmp = path + ".part"
+        with wave.open(tmp, "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(mono)
+        os.replace(tmp, path)
+        st.last_seen = time.time()
+        return self.send(200, {"stored": stamp})
+
     def do_POST(self):
         p = urlparse(self.path).path.rstrip("/")
         if p == "/mcp":
             return self.mcp()
+        if p == "/api/ingest":
+            return self.ingest()
+        if p == "/api/ingest/end":
+            return self.ingest(end=True)
         if p == "/api/upload":
             return self.upload()
         # JSON-only: a cross-site page cannot send this without a CORS preflight we never answer.
@@ -3129,8 +3329,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, {"error": "language must be a two-letter code or auto"})
             set_language(lang)
             return self.send(200, {"language": lang})
-        if p == "/api/end":
-            return self.send(200, {"ending": request_end("ended on the web page")})
+        if p == "/api/end":   # {"session": id} ends that meeting, else the room's
+            st = stream_of(str(body.get("session") or "")) or get_stream("room")
+            return self.send(200, {"ending": request_end("ended on the web page", st)})
         if p == "/api/next":
             write_json(NEXT, {"memo": str(body.get("memo", ""))[:20000], "agenda": str(body.get("agenda", ""))[:20000]})
             return self.send(200, {"saved": True})
@@ -3176,8 +3377,8 @@ class Handler(BaseHTTPRequestHandler):
         if action == "speaker":
             label = str(body.get("label", ""))
             name = " ".join(str(body.get("name", "")).split())[:60]
-            if not re.match(r"^Speaker \d{1,3}$", label):
-                return self.send(400, {"error": "label must be 'Speaker N'"})
+            if not re.match(r"^(Speaker \d{1,3}|Me)$", label):
+                return self.send(400, {"error": "label must be 'Speaker N' or 'Me'"})
             set_speaker_name(sid, label, name)
             return self.send(200, {"label": label, "name": name})
         if action == "title":
@@ -3279,13 +3480,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send(404, {"error": "not found"})
 
     def status(self):
+        now = time.time()
         with LOCK:
-            sess = S.session
+            room = get_stream("room")
+            sess = room.session
             cur = ({"id": sess["id"], "started": sess["started"], "audio_sec": sess["audio_sec"],
                     "last_speech": sess["last_speech"]} if sess else None)
+            # capture apps (Teams calls on a PC/Mac): active = sent a chunk within the last minute
+            clients = [{"name": st.name, "active": bool(st.last_seen and now - st.last_seen < 60),
+                        "last_seen": st.last_seen or None,
+                        "session": st.session["id"] if st.session else None,
+                        "started": st.session["started"] if st.session else None,
+                        "audio_sec": st.session["audio_sec"] if st.session else 0}
+                       for st in STREAMS.values() if st.name != "room"]
+            backlog = sum(len(spool_chunks(st)) for st in STREAMS.values())
         return {"capture": capture_status(), "mic_access": read_text(os.path.join(RUN, "mic_access")) or "unknown",
                 "paused": is_paused(), "language": get_language(), "languages": LANGS, "session": cur,
-                "backlog": len(spool_chunks()), "error": S.last_error, "ai_error": S.ai_error,
+                "clients": clients, "backlog": backlog, "error": S.last_error, "ai_error": S.ai_error,
                 "gap_min": GAP_SEC // 60, "translate": TRANSLATE, "ai": AI_ON}
 
     def session_detail(self, sid):

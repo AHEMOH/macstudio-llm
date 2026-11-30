@@ -151,6 +151,7 @@ del.fx{color:var(--muted);cursor:help}
 <header>
  <div class="st"><span id="dot" class="dot"></span><span id="stxt">…</span></div>
  <span id="sess" class="sub"></span>
+ <span id="cli" class="sub"></span>
  <span class="grow"></span>
  <select id="lang" title="Transcription language of the current meeting"></select>
  <button id="pause"></button>
@@ -194,7 +195,13 @@ async function status(){
   const s=st.session;
   $('#sess').textContent=s?'Meeting since '+hm(s.started)+' · '+dur(s.audio_sec)+' speech':'';
   $('#pause').textContent=st.paused?'Resume':'Pause';
-  $('#end').hidden=!s;
+  // capture apps (Teams calls on a PC/Mac)
+  const C=$('#cli');C.textContent='';
+  for(const c of st.clients||[]){if(!c.active&&!c.session)continue;
+    const x=el('span',null,'');x.style.marginLeft='10px';
+    x.append(el('span','dot'+(c.active?' rec':''),''),document.createTextNode(' 💻 '+c.name+(c.active?' · call recording':' · waiting')+(c.session?' · '+dur(c.audio_sec)+' speech':'')));
+    x.firstChild.style.display='inline-block';x.firstChild.style.verticalAlign='middle';C.append(x)}
+  $('#end').hidden=!(s||(st.clients||[]).some(c=>c.session));
   const L=$('#lang');
   if(!L.options.length)for(const l of st.languages){const o=el('option',null,l==='auto'?'Auto':l.toUpperCase());o.value=l;L.append(o)}
   if(document.activeElement!==L)L.value=st.language;
@@ -221,7 +228,7 @@ async function list(){
     const flag=s.status==='live'?'  ● live':s.status==='finalizing'?'  …':s.status==='processing'?'  ⟳ '+(s.progress||''):s.status==='failed'?'  ⚠ failed':'';
     const when=day(s.started)+', '+hm(s.started);
     a.append(el('div','d',(s.title||when)+flag));
-    a.append(el('div','m',(s.title?when+' · ':'')+(s.source==='upload'?'⇪ ':'')+dur(s.audio_sec)+(!s.title&&s.first_words?' · '+s.first_words:(!s.title&&s.filename?' · '+s.filename:''))));
+    a.append(el('div','m',(s.title?when+' · ':'')+(s.source==='upload'?'⇪ ':'')+(s.stream&&s.stream!=='room'?'💻 ':'')+dur(s.audio_sec)+(!s.title&&s.first_words?' · '+s.first_words:(!s.title&&s.filename?' · '+s.filename:''))));
     nav.append(a);
   }
 }
@@ -733,7 +740,10 @@ async function view(){
 }
 async function tick(){if(await status()){await list();await view()}}
 $('#pause').onclick=async()=>{await api('/api/pause',{paused:!st.paused});tick()};
-$('#end').onclick=async()=>{if(confirm('End the current meeting now?')){await api('/api/end',{});tick()}};
+$('#end').onclick=async()=>{
+  // the meeting on screen if it is live, else the room's, else a capture app's
+  const sid=(lastD&&lastD.meta.status==='live'&&cur===lastD.meta.id)?cur:(st.session&&st.session.id)||((st.clients||[]).find(c=>c.session)||{}).session;
+  if(sid&&confirm('End this meeting now?')){await api('/api/end',{session:sid});tick()}};
 $('#lang').onchange=async e=>{await api('/api/language',{language:e.target.value});tick()};
 window.onhashchange=async()=>{if(dirty)await saveNotes();editing=null;editMode=false;document.body.classList.remove('editmode');cur=location.hash.slice(1)||null;built=null;tick()};
 tick();setInterval(tick,4000);
