@@ -3232,7 +3232,7 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/downloads":
                 return self.send(200, list_downloads())
             if p == "/download/install-mac.sh":
-                return self.send(200, mac_install_script(self.headers.get("Host")), "text/plain; charset=utf-8")
+                return self.send(200, mac_install_script(self.headers.get("Host")).encode("utf-8"), "text/plain; charset=utf-8")
             m = re.match(r"^/download/([A-Za-z0-9][A-Za-z0-9._-]{0,80})$", p)
             if m and DOWNLOAD_RE.match(m.group(1)):
                 return self.download(m.group(1))
