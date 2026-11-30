@@ -581,7 +581,7 @@ config_hint() {
     MEETINGS_AI_MODEL)           echo "Gateway alias for the AI layer (default main-fast = the main model without thinking)" ;;
     MEETINGS_AI_CONTEXT)         echo "What the meetings are about, one phrase — steers corrections and summaries (e.g. 'a paediatric nephrology study meeting'). Empty = 'a work meeting'" ;;
     MEETINGS_TRANSLATE)          echo "Two-letter language for the live translation column + the second summary (e.g. ru, de). Empty = no translation" ;;
-    MEETINGS_MCP)                echo "1 = MCP endpoint http://<mac>:MEETINGS_PORT/mcp for agents on the LAN (token below): list meetings, anonymised briefs, project overview, questions — never transcripts, names become roles, private matters are left out. Opt-in (default 0). NOTE: the web page itself has no login yet" ;;
+    MEETINGS_MCP)                echo "1 = MCP endpoint http://<mac>:MEETINGS_PORT/mcp for agents on the LAN (token below): list meetings, anonymised briefs, project overview, questions — never transcripts, names become roles, private matters are left out. Opt-in (default 0). The web page has no login on purpose (LAN only)" ;;
     MEETINGS_MCP_TOKEN)          echo "Bearer token for the MCP endpoint. Empty = auto-generated on the next --apply when MEETINGS_MCP=1. Plaintext in this 644 conf — LAN-only, like DASHBOARD_TOKEN" ;;
     MEETINGS_MCP_REDACT)         echo "Extra words the MCP answers must never contain, comma-separated (e.g. names of patients, partners or places). Speaker names and names the AI finds are redacted automatically" ;;
     MEETINGS_SUMMARY_MIN)        echo "Minutes between live summary updates while a meeting runs (default 5); a final one is written at the end" ;;
