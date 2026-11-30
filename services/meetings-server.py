@@ -976,23 +976,42 @@ def notes_block(notes):
 # Corrections run as ONE growing conversation per meeting: static system prompt, then
 # batch after batch (user: lines, assistant: its exact JSON reply). Each call is the
 # previous call + the new batch, so oMLX's paged KV/SSD prefix cache reuses the whole
-# history. A new conversation starts only when the notes or the text revision change,
-# or the history passes CONV_MAX_CHARS (~25k tokens) — then it is seeded with the topics
-# so far and the last corrected lines.
-CONV_MAX_CHARS = 90000
+# history. The model returns ONLY the lines it changes (most lines need nothing — writing
+# them all back was the slow part). A new conversation starts when the notes or the text
+# revision change, or the history passes CONV_MAX_CHARS (~8k tokens) — then it is seeded
+# with a glossary of the corrections made so far, the topics and the last lines, so terms
+# stay consistent without carrying the whole meeting.
+CONV_MAX_CHARS = 30000
+CONV_VERSION = "v2-changes-only"
 
 
 def lines_system_prompt():
     p = ("You correct automatic speech recognition (ASR) output of %s, batch by batch as the meeting goes on. "
          "For every batch, first decide which topic is being discussed right now — from the earlier batches, the "
-         "participants' notes and the lines themselves (if it has not changed, repeat the previous topic text "
-         "exactly) — and use that topic to judge which terms, names and numbers are plausible. Then, for every "
-         "numbered line, return 'fixed': the same line with ONLY clear recognition errors corrected — misheard "
-         "technical or medical terms, names, numbers, units, wrong homophones, broken words. Do not paraphrase, "
-         "do not shorten, do not reorder, keep filler words and the speaker's own grammar; if nothing is clearly "
-         "wrong, return the line unchanged." % AI_CONTEXT)
-    p += ' Answer with JSON only: {"topic": "the current topic in a few words", "lines": [{"n": 1, "fixed": "..."}]}'
+         "glossary, the participants' notes and the lines themselves (if it has not changed, repeat the previous "
+         "topic text exactly) — and use that topic to judge which terms, names and numbers are plausible. Then "
+         "list ONLY the numbered lines that contain clear recognition errors — misheard technical or medical "
+         "terms, names, numbers, units, wrong homophones, broken words — each with 'fixed' = the whole line with "
+         "just those errors corrected. Do not paraphrase, do not shorten, do not reorder, keep filler words and "
+         "the speaker's own grammar. Lines you do not list stay as they are; most batches need few or no "
+         "changes. Keep earlier corrections consistent (glossary)." % AI_CONTEXT)
+    p += (' Answer with JSON only: {"topic": "the current topic in a few words", '
+          '"changes": [{"n": 3, "fixed": "..."}]} — "changes" may be empty.')
     return p
+
+
+def correction_glossary(ents, done, limit=40):
+    """'heard → corrected' word pairs the AI applied so far, most frequent first."""
+    from collections import Counter
+    pairs = Counter()
+    for e in ents:
+        rec = done.get(e["i"])
+        if not rec or rec.get("rejected") or not rec.get("fixed") or rec["fixed"] == e["text"]:
+            continue
+        for txt, orig in diff_parts(e["text"], rec["fixed"]):
+            if orig and txt and len(orig) <= 40 and len(txt) <= 40:
+                pairs[(orig.strip(".,;:!?"), txt.strip(".,;:!?"))] += 1
+    return ["%s → %s" % p for p, _n in pairs.most_common(limit) if p[0] and p[1] and p[0] != p[1]]
 
 
 def translate_system_prompt():
@@ -1158,6 +1177,9 @@ def new_conversation(key, notes, ents, done, first_i):
         head += "Participants' notes for this meeting:\n%s\n\n" % "\n".join(
             x for x in (notes.get("agenda"), notes.get("memo")) if x)
     before = [e for e in ents if e["i"] < first_i]
+    gl = correction_glossary(before, done)
+    if gl:
+        head += "Glossary — corrections already made in this meeting (keep them consistent):\n%s\n\n" % "; ".join(gl)
     topics = []
     for e in before:
         t = (done.get(e["i"]) or {}).get("topic")
@@ -1182,7 +1204,7 @@ def ai_lines(sid):
     if not todo:
         return
     notes = read_notes(d)
-    key = "%s|%s|%s" % (meta.get("text_rev", 0), AI_CONTEXT, notes["memo"] + "\x00" + notes["agenda"])
+    key = "%s|%s|%s|%s" % (CONV_VERSION, meta.get("text_rev", 0), AI_CONTEXT, notes["memo"] + "\x00" + notes["agenda"])
     conv_file = os.path.join(d, "ai_conv.json")
     conv = read_json(conv_file, None)
     system = {"role": "system", "content": lines_system_prompt()}
@@ -1193,10 +1215,10 @@ def ai_lines(sid):
         user = ("" if conv["msgs"] else conv["head"]) + "Batch:\n" + "\n".join(
             "%d. %s" % (n, e["text"]) for n, e in enumerate(group, 1))
         res, raw = llm([system] + conv["msgs"] + [{"role": "user", "content": user}],
-                       max_tokens=300 + 160 * len(group), temperature=0.1, tag="AI lines %s" % sid)
+                       max_tokens=250 + 120 * len(group), temperature=0.1, tag="AI lines %s" % sid)
         topic = " ".join(str(res.get("topic") or "").split())[:80] or None
         by_n = {}
-        for x in res.get("lines") or []:
+        for x in (res.get("changes") if isinstance(res.get("changes"), list) else res.get("lines")) or []:
             try:
                 by_n[int(x.get("n"))] = x
             except (TypeError, ValueError, AttributeError):
@@ -1204,7 +1226,7 @@ def ai_lines(sid):
         recs = []
         for n, e in enumerate(group, 1):
             x = by_n.get(n, {})
-            fixed = " ".join(str(x.get("fixed") or "").split())
+            fixed = " ".join(str(x.get("fixed") or "").split())   # not listed = unchanged
             ok = bool(fixed) and fix_ok(e["text"], fixed)
             recs.append({"i": e["i"], "fixed": fixed if ok else e["text"], "rejected": bool(fixed) and not ok,
                          "topic": topic})
@@ -1218,6 +1240,95 @@ def ai_lines(sid):
     meta = load_meta(sid)
     if meta and meta.get("status") == "done":
         write_transcripts(d, meta)
+
+
+# --- chat about a meeting --------------------------------------------------------------
+# Prompt = static system prompt → first user turn: transcript + notes + question → the
+# follow-ups. A new chat on the same meeting shares the transcript prefix (KV/SSD cache),
+# a follow-up shares the whole previous chat. Citations are checked against real line
+# times; anything the model cites that is not a line of this meeting is dropped.
+
+CITE_RE = re.compile(r"\[(\d{1,2}:\d{2}(?::\d{2})?)\]")
+CHAT_MAX_REFS = 4
+
+
+def chat_system_prompt():
+    return ("You answer questions about one meeting (%s), using ONLY its transcript and the participants' notes "
+            "given in the first message. Never invent facts, names, numbers, dates, results or decisions. If the "
+            "transcript does not contain the answer, say so plainly (for example 'This was not discussed in the "
+            "meeting.') and, if useful, what related things were said. The transcript comes from speech "
+            "recognition and may contain errors; speaker names may be placeholders like 'Speaker 2'. Support "
+            "statements with the exact line times from the transcript in square brackets, e.g. [10:23:45], placed "
+            "right after the statement — only times that appear in the transcript, at most %d per answer. Answer "
+            "in the language of the question, concisely. Answer with JSON only: "
+            '{"answer": "text with [HH:MM:SS] citations", "found": true or false}' % (AI_CONTEXT, CHAT_MAX_REFS))
+
+
+def ask_meeting(sid, history):
+    """history = [{"role": "user"|"assistant", "content": str}, …], ending with the new
+    question; assistant turns are the model's raw replies sent back by the page."""
+    meta = load_meta(sid)
+    if not meta:
+        raise ValueError("meeting not found")
+    d = sdir(sid)
+    segs = session_segments(meta)
+    rows, topic, by_time = [], None, {}
+    for s in segs:
+        if s.get("topic") and s["topic"] != topic:
+            topic = s["topic"]
+            rows.append("--- topic: %s ---" % topic)
+        hms = time.strftime("%H:%M:%S", time.localtime(s["wall"]))
+        by_time.setdefault(hms, s)
+        rows.append("[%s] %s%s" % (hms, s["speaker_plain"] + ": " if s["speaker_plain"] else "", s["text"]))
+    if not rows:
+        raise ValueError("this meeting has no text yet")
+    notes = read_notes(d)
+    head = "Transcript:\n%s\n\n" % "\n".join(rows)
+    if notes["agenda"] or notes["memo"]:
+        head += "Participants' notes:\n%s\n\n" % "\n".join(x for x in (notes["agenda"], notes["memo"]) if x)
+    msgs = [{"role": "system", "content": chat_system_prompt()}]
+    for k, m in enumerate(history):
+        content = m["content"]
+        if k == 0:
+            content = head + "Question: " + content
+        msgs.append({"role": m["role"], "content": content})
+    res, raw = llm(msgs, max_tokens=900, temperature=0.2, timeout=600, tag="AI chat %s" % sid)
+    answer = " ".join(str(res.get("answer") or "").split())
+
+    walls = sorted((s["wall"], hms, s) for hms, s in by_time.items())
+    refs, seen = [], {}
+
+    def resolve(t):
+        if t in by_time:
+            return t, by_time[t]
+        hh, mm, ss = (t.split(":") + ["0"])[:3]
+        try:
+            day0 = time.localtime(meta["started"])
+            target = time.mktime((day0.tm_year, day0.tm_mon, day0.tm_mday, int(hh), int(mm), int(ss), 0, 0, -1))
+        except (ValueError, OverflowError):
+            return None, None
+        best = min(walls, key=lambda w: abs(w[0] - target), default=None)
+        if best and abs(best[0] - target) <= 90:
+            return best[1], best[2]
+        return None, None
+
+    def sub(m):
+        t, s = resolve(m.group(1))
+        if not s:
+            return ""   # cited a time that is not a line of this meeting — drop it
+        if t not in seen:
+            if len(seen) >= CHAT_MAX_REFS:
+                return ""
+            seen[t] = len(seen)
+            refs.append({"t": t, "wall": s["wall"], "speaker": s["speaker_plain"], "text": s["text"][:160]})
+        return "[%s]" % t
+
+    # "[10:25:17, 10:32:18]" → "[10:25:17] [10:32:18]" (the model sometimes groups citations)
+    answer = re.sub(r"\[(\d{1,2}:\d{2}(?::\d{2})?(?:\s*[,;]\s*\d{1,2}:\d{2}(?::\d{2})?)+)\]",
+                    lambda m: " ".join("[%s]" % t.strip() for t in re.split(r"[,;]", m.group(1))), answer)
+    answer = re.sub(r"\s+([.,;:])", r"\1", CITE_RE.sub(sub, answer))
+    answer = re.sub(r"\(\s*\)|\s{2,}", " ", answer).strip()
+    return {"answer": answer or "(no answer)", "found": bool(res.get("found", True)), "refs": refs, "raw": raw}
 
 
 def _str_list(v):
@@ -2330,6 +2441,22 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, {"error": "label must be 'Speaker N'"})
             set_speaker_name(sid, label, name)
             return self.send(200, {"label": label, "name": name})
+        if action == "ask":
+            if not AI_ON:
+                return self.send(409, {"error": "AI is off (MEETINGS_AI=0)"})
+            hist = body.get("history")
+            if (not isinstance(hist, list) or not hist or len(hist) > 30
+                    or any(not isinstance(m, dict) or m.get("role") not in ("user", "assistant")
+                           or not isinstance(m.get("content"), str) for m in hist)
+                    or hist[-1]["role"] != "user"):
+                return self.send(400, {"error": "history = [{role, content}, …] ending with the question"})
+            hist = [{"role": m["role"], "content": m["content"][:6000]} for m in hist]
+            try:
+                return self.send(200, ask_meeting(sid, hist))
+            except Transient as e:
+                return self.send(503, {"error": str(e)})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
         if action == "lines":   # delete / restore line pieces (a block)
             keys = [str(k) for k in (body.get("keys") or []) if EDIT_KEY_RE.match(str(k))][:2000]
             if not keys:

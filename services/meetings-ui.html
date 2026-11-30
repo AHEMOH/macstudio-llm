@@ -100,6 +100,28 @@ ul.ag li{margin:4px 0}
 mark.fx{background:var(--mark);color:inherit;border-radius:3px;padding:0 2px;cursor:help}
 del.fx{color:var(--muted);cursor:help}
 .empty{color:var(--muted);text-align:center;padding:48px 16px}
+/* chat about the meeting */
+#chat{max-height:48vh;overflow-y:auto;display:flex;flex-direction:column;gap:8px;margin:8px 0}
+#chat:empty{display:none}
+.cq{align-self:flex-end;background:var(--accent);color:#fff;border-radius:12px 12px 3px 12px;padding:6px 10px;max-width:90%;font-size:14px;white-space:pre-wrap}
+.ca{align-self:flex-start;background:var(--bg);border:1px solid var(--line);border-radius:12px 12px 12px 3px;padding:8px 10px;max-width:97%;font-size:14px;line-height:1.5}
+.ca.wait{color:var(--muted);font-style:italic}
+.ca.nf{border-color:var(--warn)}
+.cite{color:var(--accent);cursor:pointer;font-size:12px;font-variant-numeric:tabular-nums;background:var(--hover);border-radius:4px;padding:0 4px;margin:0 1px;white-space:nowrap}
+.cite:hover{text-decoration:underline}
+.refs{display:flex;flex-direction:column;gap:4px;margin-top:8px}
+.ref{text-align:left;font-size:12.5px;padding:3px 8px;line-height:1.35}
+.ref b{color:var(--accent);margin-right:4px;font-variant-numeric:tabular-nums}
+.ask textarea{font-size:14px}
+.ask .row{display:flex;gap:8px;align-items:center;margin-top:6px}
+@media (prefers-color-scheme:dark){.cq{color:#0d1b3d}}
+/* small popup (language for ⟳) */
+.pop{position:fixed;z-index:11;width:260px;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);padding:10px 12px}
+.pop[hidden]{display:none}
+.pop .ph{font-weight:600;font-size:13px;margin-bottom:8px}
+.pop .pb{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px}
+.pop .pb button{font-size:13px;padding:4px 10px}
+.pop .pb button.pri{border-color:var(--accent);color:var(--accent);font-weight:600}
 .toast{position:fixed;right:20px;bottom:20px;width:min(440px,calc(100vw - 32px));max-height:45vh;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);z-index:10}
 .toast[hidden]{display:none}
 .toast .th{display:flex;align-items:center;gap:8px;padding:10px 12px 6px 14px;font-size:12.5px;color:var(--muted)}
@@ -120,6 +142,10 @@ del.fx{color:var(--muted);cursor:help}
  <div id="msg"></div>
 </header>
 <main><nav id="nav"><div class="srch"><input id="q" type="search" placeholder="Search all meetings…" autocomplete="off"></div><div id="list"></div></nav><section id="view"></section></main>
+<div class="pop" id="pop" hidden role="dialog" aria-label="Transcribe again">
+ <div class="ph">Transcribe this block again</div><div class="pb" id="popb"></div>
+ <div class="sub">Auto-detect finds the spoken language itself — best for mixed passages.</div>
+</div>
 <input type="file" id="file" hidden accept="audio/*,video/*,.m4a,.mp3,.wav,.aac,.flac,.ogg,.opus,.caf,.mp4,.mov,.webm">
 <div class="toast" id="toast" hidden role="status" aria-live="polite">
  <div class="th"><span id="toastT"></span><button id="toastC">Copy</button><button id="toastX" aria-label="Close">×</button></div>
@@ -248,8 +274,16 @@ function build(kind){
     v.innerHTML='<div class="split" id="split"><div class="pane" id="lp"><div class="meta" id="mh"></div><div id="lines"></div></div>'+
     '<div class="gutter" id="gut" title="Drag to resize"></div>'+
     '<aside class="pane side"><details class="card" open><summary>Meeting</summary><div id="opt"></div></details>'+NOTES+
-    '<details class="card" open id="cs"><summary>AI summary<span class="tabs" id="tabs"></span></summary><div id="sum"></div></details></aside></div>';
+    '<details class="card" open id="cs"><summary>AI summary<span class="tabs" id="tabs"></span></summary><div id="sum"></div></details>'+
+    '<details class="card" open id="cc"><summary>Ask about this meeting</summary><div id="chat"></div>'+
+    '<div class="ask"><textarea id="askq" rows="2" placeholder="Ask a question — answered only from this meeting, with time links"></textarea>'+
+    '<div class="row"><button id="askb">Ask</button><button id="askn" title="Start a new chat (forget the questions so far)">New chat</button><span class="sub" id="asks"></span></div></div></details>'+
+    '</aside></div>';
     initSplit();
+    $('#askb').onclick=ask;
+    $('#askn').onclick=()=>{chats[cur]={hist:[],view:[]};renderChat();$('#askq').focus()};
+    $('#askq').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask()}};
+    renderChat();
     $('#lp').addEventListener('scroll',placeToast,{passive:true});
   }
   let t=null;
@@ -417,14 +451,63 @@ async function splitFrom(k,s0){
   if(confirm('New meeting created. Open it now?')){setEditMode(false);location.hash=r.id}else{keys.l='';keys.o='';tick()}
 }
 
-/* --- transcribe one block again in another language --- */
-async function reblockAsk(a,z,btn){
-  const l=(prompt('Transcribe this block again — spoken language?\n\nauto = detect it (good for mixed passages), or ru, de, en, …','auto')||'').trim().toLowerCase();
-  if(!l)return;
-  if(!/^(auto|[a-z]{2})$/.test(l)){alert('Use auto or a two-letter code like ru, de, en.');return}
-  btn.disabled=true;btn.textContent='⟳ …';
-  try{await api('/api/session/'+cur+'/reblock',{from:a,to:z,language:l})}catch(e){alert('Failed: '+e.message);return}
-  keys.l='';setTimeout(tick,1500);
+/* --- transcribe one block again in another language: small popup at the ⟳ button --- */
+function closePop(){$('#pop').hidden=true;document.removeEventListener('pointerdown',popOutside,true)}
+function popOutside(e){if(!$('#pop').contains(e.target))closePop()}
+function reblockAsk(a,z,btn){
+  const P=$('#pop'),B=$('#popb');B.textContent='';
+  const langs=['auto'].concat((st&&st.languages||['en','de','ru']).filter(l=>l!=='auto'));
+  for(const l of langs){
+    const b=el('button',l==='auto'?'pri':'',l==='auto'?'Auto-detect':(LN[l]||l.toUpperCase()));
+    b.onclick=async()=>{closePop();btn.disabled=true;btn.textContent='⟳ …';
+      try{await api('/api/session/'+cur+'/reblock',{from:a,to:z,language:l})}catch(e){alert('Failed: '+e.message);return}
+      keys.l='';setTimeout(tick,1500)};
+    B.append(b);
+  }
+  P.hidden=false;
+  const r=btn.getBoundingClientRect(),w=P.offsetWidth,h=P.offsetHeight,m=12;
+  P.style.left=Math.max(m,Math.min(r.right-w,window.innerWidth-w-m))+'px';
+  P.style.top=(r.bottom+6+h>window.innerHeight-m?Math.max(m,r.top-h-6):r.bottom+6)+'px';
+  setTimeout(()=>document.addEventListener('pointerdown',popOutside,true),0);
+  B.firstChild.focus();
+}
+
+/* --- chat about the meeting (answers only from the transcript, with time links) --- */
+const chats={};   // meeting id → {hist: what goes to the server, view: what is shown}
+function chatOf(){return chats[cur]||(chats[cur]={hist:[],view:[]})}
+function renderAnswer(box,m){
+  for(const p of m.answer.split(/(\[\d{1,2}:\d{2}(?::\d{2})?\])/)){
+    const mm=/^\[(.+)\]$/.exec(p),ref=mm&&m.refs.find(r=>r.t===mm[1]);
+    if(ref){const c=el('span','cite',ref.t.slice(0,5));c.title=(ref.speaker?ref.speaker+': ':'')+ref.text;c.onclick=()=>jumpToWall(ref.wall);box.append(c)}
+    else box.append(document.createTextNode(p));
+  }
+  if(m.refs.length){
+    const rs=el('div','refs');
+    for(const ref of m.refs){const b=el('button','ref');b.append(el('b',null,ref.t),document.createTextNode((ref.speaker?ref.speaker+' — ':'')+ref.text.slice(0,80)+(ref.text.length>80?'…':'')));
+      b.title='Jump to this line';b.onclick=()=>jumpToWall(ref.wall);rs.append(b)}
+    box.append(rs);
+  }
+}
+function renderChat(){
+  const box=$('#chat');if(!box)return;box.textContent='';
+  for(const m of chatOf().view){
+    box.append(el('div','cq',m.q));
+    const a=el('div','ca'+(m.pending?' wait':'')+(m.found===false?' nf':''));
+    if(m.pending)a.textContent='Looking through the meeting…';else renderAnswer(a,m);
+    box.append(a);
+  }
+  box.scrollTop=box.scrollHeight;
+}
+async function ask(){
+  const q=$('#askq').value.trim();if(!q||$('#askb').disabled)return;
+  const c=chatOf(),sid=cur,item={q,pending:true,refs:[]};
+  c.view.push(item);$('#askq').value='';$('#askb').disabled=true;renderChat();
+  const hist=c.hist.concat([{role:'user',content:q}]);
+  try{const r=await api('/api/session/'+sid+'/ask',{history:hist});
+    c.hist=hist.concat([{role:'assistant',content:r.raw}]);Object.assign(item,{pending:false,answer:r.answer,refs:r.refs,found:r.found})}
+  catch(e){Object.assign(item,{pending:false,answer:'Sorry — '+(e.message||'no answer'),refs:[]})}
+  if($('#askb'))$('#askb').disabled=false;
+  if(cur===sid)renderChat();
 }
 
 /* --- translation toast --- */
@@ -467,7 +550,7 @@ window.addEventListener('resize',placeToast);
 $('#toastX').onclick=hideToast;
 $('#file').onchange=e=>{uploadFile(e.target.files[0]);e.target.value=''};
 $('#toastC').onclick=async()=>{try{await navigator.clipboard.writeText($('#toastB').textContent);$('#toastC').textContent='Copied';setTimeout(()=>$('#toastC').textContent='Copy',1200)}catch(_){}};
-document.addEventListener('keydown',e=>{if(e.key==='Escape')hideToast()});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){hideToast();closePop()}});
 
 /* --- right: options + summary --- */
 function renderOptions(d){
