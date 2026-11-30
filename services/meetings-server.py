@@ -354,8 +354,43 @@ class Transient(Exception):
     """A local service (stt / LLM) is unreachable — keep the work and retry later."""
 
 
+UNK_RE = re.compile(r"<unk>", re.I)
+
+
+def _unk(segs):
+    n = sum(len(UNK_RE.findall(s["text"])) for s in segs)
+    words = sum(len(s["text"].split()) for s in segs) or 1
+    return n, n / float(words)
+
+
 def stt(path, lang, timeout):
-    """POST the file to the speech server (OpenAI shape) → [{start,end,text}]."""
+    """stt with a language fallback. A language hint is a SCRIPT filter for Parakeet:
+    Russian speech under 'en' comes out as Latin garbage full of <unk> (seen live). Then
+    the audio is transcribed again with auto-detection and the result with fewer <unk>
+    wins. Leftover <unk> tokens are removed."""
+    segs = stt_raw(path, lang, timeout)
+    if lang and lang != "auto":
+        unk, ratio = _unk(segs)
+        if unk >= 2 and ratio >= 0.03:
+            alt = stt_raw(path, "auto", timeout)
+            aunk, _r = _unk(alt)
+            if aunk < unk:
+                log("stt: %d <unk> with language '%s' → auto-detect result used (%d <unk>)" % (unk, lang, aunk))
+                segs = alt
+    out = []
+    for s in segs:
+        if UNK_RE.search(s["text"]):
+            s["text"] = clean(UNK_RE.sub(" ", s["text"]))
+            s["words"] = [[a, b, UNK_RE.sub("", t)] for a, b, t in s["words"] if UNK_RE.sub("", t).strip()]
+            if len(s["words"]) != len(s["text"].split()):
+                s["words"] = []
+        if s["text"]:
+            out.append(s)
+    return out
+
+
+def stt_raw(path, lang, timeout):
+    """POST the file to the speech server (OpenAI shape) → [{start,end,text,words}]."""
     boundary = uuid.uuid4().hex
     fields = [("model", "whisper-1"), ("response_format", "verbose_json"),
               ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment")]
@@ -641,14 +676,16 @@ def merged_entries(meta):
                 return k
         return -1
 
-    covered = set()
+    covered, replaced = set(), set()
     for e in entries:
         if e.get("kind") == "refined" and e.get("rev", 0) == rev:
-            covered.update(range(e["block"][0], e["block"][1]))
+            if e.get("block"):
+                covered.update(range(e["block"][0], e["block"][1]))
+            replaced.update(e.get("replaces") or [])   # lines re-transcribed on request
     out = []
     for e in entries:
         if e.get("kind") == "refined":
-            if e.get("rev", 0) == rev:
+            if e.get("rev", 0) == rev and e["i"] not in replaced:
                 out.append(dict(e, draft=False))
         elif chunk_of(e) not in covered:
             out.append(dict(e, draft=True))
@@ -994,6 +1031,26 @@ def edit_map(d):
     return {k: v for k, v in m.items() if v}
 
 
+def del_map(d):
+    """Line-piece key → why it is deleted ('deleted', 'cut', 'moved:<id>'); reversible —
+    the last record per key wins and a restore writes del=false."""
+    m = {}
+    for r in read_jsonl(os.path.join(d, "deleted.jsonl")):
+        if "k" in r:
+            m[r["k"]] = r.get("why") or "deleted" if r.get("del") else None
+    return {k: v for k, v in m.items() if v}
+
+
+def set_deleted(sid, keys, deleted, why="deleted"):
+    d = sdir(sid)
+    with LOCK:
+        append_jsonl(os.path.join(d, "deleted.jsonl"),
+                     [{"k": k, "del": bool(deleted), "why": why, "ts": round(time.time())} for k in keys])
+    meta = load_meta(sid)
+    if meta and meta.get("status") == "done":
+        write_transcripts(d, meta)
+
+
 def set_edit(sid, key, text):
     d = sdir(sid)
     with LOCK:
@@ -1200,9 +1257,61 @@ def summary_system_prompt(with_tr):
     return p, langs
 
 
+def ai_summary_translate(sid):
+    """On request: translate the finished English summary (not the meeting) into
+    MEETINGS_TRANSLATE — a few hundred words, so seconds; content identical to the English."""
+    if not TRANSLATE:
+        return
+    d = sdir(sid)
+    summ = read_json(os.path.join(d, "summary.json"), None)
+    if not summ or not summ.get("en"):
+        meta = load_meta(sid)
+        ai_summary(sid, "final" if meta and meta.get("status") == "done" else "live")
+        summ = read_json(os.path.join(d, "summary.json"), None)
+        if not summ or not summ.get("en"):
+            return
+    tl = LANG_NAMES.get(TRANSLATE, TRANSLATE)
+    src_updated = summ.get("updated")
+    src = dict(summ["en"])
+    src["agenda"] = [{"n": n, "answer": a.get("answer_en", "")} for n, a in enumerate(summ.get("agenda") or [], 1)]
+    sys_p = ("You translate the minutes of %s from English into %s. Translate every string value faithfully, "
+             "with correct %s medical terminology; keep names, numbers, abbreviations and times (HH:MM) "
+             "unchanged; keep the JSON structure and keys exactly; do not add, drop, merge or reorder items. "
+             "Answer with JSON only." % (AI_CONTEXT, tl, tl))
+    body = json.dumps(src, ensure_ascii=False)
+    res, _raw = llm([{"role": "system", "content": sys_p}, {"role": "user", "content": body}],
+                    max_tokens=600 + len(body), temperature=0.1, tag="AI summary-translate %s" % sid)
+    summ = read_json(os.path.join(d, "summary.json"), None) or summ   # a newer English version may have
+    # arrived meanwhile — the translation is attached to it and tr_updated marks it as older
+    t = {"summary": " ".join(str(res.get("summary") or "").split()), "topics": []}
+    for x in (res.get("topics") if isinstance(res.get("topics"), list) else [])[:30]:
+        if isinstance(x, dict) and str(x.get("title") or "").strip():
+            t["topics"].append({k: " ".join(str(x.get(k) or "").split())[:400 if k == "summary" else 80]
+                                for k in ("title", "from", "to", "summary")})
+    for k in SUMMARY_KEYS:
+        t[k] = _str_list(res.get(k))
+    summ[TRANSLATE] = t
+    by_n = {}
+    for x in res.get("agenda") or []:
+        try:
+            by_n[int(x.get("n"))] = x
+        except (TypeError, ValueError, AttributeError):
+            pass
+    for n, a in enumerate(summ.get("agenda") or [], 1):
+        a["answer_" + TRANSLATE] = " ".join(str((by_n.get(n) or {}).get("answer") or "").split())
+    summ["langs"] = ["en", TRANSLATE]
+    summ["tr_updated"] = src_updated
+    if not os.path.isdir(d):
+        return
+    write_json(os.path.join(d, "summary.json"), summ)
+    meta = load_meta(sid)
+    if meta:
+        write_summary_md(d, meta, summ, read_notes(d))
+
+
 def ai_summary(sid, mode):
-    """mode: 'live' (every few minutes) / 'final' (end of the meeting) write English only;
-    'tr' / 'final_tr' add the translation — only on request (button), never automatically."""
+    """mode: 'live' (every few minutes) / 'final' (end of the meeting) — English only. The
+    translation is a separate, on-request step over the summary (ai_summary_translate)."""
     final = mode.startswith("final")
     meta = load_meta(sid)
     if not meta:
@@ -1225,7 +1334,7 @@ def ai_summary(sid, mode):
         text = "…\n" + text[-150000:]
     notes = read_notes(d)
     agenda = agenda_items(notes["agenda"])
-    sys_p, langs = summary_system_prompt(mode in ("tr", "final_tr"))
+    sys_p, langs = summary_system_prompt(False)
     user = "Transcript:\n%s\n\n" % text
     if notes["memo"]:
         user += "The participants' notes (context, names, vocabulary):\n%s\n\n" % notes["memo"]
@@ -1276,7 +1385,7 @@ def ai_summary(sid, mode):
     write_summary_md(d, meta, out, notes)
 
 
-AI_PRIO = {"lines": 0, "translate": 1, "summary": 2}
+AI_PRIO = {"lines": 0, "translate": 1, "trsum": 1, "summary": 2}
 
 
 def ai_enqueue(kind, sid, arg=None):
@@ -1306,6 +1415,8 @@ def ai_loop():
                 ai_lines(sid)
             elif kind == "translate":
                 ai_translate(sid, arg)
+            elif kind == "trsum":
+                ai_summary_translate(sid)
             else:
                 ai_summary(sid, arg)
             S.ai_error = ""
@@ -1392,17 +1503,23 @@ def split_entry(e, turns, fixed, tr):
     return pieces
 
 
-def session_segments(meta):
+def session_segments(meta, include_deleted=False):
+    """The meeting's lines as shown/exported. Deleted lines (block delete, cut, moved by a
+    split) are left out unless include_deleted (the page's edit mode shows them)."""
     d = sdir(meta["id"])
     turns, _c = load_turns(d)
     names = read_names(d)
     ai = ai_map(d)
     trs = tr_map(d)
     edits = edit_map(d)
+    dels = del_map(d)
     out = []
 
     def add(e, start, end, orig, text, tr, topic, lbl):
         key = edit_key(e["i"], start)
+        why = dels.get(key) if not e["draft"] else None
+        if why and not include_deleted:
+            return
         edited = key in edits and not e["draft"]
         if edited:
             text = edits[key]   # the user's own correction wins over the AI's
@@ -1413,6 +1530,7 @@ def session_segments(meta):
                 parts = None
         out.append({"i": e["i"], "k": key, "wall": round(audio_to_wall(meta, start), 2) if start != e["start"] else e["wall"],
                     "start": start, "end": end, "text": text, "parts": parts, "edited": edited, "tr": tr,
+                    "deleted": why,
                     "topic": topic, "draft": e["draft"], "label": lbl, "speaker": display_name(names, lbl),
                     "speaker_plain": display_name(names, lbl, False),
                     "auto": bool(lbl and names.get(lbl, {}).get("auto"))})
@@ -1502,14 +1620,14 @@ def write_summary_md(d, meta, summ, notes):
     write_text(os.path.join(d, "summary.md"), "\n".join(md))
 
 
-def clip_wav(sid, start, end):
-    """WAV bytes of audio-seconds [start, end] (+0.5 s on both sides, max 3 min)."""
+def clip_wav(sid, start, end, pad=0.5, max_len=180):
+    """WAV bytes of audio-seconds [start, end] (+pad on both sides, at most max_len s)."""
     meta = load_meta(sid)
     if not meta:
         return None
     d = sdir(sid)
-    start, end = max(0.0, start - 0.5), end + 0.5
-    end = min(end, start + 180)
+    start, end = max(0.0, start - pad), end + pad
+    end = min(end, start + max_len)
     files = [(c, os.path.join(d, "chunks", c["file"])) for c in meta.get("chunks") or []
              if c.get("file") and c["off"] < end and c["off"] + c["dur"] > start]
     if files and all(os.path.exists(p) for _c, p in files):
@@ -1755,6 +1873,171 @@ def search(q, limit=200):
                 if len(hits) >= limit:
                     return hits
     return hits
+
+
+def cut_meeting(sid, key, undo=False):
+    """Mark every line from the piece `key` to the end as deleted ('cut'), or undo it."""
+    meta = load_meta(sid)
+    if not meta:
+        return 0
+    d = sdir(sid)
+    segs = session_segments(meta, include_deleted=True)
+    if undo:
+        keys = [s["k"] for s in segs if s["deleted"] == "cut"]
+        set_deleted(sid, keys, False, "cut")
+    else:
+        t0 = next((s["start"] for s in segs if s["k"] == key), None)
+        if t0 is None:
+            return 0
+        keys = [s["k"] for s in segs if s["start"] >= t0 - 0.01 and not s["draft"] and not s["deleted"]]
+        set_deleted(sid, keys, True, "cut")
+    ai_enqueue("summary", sid, "final")
+    log("meeting %s: %s %d lines" % (sid, "cut undone for" if undo else "cut", len(keys)))
+    return len(keys)
+
+
+def split_meeting(sid, key):
+    """Everything from the piece `key` onward becomes a new meeting (two meetings recorded
+    as one): audio, lines, AI corrections, translations, edits, speakers and names move
+    along on a shifted timeline. In the original these lines stay, marked 'moved:<new>'
+    (restorable). Returns the new meeting's id."""
+    with FINAL_SEM:
+        d = sdir(sid)
+        meta = read_json(os.path.join(d, "meta.json"))
+        flac = os.path.join(d, "audio.flac")
+        if not meta or meta.get("status") != "done" or not os.path.exists(flac):
+            raise ValueError("only finished meetings with audio can be split")
+        segs = session_segments(meta, include_deleted=True)
+        t0 = next((s["start"] for s in segs if s["k"] == key), None)
+        if t0 is None:
+            raise ValueError("line not found")
+        wall0 = audio_to_wall(meta, t0)
+        with LOCK:
+            nsid = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(wall0))
+            w = wall0
+            while os.path.exists(sdir(nsid)):
+                w += 1
+                nsid = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(w))
+            nd = sdir(nsid)
+            os.makedirs(nd)
+        r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", "%.3f" % t0, "-i", flac,
+                            "-c:a", "flac", os.path.join(nd, "audio.flac")], capture_output=True, text=True)
+        if r.returncode != 0:
+            shutil.rmtree(nd, ignore_errors=True)
+            raise ValueError("ffmpeg: " + r.stderr.strip()[-200:])
+        chunks = []
+        for c in meta.get("chunks") or []:
+            if c["off"] + c["dur"] <= t0:
+                continue
+            nc = dict(c, file=None)
+            if c["off"] < t0:
+                nc.update(wall=c["wall"] + (t0 - c["off"]), off=0.0, dur=round(c["off"] + c["dur"] - t0, 3))
+            else:
+                nc["off"] = round(c["off"] - t0, 3)
+            chunks.append(nc)
+        dur = max(0.0, meta.get("audio_sec", 0) - t0)
+        nmeta = {"id": nsid, "started": wall0, "ended": meta.get("ended") or meta.get("last_speech"),
+                 "last_speech": meta.get("last_speech"), "audio_sec": round(dur, 3),
+                 "language": meta.get("language"), "status": "done", "final": True, "first_words": "",
+                 "chunks": chunks, "refined_upto": len(chunks), "text_rev": 0, "split_from": sid}
+        # lines (current text) from t0 on; a line that starts before t0 keeps only its later words
+        moved = []   # (old entry, new entry)
+        for e in merged_entries(meta):
+            if e["draft"] or e["end"] <= t0 + 0.01:
+                continue
+            ws = [x for x in (e.get("w") or []) if x[0] >= t0 - 0.01]
+            if e["start"] < t0 - 0.01:
+                if not ws:
+                    continue
+                text, start, end = " ".join(x[2] for x in ws), ws[0][0], e["end"]
+                whole = False
+            else:
+                text, start, end, whole = e["text"], e["start"], e["end"], True
+            moved.append((e, whole, {"session": nsid, "kind": "refined", "block": None, "rev": 0,
+                                     "wall": round(audio_to_wall(meta, start), 2), "start": round(start - t0, 2),
+                                     "end": round(end - t0, 2), "text": text,
+                                     "w": [[round(a - t0, 2), round(b - t0, 2), t] for a, b, t in ws]}))
+        with LOCK:
+            write_entries(nsid, [n for _e, _w, n in moved])
+        imap = {e["i"]: n["i"] for e, whole, n in moved if whole}
+        ai = ai_map(d)
+        append_jsonl(os.path.join(nd, "ai.jsonl"),
+                     [dict(ai[o], i=n) for o, n in imap.items() if o in ai])
+        trs = tr_map(d)
+        append_jsonl(os.path.join(nd, "tr.jsonl"), [{"i": n, "tr": trs[o]} for o, n in imap.items() if trs.get(o)])
+        edits = []
+        for k, v in edit_map(d).items():
+            i, st = k.split("@")
+            if int(i) in imap and float(st) >= t0 - 0.01:
+                edits.append({"k": edit_key(imap[int(i)], float(st) - t0), "text": v})
+        append_jsonl(os.path.join(nd, "edits.jsonl"), edits)
+        turns, cents = load_turns(d)
+        write_json(os.path.join(nd, "speakers.json"),
+                   {"turns": [[round(max(0.0, a - t0), 2), round(b - t0, 2), l] for a, b, l in turns if b > t0],
+                    "centroids": cents})
+        for f in ("names.json", "memo.txt"):
+            if os.path.exists(os.path.join(d, f)):
+                shutil.copy(os.path.join(d, f), os.path.join(nd, f))
+        nmeta["first_words"] = first_words(" ".join(n["text"] for _e, _w, n in moved))
+        save_meta(nmeta)
+        write_transcripts(nd, nmeta)
+        # the original ends where the new one begins
+        keys = [s["k"] for s in segs if s["start"] >= t0 - 0.01 and not s["deleted"]]
+        append_jsonl(os.path.join(d, "deleted.jsonl"),
+                     [{"k": k, "del": True, "why": "moved:" + nsid, "ts": round(time.time())} for k in keys])
+        meta["ended"] = wall0
+        meta.setdefault("split_to", []).append(nsid)
+        save_meta(meta)
+        write_transcripts(d, meta)
+    log("meeting %s split at %.1f s → new meeting %s (%d lines)" % (sid, t0, nsid, len(moved)))
+    ai_enqueue("lines", nsid)
+    ai_enqueue("summary", sid, "final")
+    ai_enqueue("summary", nsid, "final")
+    return nsid
+
+
+REBLOCK_PENDING = set()
+
+
+def reblock(sid, a, b, lang):
+    """Transcribe the lines with index in [a, b] again in another language (on request,
+    e.g. a passage in Russian inside an English meeting). The new lines carry
+    'replaces' = the old indices; the AI corrects them like any other line."""
+    try:
+        meta = load_meta(sid)
+        if not meta:
+            return
+        d = sdir(sid)
+        ents = [e for e in merged_entries(meta) if not e["draft"] and a <= e["i"] <= b]
+        if not ents:
+            return
+        start, end = min(e["start"] for e in ents), max(e["end"] for e in ents)
+        data = clip_wav(sid, start, end, pad=0.15, max_len=1800)
+        if not data:
+            log("reblock %s: no audio for %.1f–%.1f" % (sid, start, end))
+            return
+        tmp = os.path.join(d, "reblock-%d.wav" % a)
+        with open(tmp, "wb") as f:
+            f.write(data)
+        try:
+            new = stt_entries(meta, tmp, max(0.0, start - 0.15), None, meta.get("text_rev", 0), lang,
+                              timeout=max(300, int(end - start) * 2))
+        finally:
+            os.remove(tmp)
+        for n in new:
+            n["replaces"] = [e["i"] for e in ents]
+        with LOCK:
+            write_entries(sid, new)
+        log("meeting %s: lines %d–%d re-transcribed as %s (%d → %d lines)" % (sid, a, b, lang, len(ents), len(new)))
+        ai_enqueue("lines", sid)
+        meta = load_meta(sid)
+        if meta and meta.get("status") == "done":
+            write_transcripts(d, meta)
+    except Exception:
+        log("reblock %s failed:\n%s" % (sid, traceback.format_exc()))
+    finally:
+        with LOCK:
+            REBLOCK_PENDING.discard((sid, a, b))
 
 
 def list_sessions():
@@ -2047,6 +2330,39 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, {"error": "label must be 'Speaker N'"})
             set_speaker_name(sid, label, name)
             return self.send(200, {"label": label, "name": name})
+        if action == "lines":   # delete / restore line pieces (a block)
+            keys = [str(k) for k in (body.get("keys") or []) if EDIT_KEY_RE.match(str(k))][:2000]
+            if not keys:
+                return self.send(400, {"error": "keys required"})
+            set_deleted(sid, keys, bool(body.get("deleted", True)), "deleted")
+            return self.send(200, {"changed": len(keys)})
+        if action == "cut":
+            key = str(body.get("k", ""))
+            if not body.get("undo") and not EDIT_KEY_RE.match(key):
+                return self.send(400, {"error": "k required"})
+            return self.send(200, {"changed": cut_meeting(sid, key, bool(body.get("undo")))})
+        if action == "split":
+            key = str(body.get("k", ""))
+            if not EDIT_KEY_RE.match(key):
+                return self.send(400, {"error": "k required"})
+            try:
+                return self.send(200, {"id": split_meeting(sid, key)})
+            except ValueError as e:
+                return self.send(409, {"error": str(e)})
+        if action == "reblock":
+            lang = str(body.get("language", "")).lower()
+            try:
+                a, b = int(body.get("from")), int(body.get("to"))
+            except (TypeError, ValueError):
+                return self.send(400, {"error": "from/to must be line indices"})
+            if not LANG_RE.match(lang):
+                return self.send(400, {"error": "language must be a two-letter code or auto"})
+            with LOCK:
+                if (sid, a, b) in REBLOCK_PENDING:
+                    return self.send(200, {"started": False})
+                REBLOCK_PENDING.add((sid, a, b))
+            threading.Thread(target=reblock, args=(sid, a, b, lang), daemon=True).start()
+            return self.send(200, {"started": True})
         if action == "edit":
             key = str(body.get("k", ""))
             text = " ".join(str(body.get("text") or "").split())[:4000]
@@ -2057,8 +2373,12 @@ class Handler(BaseHTTPRequestHandler):
         if action == "summarize":
             if not AI_ON:
                 return self.send(409, {"error": "AI is off (MEETINGS_AI=0)"})
-            mode = ("final" if meta.get("status") == "done" else "live") + ("_tr" if body.get("translate") else "")
-            mode = {"live_tr": "tr"}.get(mode, mode)
+            if body.get("translate"):
+                if not TRANSLATE:
+                    return self.send(409, {"error": "translation is off (MEETINGS_TRANSLATE empty)"})
+                ai_enqueue("trsum", sid)
+                return self.send(200, {"queued": "translate summary"})
+            mode = "final" if meta.get("status") == "done" else "live"
             ai_enqueue("summary", sid, mode)
             return self.send(200, {"queued": mode})
         if action == "translate":
@@ -2103,16 +2423,18 @@ class Handler(BaseHTTPRequestHandler):
         d = sdir(sid)
         files = [f for f in FILES if os.path.exists(os.path.join(d, f))]
         public = {k: meta.get(k) for k in ("id", "started", "ended", "audio_sec", "status", "final", "language",
-                                           "source", "filename", "progress", "error")}
-        segs = session_segments(meta)
+                                           "source", "filename", "progress", "error", "split_from", "split_to")}
+        segs = session_segments(meta, include_deleted=True)
         for s in segs:
             s.pop("speaker_plain", None)
         notes = read_notes(d)
         self.send(200, {"meta": public, "segments": segs, "files": files, "memo": notes["memo"],
                         "agenda": notes["agenda"], "summary": read_json(os.path.join(d, "summary.json")),
                         "ai": {"enabled": AI_ON, "translate": TRANSLATE, "summary_min": SUMMARY_MIN,
-                               "summary_busy": bool(ai_busy(sid, "summary")), "lines_busy": bool(ai_busy(sid, "lines")),
-                               "translating": [list(r) for r in ai_busy(sid, "translate")]}})
+                               "summary_busy": bool(ai_busy(sid, "summary") or ai_busy(sid, "trsum")),
+                               "lines_busy": bool(ai_busy(sid, "lines")),
+                               "translating": [list(r) for r in ai_busy(sid, "translate")],
+                               "reblocking": [[a, b] for s_, a, b in list(REBLOCK_PENDING) if s_ == sid]}})
 
     def file(self, sid, name):
         path = os.path.join(sdir(sid), name)

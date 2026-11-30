@@ -30,9 +30,13 @@ nav{border-right:1px solid var(--line);overflow-y:auto}
 nav a.hit .m{white-space:normal;color:var(--text);font-size:13px}
 nav a.hit mark{background:var(--mark);color:inherit;border-radius:2px}
 .ln{position:relative}
-.ln .eb{position:absolute;left:-19px;top:1px;border:0;background:none;padding:0 4px;color:var(--muted);font-size:13px;opacity:0}
-.ln:hover .eb,.ln .eb:focus{opacity:1}
-@media (hover:none){.ln .eb{opacity:.6}}
+.ln .eb{border:0;background:none;padding:0 4px;margin-left:2px;color:var(--accent);font-size:13px;vertical-align:baseline}
+.ln .eb:hover{text-decoration:underline}
+.blk.del .x{text-decoration:line-through;color:var(--muted)}
+.blk.del{opacity:.7}
+.why{font-size:11.5px;color:var(--warn);margin:8px 0 0 72px}
+body.editmode #lp{background:repeating-linear-gradient(135deg,transparent 0 14px,var(--hover) 14px 15px)}
+.editbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 10px;margin-bottom:8px;border:1px dashed var(--accent);border-radius:8px;font-size:13px;color:var(--accent);background:var(--panel)}
 mark.ed{background:var(--edit);color:inherit;border-radius:3px;padding:0 2px;cursor:help}
 del.ed{color:var(--muted);cursor:help}
 .editbox textarea{margin:2px 0 4px}
@@ -76,9 +80,10 @@ ul.ag li{margin:4px 0}
 .topic:first-child{margin-top:0;border-top:0}
 .blk{position:relative;border-radius:8px;padding:2px 6px;margin:0 -6px}
 .blk:hover{background:var(--hover)}
-.blk .trb{position:absolute;top:4px;right:6px;font-size:11.5px;padding:1px 8px;opacity:0;transition:opacity .12s}
-.blk:hover .trb,.blk .trb:focus{opacity:1}
-@media (hover:none){.blk .trb{opacity:.75}}
+.blk .bacts{position:absolute;top:4px;right:6px;display:flex;gap:4px;opacity:0;transition:opacity .12s}
+.blk .bacts button{font-size:11.5px;padding:1px 8px}
+.blk:hover .bacts,.blk .bacts:focus-within,.blk .bacts.busy{opacity:1}
+@media (hover:none){.blk .bacts{opacity:.75}}
 .sprow{font-weight:600;font-size:13px;margin:10px 0 2px 72px;cursor:pointer;width:max-content}
 .sprow:hover{text-decoration:underline}
 .sp1{color:#2b63d9}.sp2{color:#c0392b}.sp3{color:#2e8b57}.sp4{color:#8e44ad}.sp5{color:#d35400}.sp6{color:#16a085}
@@ -122,7 +127,8 @@ del.fx{color:var(--muted);cursor:help}
 </div>
 <script>
 const $=s=>document.querySelector(s);
-let st=null,cur=location.hash.slice(1)||null,built=null,keys={},dirty=false,sumLang='en',toast=null,lastD=null,editing=null,pendingJump=null,searchQ='';
+let st=null,cur=location.hash.slice(1)||null,built=null,keys={},dirty=false,sumLang='en',toast=null,lastD=null,editing=null,pendingJump=null,searchQ='',editMode=false;
+function setEditMode(on){editMode=on;document.body.classList.toggle('editmode',on);keys.l='';keys.o='';if(lastD){renderLines(lastD);renderOptions(lastD)}}
 try{sumLang=localStorage.getItem('sumLang')||'en'}catch(_){}
 const player=new Audio();
 const pad=n=>String(n).padStart(2,'0');
@@ -321,16 +327,19 @@ function startEdit(s,row){
 function renderLines(d){
   const box=$('#lines'),v=window.innerWidth>860?$('#lp'):$('#view');
   if(editing)return;   // never re-render under an open editor
-  const k=JSON.stringify([d.meta.progress,d.segments.map(s=>[s.k,s.text,s.parts,s.draft,s.speaker,s.topic,s.edited])]);if(keys.l===k)return;keys.l=k;
+  const k=JSON.stringify([editMode,d.meta.progress,d.ai.reblocking,d.segments.map(s=>[s.k,s.text,s.parts,s.draft,s.speaker,s.topic,s.edited,s.deleted])]);if(keys.l===k)return;keys.l=k;
   const bottom=v.scrollHeight-v.scrollTop-v.clientHeight<120;
   box.textContent='';
-  if(!d.segments.length){box.append(el('div','empty',d.meta.status==='processing'?'Importing the recording ('+(d.meta.progress||'')+') — this page fills in by itself.':'No text yet'));return}
-  // blocks = consecutive lines of one speaker within one topic; each can be translated on hover
+  if(editMode)box.append(el('div','editbar','Edit mode — per block (hover): Delete / Restore · Cut from here (removes the rest) · Split from here (the rest becomes a new meeting) · ✎ after a line edits it. Deleted text is struck through here and left out everywhere else.'));
+  const segs=editMode?d.segments:d.segments.filter(s=>!s.deleted);
+  if(!segs.length){box.append(el('div','empty',d.meta.status==='processing'?'Importing the recording ('+(d.meta.progress||'')+') — this page fills in by itself.':'No text yet'));return}
+  // blocks = consecutive lines of one speaker within one topic (and one deletion state)
   const blocks=[];
-  for(const s of d.segments){const b=blocks[blocks.length-1];if(!b||s.label!==b.label||(s.topic&&s.topic!==b.topic))blocks.push({label:s.label,topic:s.topic||(b&&b.topic),items:[s],newTopic:!!(s.topic&&(!b||s.topic!==b.topic))});else b.items.push(s)}
+  for(const s of segs){const b=blocks[blocks.length-1];if(!b||s.label!==b.label||(s.topic&&s.topic!==b.topic)||(s.deleted||'')!==b.del)blocks.push({label:s.label,topic:s.topic||(b&&b.topic),del:s.deleted||'',items:[s],newTopic:!!(s.topic&&(!b||s.topic!==b.topic))});else b.items.push(s)}
   for(const b of blocks){
     if(b.newTopic)box.append(el('div','topic',b.topic));
-    const w=el('div','blk');
+    if(b.del){const why=b.del.startsWith('moved:')?'moved to the meeting '+b.del.slice(6):b.del==='cut'?'cut off':'deleted';box.append(el('div','why','✂ '+why))}
+    const w=el('div',b.del?'blk del':'blk');
     const s0=b.items[0];
     if(b.label){
       const n=parseInt(b.label.replace(/\D/g,''))||1,sp=el('div','sprow sp'+(((n-1)%6)+1),s0.speaker);
@@ -341,15 +350,34 @@ function renderLines(d){
     for(const s of b.items){
       const r=el('div',s.draft?'ln draft':'ln');r.dataset.w=s.wall;
       const t=el('button','t',clock(s.wall));t.title='Listen to this passage';t.onclick=()=>play(s.start,s.end,t);
-      r.append(t,lineText(s));
-      if(!s.draft){const eb=el('button','eb','✎');eb.title='Edit this line';eb.onclick=()=>startEdit(s,r);r.append(eb)}
+      const x=lineText(s);
+      if(editMode&&!s.draft&&!s.deleted){const eb=el('button','eb','✎');eb.title='Edit this line';eb.onclick=()=>startEdit(s,r);x.append(eb)}
+      r.append(t,x);
       w.append(r);
     }
     const fin=b.items.filter(s=>!s.draft);
-    if(fin.length)w.dataset.a=Math.min(...fin.map(s=>s.i));
-    if(d.ai.translate&&fin.length){
-      const tb=el('button','trb',d.ai.translate.toUpperCase());tb.title='Translate this block to '+(LN[d.ai.translate]||d.ai.translate);
-      tb.onclick=()=>translateBlock(fin,b.label?s0.speaker:'');w.append(tb);
+    if(fin.length&&editMode){
+      w.dataset.a=Math.min(...fin.map(s=>s.i));
+      const acts=el('div','bacts'),bk=fin.map(s=>s.k),first=fin[0].k;
+      const btn=(label,title,fn)=>{const x=el('button',null,label);x.title=title;x.onclick=fn;acts.append(x)};
+      if(b.del)btn('Restore','Bring this block back',()=>lineDel(bk,false));
+      else{
+        btn('Delete','Delete this block (reversible)',()=>lineDel(bk,true));
+        btn('Cut from here','Remove this block and everything after it (reversible)',()=>cutFrom(first));
+        if(d.meta.status==='done')btn('Split from here','This block and everything after it become a new meeting',()=>splitFrom(first,s0));
+      }
+      w.append(acts);
+    }else if(fin.length){
+      const a=Math.min(...fin.map(s=>s.i)),z=Math.max(...fin.map(s=>s.i));
+      w.dataset.a=a;
+      const acts=el('div','bacts');
+      const busy=(d.ai.reblocking||[]).some(r=>r[0]<=z&&r[1]>=a);
+      const rb=el('button',null,busy?'⟳ …':'⟳');rb.title='Transcribe this block again in another language (e.g. a passage in Russian)';rb.disabled=busy;
+      if(busy)acts.classList.add('busy');
+      rb.onclick=()=>reblockAsk(a,z,rb);acts.append(rb);
+      if(d.ai.translate){const tb=el('button',null,d.ai.translate.toUpperCase());tb.title='Translate this block to '+(LN[d.ai.translate]||d.ai.translate);
+        tb.onclick=()=>translateBlock(fin,b.label?s0.speaker:'');acts.append(tb)}
+      w.append(acts);
     }
     box.append(w);
   }
@@ -372,6 +400,32 @@ function jumpToWall(t){
   row.classList.remove('flash');void row.offsetWidth;row.classList.add('flash');
 }
 function jumpEl(tag,cls,text,hhmm){const e=el(tag,cls+' jump',text);e.title='Jump to '+hhmm+' in the transcript';e.onclick=()=>jumpTo(hhmm);return e}
+
+/* --- edit mode: delete / restore, cut, split --- */
+async function lineDel(keysList,del){
+  try{await api('/api/session/'+cur+'/lines',{keys:keysList,deleted:del})}catch(e){alert('Failed: '+e.message);return}
+  keys.l='';keys.o='';tick();
+}
+async function cutFrom(k){
+  if(!confirm('Remove this block and everything after it?\n\nIt is only marked as removed — "Undo cut" brings it back.'))return;
+  try{await api('/api/session/'+cur+'/cut',{k:k})}catch(e){alert('Failed: '+e.message);return}
+  keys.l='';keys.o='';tick();
+}
+async function splitFrom(k,s0){
+  if(!confirm('Split the meeting at '+clock(s0.wall)+'?\n\nThis block and everything after it become a new meeting (audio, text, speakers, corrections). Here they stay marked as moved and can be restored.'))return;
+  let r;try{r=await api('/api/session/'+cur+'/split',{k:k})}catch(e){alert('Split failed: '+e.message);return}
+  if(confirm('New meeting created. Open it now?')){setEditMode(false);location.hash=r.id}else{keys.l='';keys.o='';tick()}
+}
+
+/* --- transcribe one block again in another language --- */
+async function reblockAsk(a,z,btn){
+  const l=(prompt('Transcribe this block again — spoken language?\n\nauto = detect it (good for mixed passages), or ru, de, en, …','auto')||'').trim().toLowerCase();
+  if(!l)return;
+  if(!/^(auto|[a-z]{2})$/.test(l)){alert('Use auto or a two-letter code like ru, de, en.');return}
+  btn.disabled=true;btn.textContent='⟳ …';
+  try{await api('/api/session/'+cur+'/reblock',{from:a,to:z,language:l})}catch(e){alert('Failed: '+e.message);return}
+  keys.l='';setTimeout(tick,1500);
+}
 
 /* --- translation toast --- */
 function hideToast(){toast=null;$('#toast').hidden=true}
@@ -417,9 +471,17 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape')hideToast()});
 
 /* --- right: options + summary --- */
 function renderOptions(d){
-  const fin=d.segments.filter(s=>!s.draft),untr=new Set(fin.filter(s=>s.tr==null).map(s=>s.i)).size;
-  const k=JSON.stringify([d.meta,d.files,d.ai.translating,untr]);if(keys.o===k)return;keys.o=k;
+  const fin=d.segments.filter(s=>!s.draft&&!s.deleted),untr=new Set(fin.filter(s=>s.tr==null).map(s=>s.i)).size;
+  const cutN=d.segments.filter(s=>s.deleted==='cut').length;
+  const k=JSON.stringify([d.meta,d.files,d.ai.translating,untr,editMode,cutN]);if(keys.o===k)return;keys.o=k;
   const o=$('#opt');o.textContent='';
+  const ed=el('div','opt');
+  const eb=el('button',null,editMode?'✓ Done editing':'✎ Edit meeting');eb.title='Edit lines, delete blocks, cut or split the meeting';
+  eb.onclick=()=>setEditMode(!editMode);ed.append(eb);
+  if(cutN){const u=el('button',null,'Undo cut ('+cutN+' lines)');u.onclick=async()=>{await api('/api/session/'+cur+'/cut',{undo:true});keys.l='';keys.o='';tick()};ed.append(u)}
+  for(const n of d.meta.split_to||[]){const a=el('a',null,'continued → '+n.replace('_',' ').slice(0,16));a.href='#'+n;ed.append(a)}
+  if(d.meta.split_from){const a=el('a',null,'← split from '+d.meta.split_from.replace('_',' ').slice(0,16));a.href='#'+d.meta.split_from;ed.append(a)}
+  o.append(ed);
   const dl=el('div','opt');dl.append(el('span','lbl','Downloads'));
   if(!d.files.length)dl.append(el('span','sub','after the meeting'));
   for(const f of d.files){const a=el('a',null,fileLabel(f));a.href='/files/'+cur+'/'+f;dl.append(a)}
@@ -498,6 +560,6 @@ async function tick(){if(await status()){await list();await view()}}
 $('#pause').onclick=async()=>{await api('/api/pause',{paused:!st.paused});tick()};
 $('#end').onclick=async()=>{if(confirm('End the current meeting now?')){await api('/api/end',{});tick()}};
 $('#lang').onchange=async e=>{await api('/api/language',{language:e.target.value});tick()};
-window.onhashchange=async()=>{if(dirty)await saveNotes();editing=null;cur=location.hash.slice(1)||null;built=null;tick()};
+window.onhashchange=async()=>{if(dirty)await saveNotes();editing=null;editMode=false;document.body.classList.remove('editmode');cur=location.hash.slice(1)||null;built=null;tick()};
 tick();setInterval(tick,4000);
 </script></body></html>
