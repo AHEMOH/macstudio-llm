@@ -81,6 +81,11 @@ SPEAKERS = (os.environ.get("MEETINGS_SPEAKERS", "1") == "1"
             and bool(DIARIZE_BIN) and os.access(DIARIZE_BIN, os.X_OK))
 DIARIZE_THRESHOLD = env_float("MEETINGS_DIARIZE_THRESHOLD", 0.6)
 DIAR_LOCK = threading.Lock()
+# Voice embeddings (from the diarizer) keep labels stable between live re-runs and
+# let named voices be recognised in later meetings (VOICES = the local library).
+KEEP_LABEL_SIM = env_float("MEETINGS_KEEP_LABEL_SIM", 0.5)
+RECOGNIZE_SIM = env_float("MEETINGS_RECOGNIZE_SIM", 0.6)
+VOICES = os.path.join(DATA, "voices.json")
 MIN_DBFS = env_float("MEETINGS_MIN_DBFS", -60.0)
 STT_URL = os.environ.get("MEETINGS_STT_URL") or (
     "http://127.0.0.1:%s/v1/audio/transcriptions" % (os.environ.get("VOICESTT_PUBLIC_PORT") or "5006"))
@@ -481,8 +486,29 @@ def maybe_refine(force=False):
         threading.Thread(target=diarize_live, args=(sid,), daemon=True).start()
 
 
+def unit(v):
+    n = math.sqrt(sum(x * x for x in v)) or 1.0
+    return [x / n for x in v]
+
+
+def cosine(a, b):
+    return sum(x * y for x, y in zip(a, b))   # both unit vectors
+
+
+def load_turns(d):
+    """speakers.json → (turns, centroids). Accepts the first format (a bare list)."""
+    sp = read_json(os.path.join(d, "speakers.json"), None)
+    if isinstance(sp, list):
+        return sp, {}
+    if isinstance(sp, dict):
+        return sp.get("turns") or [], sp.get("centroids") or {}
+    return [], {}
+
+
 def diarize(audio, workdir):
-    """→ [[start, end, "Speaker N"], …] in the audio's own timeline, sorted by start."""
+    """→ {"turns": [[start, end, label], …], "centroids": {label: unit vector}} in the
+    audio's own timeline. Labels are "Speaker N"; a voice that matches a label of the
+    previous run of this meeting keeps it, new voices get the next free number."""
     raw = os.path.join(workdir, "diar.raw.json")
     r = subprocess.run([DIARIZE_BIN, "process", audio, "--mode", "offline",
                         "--threshold", str(DIARIZE_THRESHOLD), "--output", raw],
@@ -492,13 +518,102 @@ def diarize(audio, workdir):
         os.remove(raw)
     if r.returncode != 0 or not d:
         raise RuntimeError("diarization rc=%s: %s" % (r.returncode, (r.stderr or r.stdout).strip()[-300:]))
-    names, out = {}, []
-    for a, b, spk in sorted((float(s["startTimeSeconds"]), float(s["endTimeSeconds"]), str(s["speakerId"]))
-                            for s in d.get("segments") or []):
-        if spk not in names:
-            names[spk] = "Speaker %d" % (len(names) + 1)
-        out.append([round(a, 2), round(b, 2), names[spk]])
-    return out
+    segs = sorted((float(s["startTimeSeconds"]), float(s["endTimeSeconds"]), str(s["speakerId"]),
+                   s.get("embedding") or []) for s in d.get("segments") or [])
+    # duration-weighted centroid per raw speaker id, ids in order of first appearance
+    order, acc = [], {}
+    for a, b, spk, emb in segs:
+        if spk not in acc:
+            order.append(spk)
+            acc[spk] = None
+        if emb:
+            w = max(0.1, b - a)
+            acc[spk] = [w * x for x in emb] if acc[spk] is None else [p + w * x for p, x in zip(acc[spk], emb)]
+    cents = {spk: unit(v) for spk, v in acc.items() if v}
+    _old_turns, old = load_turns(workdir)
+    label, used = {}, set()
+    pairs = sorted(((cosine(cents[s], c), s, lbl) for s in cents for lbl, c in old.items()
+                    if len(c) == len(cents[s])), reverse=True)
+    for sim, s, lbl in pairs:
+        if sim >= KEEP_LABEL_SIM and s not in label and lbl not in used:
+            label[s] = lbl
+            used.add(lbl)
+    nums = [int(re.sub(r"\D", "", l) or 0) for l in list(old) + list(label.values())]
+    nxt = max(nums + [0]) + 1
+    for s in order:
+        if s not in label:
+            label[s] = "Speaker %d" % nxt
+            nxt += 1
+    turns = [[round(a, 2), round(b, 2), label[s]] for a, b, s, _e in segs]
+    centroids = dict(old)   # keep voices that dropped out of this run
+    centroids.update({label[s]: [round(x, 5) for x in c] for s, c in cents.items()})
+    return {"turns": turns, "centroids": centroids}
+
+
+# --- speaker names + voice library -------------------------------------------
+
+def read_names(d):
+    return read_json(os.path.join(d, "names.json"), {}) or {}
+
+
+def recognize(d):
+    """Suggest names for unnamed labels from the voice library (marked auto)."""
+    lib = read_json(VOICES, {}) or {}
+    if not lib:
+        return
+    _turns, cents = load_turns(d)
+    names = read_names(d)
+    taken = {v["name"] for v in names.values() if not v.get("auto")}
+    pairs = sorted(((cosine(c, unit(v["centroid"])), lbl, nm) for lbl, c in cents.items()
+                    for nm, v in lib.items() if len(v.get("centroid", [])) == len(c)), reverse=True)
+    auto, done = {}, set()
+    for sim, lbl, nm in pairs:
+        if sim < RECOGNIZE_SIM:
+            break
+        if lbl in done or nm in taken or (lbl in names and not names[lbl].get("auto")):
+            continue
+        auto[lbl] = {"name": nm, "auto": True, "sim": round(sim, 3)}
+        done.add(lbl)
+        taken.add(nm)
+    new = {k: v for k, v in names.items() if not v.get("auto")}
+    new.update(auto)
+    if new != names:
+        write_json(os.path.join(d, "names.json"), new)
+
+
+def set_speaker_name(sid, label, name):
+    d = sdir(sid)
+    with LOCK:
+        names = read_names(d)
+        if name:
+            names[label] = {"name": name, "auto": False}
+            _turns, cents = load_turns(d)
+            c = cents.get(label)
+            if c:   # teach the library this voice (running mean of unit vectors)
+                lib = read_json(VOICES, {}) or {}
+                v = lib.get(name)
+                if v and len(v.get("centroid", [])) == len(c):
+                    n = v.get("n", 1)
+                    lib[name] = {"centroid": [round(x, 5) for x in unit([(p * n + q) for p, q in zip(v["centroid"], c)])],
+                                 "n": n + 1}
+                else:
+                    lib[name] = {"centroid": c, "n": 1}
+                write_json(VOICES, lib)
+        else:
+            names.pop(label, None)
+        write_json(os.path.join(d, "names.json"), names)
+        meta = read_json(os.path.join(d, "meta.json"))
+    if meta and meta.get("status") == "done":
+        write_transcripts(d, meta, final_segments(meta))
+
+
+def display_name(names, label, mark_auto=True):
+    if not label:
+        return None
+    v = names.get(label)
+    if not v:
+        return label
+    return v["name"] + ("?" if v.get("auto") and mark_auto else "")
 
 
 def diarize_live(sid):
@@ -514,6 +629,7 @@ def diarize_live(sid):
             files = [os.path.join(sdir(sid), "chunks", c["file"]) for c in meta["chunks"]]
         if concat_wav(files, tmp):
             write_json(os.path.join(sdir(sid), "speakers.json"), diarize(tmp, sdir(sid)))
+            recognize(sdir(sid))
     except Exception as e:
         log("live diarization of %s failed: %s" % (sid, e))
     finally:
@@ -604,17 +720,27 @@ def srt_time(t):
     return "%02d:%02d:%02d,%03d" % (ms // 3600000, ms // 60000 % 60, ms // 1000 % 60, ms % 1000)
 
 
+def final_segments(meta):
+    """Segments (audio time) a finished meeting's transcript files are built from."""
+    if meta.get("final"):
+        segs = read_json(os.path.join(sdir(meta["id"]), "transcript.json"), None)
+        if segs:
+            return segs
+    return [{"start": e["start"], "end": e["end"], "text": e["text"]} for e in merged_entries(meta)]
+
+
 def write_transcripts(d, meta, segs):
-    turns = read_json(os.path.join(d, "speakers.json"), []) or []
+    turns, _c = load_turns(d)
+    names = read_names(d)
     with open(os.path.join(d, "transcript.txt"), "w", encoding="utf-8") as f:
         f.write("Meeting %s\n\n" % time.strftime("%Y-%m-%d %H:%M", time.localtime(meta["started"])))
         for s in segs:
-            spk = speaker_for(turns, s["start"], s["end"])
+            spk = display_name(names, speaker_for(turns, s["start"], s["end"]), mark_auto=False)
             f.write("[%s] %s%s\n" % (time.strftime("%H:%M:%S", time.localtime(audio_to_wall(meta, s["start"]))),
                                      spk + ": " if spk else "", s["text"]))
     with open(os.path.join(d, "transcript.srt"), "w", encoding="utf-8") as f:
         for i, s in enumerate(segs, 1):
-            spk = speaker_for(turns, s["start"], s["end"])
+            spk = display_name(names, speaker_for(turns, s["start"], s["end"]), mark_auto=False)
             f.write("%d\n%s --> %s\n%s%s\n\n" % (i, srt_time(s["start"]), srt_time(max(s["end"], s["start"] + 0.5)),
                                                  spk + ": " if spk else "", s["text"]))
 
@@ -664,6 +790,7 @@ def _finalize(sid):
         try:
             with DIAR_LOCK:
                 write_json(os.path.join(d, "speakers.json"), diarize(flac, d))
+            recognize(d)
         except Exception as e:
             log("final diarization of %s failed, keeping the live speakers: %s" % (sid, e))
     if not segs:
@@ -680,14 +807,20 @@ def _finalize(sid):
 
 def session_segments(meta):
     d = sdir(meta["id"])
-    turns = read_json(os.path.join(d, "speakers.json"), []) or []
+    turns, _c = load_turns(d)
+    names = read_names(d)
+
+    def seg(wall, text, draft, a, b):
+        lbl = speaker_for(turns, a, b)
+        return {"wall": wall, "text": text, "draft": draft, "label": lbl, "speaker": display_name(names, lbl),
+                "auto": bool(lbl and names.get(lbl, {}).get("auto"))}
+
     if meta.get("status") == "done" and meta.get("final"):
         segs = read_json(os.path.join(d, "transcript.json"), None)
         if segs:
-            return [{"wall": round(audio_to_wall(meta, s["start"]), 2), "text": s["text"], "draft": False,
-                     "speaker": speaker_for(turns, s["start"], s["end"])} for s in segs]
-    return [{"wall": e["wall"], "text": e["text"], "draft": e["draft"],
-             "speaker": speaker_for(turns, e["start"], e["end"])} for e in merged_entries(meta)]
+            return [seg(round(audio_to_wall(meta, s["start"]), 2), s["text"], False, s["start"], s["end"])
+                    for s in segs]
+    return [seg(e["wall"], e["text"], e["draft"], e["start"], e["end"]) for e in merged_entries(meta)]
 
 
 def list_sessions():
@@ -830,7 +963,8 @@ section{overflow-y:auto;padding:14px 24px 40px}
 .ln{display:grid;grid-template-columns:70px 1fr;gap:10px;padding:3px 0}
 .ln .t{color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums;padding-top:2px}
 .ln.draft .x{color:var(--muted);font-style:italic}
-.sp{display:block;font-weight:600;font-size:13px;margin-top:8px}
+.sp{display:block;font-weight:600;font-size:13px;margin-top:8px;cursor:pointer;width:max-content}
+.sp:hover{text-decoration:underline}
 .sp1{color:#2b63d9}.sp2{color:#c0392b}.sp3{color:#2e8b57}.sp4{color:#8e44ad}.sp5{color:#d35400}.sp6{color:#16a085}
 @media (prefers-color-scheme:dark){.sp1{color:#7ea6ff}.sp2{color:#ff7b6b}.sp3{color:#5cc98b}.sp4{color:#c39bff}.sp5{color:#ffad60}.sp6{color:#4fd1c5}}
 .empty{color:var(--muted);text-align:center;padding:48px 16px}
@@ -907,12 +1041,22 @@ async function view(){
   let prev=null;
   for(const s of d.segments){
     const r=el('div',s.draft?'ln draft':'ln'),x=el('span','x');
-    if(s.speaker&&s.speaker!==prev){const n=parseInt(s.speaker.replace(/\D/g,''))||1;x.append(el('span','sp sp'+(((n-1)%6)+1),s.speaker))}
-    if(s.speaker)prev=s.speaker;
+    if(s.label&&s.label!==prev){
+      const n=parseInt(s.label.replace(/\D/g,''))||1,b=el('span','sp sp'+(((n-1)%6)+1),s.speaker);
+      b.title=s.auto?'Recognised voice — click to confirm or correct':'Click to name this speaker';
+      b.onclick=()=>nameSpeaker(s.label,s.auto?s.speaker.replace(/\?$/,''):(s.speaker===s.label?'':s.speaker));
+      x.append(b);
+    }
+    if(s.label)prev=s.label;
     x.append(document.createTextNode(s.text));
     r.append(el('span','t',clock(s.wall)),x);v.append(r)
   }
   if(d.meta.status==='live'&&bottom)v.scrollTop=v.scrollHeight;
+}
+async function nameSpeaker(label,current){
+  const n=prompt('Name for '+label+' (whole meeting; empty = back to "'+label+'"):',current);
+  if(n===null)return;
+  await api('/api/session/'+cur+'/speaker',{label:label,name:n});viewKey='';tick();
 }
 async function tick(){if(await status()){await list();await view()}}
 $('#pause').onclick=async()=>{await api('/api/pause',{paused:!st.paused});tick()};
@@ -989,6 +1133,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, {"language": lang})
         if p == "/api/end":
             return self.send(200, {"ending": request_end("ended on the web page")})
+        m = re.match(r"^/api/session/([0-9_-]+)/speaker$", p)
+        if m and SID_RE.match(m.group(1)):
+            label = str(body.get("label", ""))
+            name = " ".join(str(body.get("name", "")).split())[:60]
+            if not re.match(r"^Speaker \d{1,3}$", label):
+                return self.send(400, {"error": "label must be 'Speaker N'"})
+            if not os.path.isdir(sdir(m.group(1))):
+                return self.send(404, {"error": "not found"})
+            set_speaker_name(m.group(1), label, name)
+            return self.send(200, {"label": label, "name": name})
         m = re.match(r"^/api/session/([0-9_-]+)/delete$", p)
         if m and SID_RE.match(m.group(1)):
             sid = m.group(1)

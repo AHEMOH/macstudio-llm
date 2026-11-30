@@ -328,7 +328,11 @@ Open **`http://mac.home.arpa:8765/`**:
   version of that minute (transcribed in one piece — no words cut at chunk borders).
 - **Speakers:** "Speaker 1, 2, …" — FluidAudio's diarization over the whole meeting,
   re-run every minute and once more at the end (separates voices, not seats, so the
-  loudspeaker's remote participants are separated too).
+  loudspeaker's remote participants are separated too). A voice keeps its number for
+  the whole meeting. **Click a speaker label to name it** — the name applies to the
+  whole meeting and its downloads, and the voice goes into a small local library
+  (`voices.json`): in later meetings a matching voice is named automatically, shown
+  with a `?` (click to confirm or correct).
 - **End of a meeting:** after 10 min without speech, when the mic is unplugged, or with
   **End meeting**. Then the whole meeting is transcribed once more in one piece and
   **Text / SRT / Audio** downloads appear. Silence is never stored.
@@ -379,7 +383,8 @@ the recording half (`com.local.meetings.capture`) runs in the auto-login session
 |---|---|
 | `GET /api/status` | recording state, current meeting, language, backlog |
 | `GET /api/sessions` | meetings, newest first |
-| `GET /api/session/<id>` | one meeting: `segments` = `{wall, text, draft, speaker}` |
+| `GET /api/session/<id>` | one meeting: `segments` = `{wall, text, draft, label, speaker, auto}` (`label` = "Speaker N", `speaker` = its name if set) |
+| `POST /api/session/<id>/speaker` `{"label":"Speaker 2","name":"…"}` | name a speaker (empty name = reset) |
 | `GET /api/live?since=<i>` | new live lines of all meetings after index `i` (`kind`: `draft` or `refined`; a `refined` line's `block` = the chunk range whose drafts it replaces) |
 | `GET /files/<id>/transcript.txt` · `.srt` · `audio.flac` | downloads |
 | `POST /api/pause` `{"paused":true}` · `/api/language` `{"language":"de"}` · `/api/end` | controls (JSON body required) |
