@@ -1527,9 +1527,103 @@ MCP_LOCK = threading.Lock()
 PRIVACY_RULES = (
     "PRIVACY — the output goes to external agents: never output names of people (replace them by a neutral "
     "role such as 'the PhD candidate', 'the supervisor', 'a clinician', 'a team member'); leave out personal "
-    "and private matters entirely (family, private plans, job applications, HR, salaries, health or "
-    "circumstances of participants, contact data, locations of people); no verbatim quotes. Keep project "
-    "facts: methods, analyses, data sets, cohorts, numbers, decisions, tasks, timelines, open questions.")
+    "and private matters entirely — family, private life, where someone lives or would move, career, PhD, "
+    "hiring, application or HR matters of individuals, salaries, health or circumstances of participants, "
+    "opinions about colleagues, contact data; if a question asks about such matters, decline. No verbatim "
+    "quotes. Keep project facts: methods, analyses, data sets, cohorts, numbers, decisions, tasks, timelines, "
+    "open questions.")
+PRIVATE_REPLY = "This concerns personal matters and is not shared."
+FILTER_PROMPT = (
+    "You are a strict privacy filter for text that leaves the organisation for external agents. Remove every "
+    "statement about individual people's personal or private matters: family, private life, where someone lives "
+    "or wants to live or move, career, PhD, hiring, application or HR matters of individuals, salaries, health or "
+    "personal circumstances, opinions about colleagues, contact data, and any person names. Keep project and study "
+    "content unchanged (methods, analyses, data, cohorts, results, decisions, tasks with roles, timelines, open "
+    "questions). Examples of statements to REMOVE completely: 'a researcher wants to do the PhD remotely from "
+    "Berlin', 'the candidate does not want to move to another city', 'someone has a family', 'a team member is "
+    "applying for a position', 'the student's thesis deadline'. Do not add or rephrase anything else.")
+
+
+def personal_ranges(sid):
+    """Wall-clock ranges of a meeting's topics that are mainly personal / HR — excluded from
+    everything the MCP hands out (cached per summary version). Privacy first: a topic that
+    mixes personal and project matters is excluded too."""
+    d = sdir(sid)
+    meta = load_meta(sid)
+    summ = read_json(os.path.join(d, "summary.json"), None)
+    if not meta or not summ or not (summ.get("en") or {}).get("topics"):
+        return []
+    cache = read_json(os.path.join(d, "mcp_private.json"), None)
+    if cache and cache.get("src") == summ.get("updated"):
+        return cache["ranges"]
+    topics = summ["en"]["topics"]
+    res, _raw = llm([{"role": "system", "content":
+                      "Which of these meeting topics are about personal, private, career, PhD, hiring, application "
+                      "or HR matters of individual people — fully OR partly? Answer with JSON only: "
+                      "{\"personal\": [topic numbers]}"},
+                     {"role": "user", "content": "\n".join("%d. %s — %s" % (n, t.get("title", ""), t.get("summary", ""))
+                                                           for n, t in enumerate(topics, 1))}],
+                    max_tokens=100, temperature=0.0, tag="MCP private-topics %s" % sid)
+    day0 = time.localtime(meta["started"])
+
+    def at(hhmm, end=False):
+        m = re.match(r"^(\d{1,2}):(\d{2})", hhmm or "")
+        if not m:
+            return None
+        t = time.mktime((day0.tm_year, day0.tm_mon, day0.tm_mday, int(m.group(1)), int(m.group(2)), 0, 0, 0, -1))
+        return t + 59 if end else t
+
+    ranges = []
+    for n in res.get("personal") or []:
+        try:
+            t = topics[int(n) - 1]
+        except (ValueError, TypeError, IndexError):
+            continue
+        a, b = at(t.get("from")), at(t.get("to") or t.get("from"), True)
+        if a and b:
+            ranges.append([a - 30, b + 30])
+    write_json(os.path.join(d, "mcp_private.json"), {"src": summ.get("updated"), "ranges": ranges})
+    if ranges:
+        log("MCP %s: %d personal topic range(s) excluded" % (sid, len(ranges)))
+    return ranges
+
+
+def is_private(sid, wall, cache={}):
+    r = cache.get(sid)
+    if r is None:
+        r = cache[sid] = personal_ranges(sid)
+    return any(a <= wall <= b for a, b in r)
+
+
+def privacy_gate(question):
+    """True if a question asks about individuals' personal matters → declined before any lookup."""
+    res, _raw = llm([{"role": "system", "content":
+                      "Decide whether a question from an external agent asks about personal or private matters of "
+                      "individual people: family, private life, where someone lives or would move, career, PhD, "
+                      "hiring, application or HR matters of a person, salary, health, opinions about colleagues, or "
+                      "who exactly said what. Questions about the project or study itself (methods, data, analyses, "
+                      "decisions, tasks by role, timelines, open questions) are not personal. Answer with JSON only: "
+                      "{\"personal\": true or false}"},
+                     {"role": "user", "content": question}], max_tokens=30, temperature=0.0, tag="MCP gate")
+    return bool(res.get("personal"))
+
+
+def privacy_filter_text(text, tag):
+    """Third layer: an independent pass over an outgoing answer."""
+    if not text:
+        return text
+    res, _raw = llm([{"role": "system", "content": FILTER_PROMPT + " If nothing project-related remains, the answer "
+                      "is exactly: '%s'. Answer with JSON only: {\"text\": \"the filtered text\"}" % PRIVATE_REPLY},
+                     {"role": "user", "content": text}], max_tokens=200 + len(text) // 2, temperature=0.0, tag=tag)
+    return " ".join(str(res.get("text") or "").split()) or PRIVATE_REPLY
+
+
+def privacy_filter_json(obj, tag):
+    res, _raw = llm([{"role": "system", "content": FILTER_PROMPT + " Return the same JSON with such list items "
+                      "removed and such sentences deleted from strings (same keys). Answer with JSON only."},
+                     {"role": "user", "content": json.dumps(obj, ensure_ascii=False)}],
+                    max_tokens=400 + len(json.dumps(obj)) // 2, temperature=0.0, tag=tag)
+    return res if isinstance(res, dict) else obj
 
 
 def known_names():
@@ -1581,7 +1675,18 @@ def mcp_brief(sid):
     if cache and cache.get("src") == summ.get("updated") and cache.get("title") == meeting_title(meta):
         return redact_obj(cache["brief"], known_names())
     en = summ["en"]
-    src = {"title": meeting_title(meta), "summary": en.get("summary", ""), "topics": en.get("topics", []),
+    priv = personal_ranges(sid)
+    day0 = time.localtime(meta["started"])
+
+    def topic_private(t):
+        m = re.match(r"^(\d{1,2}):(\d{2})", t.get("from") or "")
+        if not m:
+            return False
+        w = time.mktime((day0.tm_year, day0.tm_mon, day0.tm_mday, int(m.group(1)), int(m.group(2)), 0, 0, 0, -1))
+        return any(a <= w + 30 <= b for a, b in priv)
+
+    src = {"title": meeting_title(meta), "summary": en.get("summary", ""),
+           "topics": [t for t in en.get("topics", []) if not topic_private(t)],
            "decisions": en.get("decisions", []), "action_items": en.get("action_items", []),
            "open_questions": en.get("open_questions", []), "goals": en.get("goals", []), "notes": en.get("notes", []),
            "agenda": [{"item": a["item"], "status": a["status"], "answer": a.get("answer_en", "")}
@@ -1593,6 +1698,8 @@ def mcp_brief(sid):
                      {"role": "user", "content": json.dumps(src, ensure_ascii=False)}],
                     max_tokens=600 + len(json.dumps(src)) // 2, temperature=0.1, tag="MCP brief %s" % sid)
     remember_names(res.get("names_found"))
+    res.pop("names_found", None)
+    res = privacy_filter_json(res, "MCP brief-filter %s" % sid)   # third layer, independent pass
     brief = {"meeting_id": sid, "date": time.strftime("%Y-%m-%d", time.localtime(meta["started"])),
              "time": time.strftime("%H:%M", time.localtime(meta["started"])),
              "duration_min": round((meta.get("audio_sec") or 0) / 60),
@@ -1636,17 +1743,21 @@ def mcp_overview(since=None, limit=10):
 
 
 def mcp_ask(question, meeting_id=None):
+    if privacy_gate(question):
+        log("MCP ask declined (personal question)")
+        return {"answer": PRIVATE_REPLY}
     names = known_names()
+    priv = {}   # per-call cache of personal ranges
     if meeting_id:
         meta = load_meta(meeting_id)
         if not meta or meta.get("status") != "done":
             return {"answer": "Unknown or unfinished meeting."}
-        segs = session_segments(meta)
+        segs = [s for s in session_segments(meta) if not is_private(meeting_id, s["wall"], priv)]
         day = time.strftime("%Y-%m-%d", time.localtime(meta["started"]))
         material = "Meeting %s:\n%s" % (day, "\n".join(
             "[%s] %s" % (time.strftime("%H:%M", time.localtime(s["wall"])), s["text"]) for s in segs))[:150000]
     else:
-        hits = vsearch(question, limit=10)
+        hits = [h for h in vsearch(question, limit=14) if not is_private(h["session"], h["wall"], priv)][:10]
         material = "\n\n".join("Meeting %s %s:\n%s" % (
             time.strftime("%Y-%m-%d", time.localtime((load_meta(h["session"]) or {}).get("started") or h["wall"])),
             time.strftime("%H:%M", time.localtime(h["wall"])),
@@ -1660,7 +1771,9 @@ def mcp_ask(question, meeting_id=None):
                      {"role": "user", "content": "Material:\n%s\n\nQuestion: %s" % (material, question)}],
                     max_tokens=900, temperature=0.2, timeout=600, tag="MCP ask")
     remember_names(res.get("names_found"))
-    return {"answer": redact(" ".join(str(res.get("answer") or "").split()), known_names() | names)}
+    answer = " ".join(str(res.get("answer") or "").split())
+    answer = privacy_filter_text(answer, "MCP ask-filter")   # third layer, independent pass
+    return {"answer": redact(answer, known_names() | names)}
 
 
 MCP_TOOLS = [
