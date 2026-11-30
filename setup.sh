@@ -2976,6 +2976,11 @@ render_services() {
      && install_if_different "$REPO_DIR/services/dashboard-ui.html" "$LIBEXEC_DIR/dashboard-ui.html" 644; then
     changed=$((changed+1)); ok "updated $LIBEXEC_DIR/dashboard-ui.html"
   fi
+  # Same for the meeting recorder's page (meetings-server.py reads it per request).
+  if [ -f "$REPO_DIR/services/meetings-ui.html" ] \
+     && install_if_different "$REPO_DIR/services/meetings-ui.html" "$LIBEXEC_DIR/meetings-ui.html" 644; then
+    changed=$((changed+1)); ok "updated $LIBEXEC_DIR/meetings-ui.html"
+  fi
   # A .py-only change doesn't touch the plist, so render_all_plists sees no
   # diff and never restarts the daemon — it would keep running stale code.
   local _lbl
@@ -4537,7 +4542,7 @@ menu_uninstall() {
     /bin/rm -f "$PLIST_DIR/$label.plist"
   done
   remove_meetings_capture
-  /bin/rm -rf "$LIBEXEC_DIR"/meetings-server.py
+  /bin/rm -rf "$LIBEXEC_DIR"/meetings-server.py "$LIBEXEC_DIR"/meetings-ui.html
   /bin/rm -rf "$LIBEXEC_DIR"/start-*.sh "$LIBEXEC_DIR"/ondemand-proxy.py \
               "$LIBEXEC_DIR"/silicon-exporter.py \
               "$LIBEXEC_DIR"/ondemand-exporter.py "$LIBEXEC_DIR"/llm-watchdog.sh \

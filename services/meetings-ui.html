@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Meetings</title>
+<!-- Page of com.local.meetings (services/meetings-server.py serves it from disk on every
+     request — a change here needs no daemon restart). -->
+<style>
+:root{--bg:#f6f6f4;--panel:#fff;--text:#1c1c1a;--muted:#6d6d68;--line:#e2e2dd;--hover:#efefeb;--accent:#2b63d9;--rec:#d03b3b;--warn:#b7791f;--ok:#2e8b57;--mark:#fff0a8;--shadow:0 6px 24px rgba(0,0,0,.14)}
+@media (prefers-color-scheme:dark){:root{--bg:#151514;--panel:#1e1e1c;--text:#ebebe8;--muted:#9b9b95;--line:#32322e;--hover:#252523;--accent:#7ea6ff;--rec:#ff6b6b;--warn:#e0b04a;--ok:#5cc98b;--mark:#5c4b00;--shadow:0 6px 24px rgba(0,0,0,.5)}}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
+header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+.st{display:flex;align-items:center;gap:8px;font-weight:600}
+.dot{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
+.dot.rec{background:var(--rec);animation:blink 1.6s ease-in-out infinite}
+.dot.warn{background:var(--warn)}
+@keyframes blink{50%{opacity:.3}}
+.sub{color:var(--muted);font-size:13px}
+.grow{flex:1}
+button,select{font:inherit;font-size:14px;padding:5px 12px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);cursor:pointer}
+button:hover,select:hover{border-color:var(--accent)}
+button:disabled{opacity:.6;cursor:default}
+a{color:var(--accent);text-decoration:none}
+#msg{width:100%;font-size:13px;color:var(--warn)}
+#msg:empty{display:none}
+main{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr);min-height:0}
+nav{border-right:1px solid var(--line);overflow-y:auto}
+nav a{display:block;padding:9px 16px;border-bottom:1px solid var(--line);color:inherit}
+nav a.on{background:var(--panel);box-shadow:inset 3px 0 0 var(--accent)}
+nav a.next .d{color:var(--accent)}
+nav .d{font-weight:600;font-size:14px}
+nav .m{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+section{min-height:0;overflow:hidden;display:flex;flex-direction:column}
+.pane{overflow-y:auto;min-height:0}
+.split{flex:1;min-height:0;display:grid;grid-template-columns:minmax(0,1fr) 7px var(--side,400px)}
+#lp{padding:12px 22px 40px}
+.gutter{cursor:col-resize;border-left:1px solid var(--line);background:transparent;touch-action:none}
+.gutter:hover,.gutter.drag{background:var(--line)}
+body.resizing{cursor:col-resize;user-select:none}
+.side{padding:12px 16px 40px;background:var(--bg)}
+.meta{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;color:var(--muted);font-size:13px;margin-bottom:8px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:0 0 12px}
+.card>summary{cursor:pointer;font-weight:600;font-size:14px}
+.card label{display:block;font-size:12.5px;color:var(--muted);margin:10px 0 4px}
+textarea{width:100%;font:inherit;font-size:14px;padding:8px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--text);resize:vertical}
+.opt{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-top:8px;font-size:13.5px}
+.opt .lbl{color:var(--muted);font-size:12.5px;width:100%;margin-top:4px}
+.opt button,.opt select{font-size:13px;padding:3px 10px}
+.tabs{display:inline-flex;gap:4px;margin-left:8px;vertical-align:middle}
+.tabs button{font-size:12px;padding:1px 8px}
+.tabs button.on{border-color:var(--accent);color:var(--accent)}
+.col h5{margin:12px 0 3px;font-size:13.5px}
+.col p{margin:0}
+.col ul{margin:0;padding-left:18px}
+ul.ag{list-style:none;padding-left:0}
+ul.ag li{margin:4px 0}
+.ic{display:inline-block;width:20px;font-weight:700}
+.ag-discussed .ic{color:var(--ok)}.ag-partly .ic{color:var(--warn)}.ag-open .ic{color:var(--muted)}
+.foot{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;margin-top:10px}
+.foot button,.note button{font-size:12.5px;padding:2px 9px}
+.note{margin:6px 0}
+.topic{margin:22px 0 4px;padding-top:8px;border-top:1px solid var(--line);font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.topic:first-child{margin-top:0;border-top:0}
+.blk{position:relative;border-radius:8px;padding:2px 6px;margin:0 -6px}
+.blk:hover{background:var(--hover)}
+.blk .trb{position:absolute;top:4px;right:6px;font-size:11.5px;padding:1px 8px;opacity:0;transition:opacity .12s}
+.blk:hover .trb,.blk .trb:focus{opacity:1}
+@media (hover:none){.blk .trb{opacity:.75}}
+.sprow{font-weight:600;font-size:13px;margin:10px 0 2px 72px;cursor:pointer;width:max-content}
+.sprow:hover{text-decoration:underline}
+.sp1{color:#2b63d9}.sp2{color:#c0392b}.sp3{color:#2e8b57}.sp4{color:#8e44ad}.sp5{color:#d35400}.sp6{color:#16a085}
+@media (prefers-color-scheme:dark){.sp1{color:#7ea6ff}.sp2{color:#ff7b6b}.sp3{color:#5cc98b}.sp4{color:#c39bff}.sp5{color:#ffad60}.sp6{color:#4fd1c5}}
+.ln{display:grid;grid-template-columns:64px minmax(0,1fr);gap:8px;padding:2px 0}
+.ln .t{border:0;background:none;padding:2px 0 0;color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums;text-align:left;cursor:pointer;align-self:start}
+.ln .t:hover,.ln .t.playing{color:var(--accent)}
+.ln .t.playing::after{content:' ▶'}
+.ln.draft .x{color:var(--muted);font-style:italic}
+mark.fx{background:var(--mark);color:inherit;border-radius:3px;padding:0 2px;cursor:help}
+del.fx{color:var(--muted);cursor:help}
+.empty{color:var(--muted);text-align:center;padding:48px 16px}
+.toast{position:fixed;right:20px;bottom:20px;width:min(440px,calc(100vw - 32px));max-height:45vh;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);z-index:10}
+.toast[hidden]{display:none}
+.toast .th{display:flex;align-items:center;gap:8px;padding:10px 12px 6px 14px;font-size:12.5px;color:var(--muted)}
+.toast .th span{flex:1}
+.toast .th button{font-size:12px;padding:1px 8px}
+.toast .tb{padding:0 14px 12px;overflow-y:auto;font-size:14.5px;white-space:pre-wrap}
+.toast .tb.wait{color:var(--muted);font-style:italic}
+@media (max-width:860px){section{display:block;overflow-y:auto}.split{display:flex;flex-direction:column}.pane{overflow:visible}.gutter{display:none}.side{border-top:1px solid var(--line)}#lp{padding:12px 16px 24px}}
+@media (max-width:720px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}nav{max-height:28vh;border-right:0;border-bottom:1px solid var(--line)}.ln{grid-template-columns:56px minmax(0,1fr)}.sprow{margin-left:64px}}
+</style></head><body>
+<header>
+ <div class="st"><span id="dot" class="dot"></span><span id="stxt">…</span></div>
+ <span id="sess" class="sub"></span>
+ <span class="grow"></span>
+ <select id="lang" title="Transcription language of the current meeting"></select>
+ <button id="pause"></button>
+ <button id="end" hidden>End meeting</button>
+ <div id="msg"></div>
+</header>
+<main><nav id="list"></nav><section id="view"></section></main>
+<input type="file" id="file" hidden accept="audio/*,video/*,.m4a,.mp3,.wav,.aac,.flac,.ogg,.opus,.caf,.mp4,.mov,.webm">
+<div class="toast" id="toast" hidden role="status" aria-live="polite">
+ <div class="th"><span id="toastT"></span><button id="toastC">Copy</button><button id="toastX" aria-label="Close">×</button></div>
+ <div class="tb" id="toastB"></div>
+</div>
+<script>
+const $=s=>document.querySelector(s);
+let st=null,cur=location.hash.slice(1)||null,built=null,keys={},dirty=false,sumLang='en',toast=null,lastD=null;
+try{sumLang=localStorage.getItem('sumLang')||'en'}catch(_){}
+const player=new Audio();
+const pad=n=>String(n).padStart(2,'0');
+const clock=ts=>{const d=new Date(ts*1000);return pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds())};
+const hm=ts=>clock(ts).slice(0,5);
+const day=ts=>new Date(ts*1000).toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short'});
+const dur=s=>{s=Math.round(s||0);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?h+' h '+m+' min':m?m+' min':s+' s'};
+function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
+async function api(p,body){const o=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};const r=await fetch(p,o);if(!r.ok)throw new Error(await r.text());return r.json()}
+const CAP={recording:['Recording','rec'],'no-mic':['Microphone not connected',''],paused:['Paused',''],'no-permission':['No microphone permission','warn'],error:['Recording error','warn'],stale:['Capture agent not running','warn'],absent:['Capture agent not running','warn'],stopped:['Capture agent stopped','warn']};
+const LN={en:'English',ru:'Русский',de:'Deutsch'};
+const H={en:{summary:'Summary',topics:'Topics',goals:'Goals',decisions:'Decisions',open_questions:'Open questions',action_items:'Action items',notes:'Notes',agenda:'Your goals & questions'},
+ ru:{summary:'Кратко',topics:'Темы',goals:'Цели',decisions:'Решения',open_questions:'Открытые вопросы',action_items:'Задачи',notes:'Заметки',agenda:'Ваши цели и вопросы'}};
+const ICON={discussed:'✓',partly:'◐',open:'○'};
+function fileLabel(f){return {'transcript.txt':'Text','transcript.srt':'SRT','summary.md':'Summary','audio.flac':'Audio'}[f]||(f.startsWith('transcript.')?'Text '+f.split('.')[1].toUpperCase():f)}
+
+async function status(){
+  try{st=await api('/api/status')}catch(e){$('#stxt').textContent='Server not reachable';$('#dot').className='dot warn';return false}
+  const c=CAP[st.capture.state]||[st.capture.state,''];
+  $('#stxt').textContent=c[0];$('#dot').className='dot '+c[1];
+  const s=st.session;
+  $('#sess').textContent=s?'Meeting since '+hm(s.started)+' · '+dur(s.audio_sec)+' speech':'';
+  $('#pause').textContent=st.paused?'Resume':'Pause';
+  $('#end').hidden=!s;
+  const L=$('#lang');
+  if(!L.options.length)for(const l of st.languages){const o=el('option',null,l==='auto'?'Auto':l.toUpperCase());o.value=l;L.append(o)}
+  if(document.activeElement!==L)L.value=st.language;
+  const m=[];
+  if(st.capture.state==='no-permission')m.push('Allow the microphone for MeetingRecorder on the Mac screen (VNC), or in System Settings › Privacy & Security › Microphone.');
+  if(st.error)m.push(st.error);
+  if(st.ai_error)m.push(st.ai_error);
+  if(st.backlog>3)m.push(st.backlog+' audio chunks waiting for transcription.');
+  $('#msg').textContent=m.join('  ');
+  return true;
+}
+async function list(){
+  const ss=await api('/api/sessions');
+  if(!cur&&ss.length)cur=ss[0].id;
+  const nav=$('#list');nav.textContent='';
+  const nx=el('a','next'+(cur==='next'?' on':''));nx.href='#next';nx.append(el('div','d','＋ Next meeting'),el('div','m','prepare goals, questions, notes'));nav.append(nx);
+  const up=el('a','next');up.href='#';up.append(el('div','d','⇪ Upload recording'),el('div','m','iPhone memo, m4a, mp3, wav, …'));
+  up.onclick=e=>{e.preventDefault();$('#file').click()};nav.append(up);
+  if(!ss.length)nav.append(el('div','empty','No meetings yet'));
+  for(const s of ss){
+    const a=el('a');a.href='#'+s.id;if(s.id===cur)a.className='on';
+    const flag=s.status==='live'?'  ● live':s.status==='finalizing'?'  …':s.status==='processing'?'  ⟳ '+(s.progress||''):s.status==='failed'?'  ⚠ failed':'';
+    a.append(el('div','d',day(s.started)+', '+hm(s.started)+flag));
+    a.append(el('div','m',(s.source==='upload'?'⇪ ':'')+dur(s.audio_sec)+(s.first_words?' · '+s.first_words:(s.filename?' · '+s.filename:''))));
+    nav.append(a);
+  }
+}
+
+/* --- upload of an existing recording --- */
+function uploadFile(f){
+  if(!f)return;
+  toast={upload:true};
+  $('#toastT').textContent='Upload · '+f.name;$('#toastC').hidden=true;
+  const B=$('#toastB');B.className='tb wait';B.textContent='Uploading… 0 %';$('#toast').hidden=false;placeToast();
+  const x=new XMLHttpRequest();
+  x.open('POST','/api/upload');
+  x.setRequestHeader('Content-Type','application/octet-stream');
+  x.setRequestHeader('X-Requested-With','meetings');
+  x.setRequestHeader('X-Filename',encodeURIComponent(f.name));
+  if(f.lastModified)x.setRequestHeader('X-File-Date',String(f.lastModified));
+  if(st&&st.language)x.setRequestHeader('X-Language',st.language);
+  x.upload.onprogress=e=>{if(e.lengthComputable)B.textContent='Uploading… '+Math.round(e.loaded*100/e.total)+' %'};
+  x.onload=()=>{let r={};try{r=JSON.parse(x.responseText)}catch(_){}
+    if(x.status===200&&r.id){B.textContent='Uploaded. Transcribing, finding speakers, correcting — the meeting fills in by itself.';B.className='tb';cur=r.id;location.hash=r.id;setTimeout(hideToast,6000)}
+    else{B.className='tb';B.textContent='Upload failed: '+(r.error||x.status)}};
+  x.onerror=()=>{B.className='tb';B.textContent='Upload failed (network)'};
+  x.send(f);
+}
+
+/* --- notes (goals/questions + memo), autosaved --- */
+async function saveNotes(){
+  if(!built)return;
+  const body={memo:$('#memo').value,agenda:$('#agenda').value};
+  const url=built==='next'?'/api/next':'/api/session/'+built+'/notes';
+  try{await api(url,body);dirty=false;$('#saved').textContent='saved'}catch(e){$('#saved').textContent='not saved: '+e.message}
+}
+const NOTES='<details class="card" open><summary>Goals, questions &amp; notes</summary>'+
+ '<label for="agenda">Your goals and questions — one per line. The AI checks whether each one was discussed.</label><textarea id="agenda" rows="4"></textarea>'+
+ '<label for="memo">Notes — context, names, terms. Helps the AI with corrections and the summary.</label><textarea id="memo" rows="3"></textarea>'+
+ '<div class="sub" id="saved"></div></details>';
+function build(kind){
+  const v=$('#view');v.textContent='';keys={};dirty=false;hideToast();
+  if(kind==='next')v.innerHTML='<div class="pane" style="padding:12px 22px 40px;max-width:760px"><div class="meta"><span><b>Next meeting</b></span><span>Goals and notes entered here are attached to the next meeting when it starts.</span></div>'+NOTES+'</div>';
+  else{
+    v.innerHTML='<div class="split" id="split"><div class="pane" id="lp"><div class="meta" id="mh"></div><div id="lines"></div></div>'+
+    '<div class="gutter" id="gut" title="Drag to resize"></div>'+
+    '<aside class="pane side"><details class="card" open><summary>Meeting</summary><div id="opt"></div></details>'+NOTES+
+    '<details class="card" open id="cs"><summary>AI summary<span class="tabs" id="tabs"></span></summary><div id="sum"></div></details></aside></div>';
+    initSplit();
+    $('#lp').addEventListener('scroll',placeToast,{passive:true});
+  }
+  let t=null;
+  for(const id of ['memo','agenda']){const a=$('#'+id);a.oninput=()=>{dirty=true;$('#saved').textContent='…';clearTimeout(t);t=setTimeout(saveNotes,1000)};a.onblur=()=>{if(dirty)saveNotes()}}
+  built=kind;
+}
+/* --- draggable border between transcript and side panel (width remembered) --- */
+function initSplit(){
+  const sp=$('#split'),g=$('#gut');
+  let w=400;try{w=parseInt(localStorage.getItem('sideW'))||400}catch(_){}
+  const clamp=x=>Math.max(260,Math.min(x,sp.getBoundingClientRect().width-320));
+  sp.style.setProperty('--side',clamp(w)+'px');
+  g.onpointerdown=e=>{
+    e.preventDefault();g.setPointerCapture(e.pointerId);g.classList.add('drag');document.body.classList.add('resizing');
+    g.onpointermove=ev=>{sp.style.setProperty('--side',clamp(sp.getBoundingClientRect().right-ev.clientX)+'px');placeToast()};
+    g.onpointerup=()=>{g.onpointermove=null;g.classList.remove('drag');document.body.classList.remove('resizing');
+      try{localStorage.setItem('sideW',parseInt(getComputedStyle(sp).getPropertyValue('--side')))}catch(_){}};
+  };
+  g.ondblclick=()=>{sp.style.setProperty('--side','400px');try{localStorage.setItem('sideW','400')}catch(_){}};
+}
+function setNotes(memo,agenda){if(dirty)return;for(const [id,val] of [['memo',memo],['agenda',agenda]]){const a=$('#'+id);if(a&&document.activeElement!==a&&a.value!==(val||''))a.value=val||''}}
+
+/* --- left: meeting line + transcript --- */
+function renderMeta(d){
+  const k=JSON.stringify(d.meta);if(keys.m===k)return;keys.m=k;
+  const m=$('#mh');m.textContent='';
+  m.append(el('span',null,day(d.meta.started)+', '+hm(d.meta.started)+(d.meta.ended?'–'+hm(d.meta.ended):'')));
+  m.append(el('span',null,dur(d.meta.audio_sec)+' speech'));
+  const sl={live:'● live',finalizing:'finishing…',processing:'⟳ importing: '+(d.meta.progress||''),failed:'⚠ '+(d.meta.error||'failed')}[d.meta.status];if(sl)m.append(el('span',null,sl));
+  if(d.meta.source==='upload')m.append(el('span',null,'⇪ '+(d.meta.filename||'uploaded')));
+}
+function play(a,b,btn){
+  player.pause();
+  document.querySelectorAll('.t.playing').forEach(e=>e.classList.remove('playing'));
+  if(btn.dataset.on==='1'){btn.dataset.on='';return}
+  document.querySelectorAll('.t').forEach(e=>e.dataset.on='');
+  btn.dataset.on='1';btn.classList.add('playing');
+  player.src='/api/session/'+cur+'/clip?start='+a.toFixed(2)+'&end='+b.toFixed(2);
+  player.onended=()=>{btn.classList.remove('playing');btn.dataset.on=''};
+  player.play().catch(()=>{btn.classList.remove('playing');btn.dataset.on=''});
+}
+async function nameSpeaker(label,current){
+  const n=prompt('Name for '+label+' (whole meeting; empty = back to "'+label+'"):',current);
+  if(n===null)return;
+  await api('/api/session/'+cur+'/speaker',{label:label,name:n});keys.l='';tick();
+}
+function lineText(s){
+  const x=el('span','x');
+  if(s.parts){for(const [txt,orig] of s.parts){
+    if(orig==null)x.append(document.createTextNode(txt+' '));
+    else if(txt===''){const dl=el('del','fx',orig);dl.title='removed by the AI correction';x.append(dl,document.createTextNode(' '))}
+    else{const mk=el('mark','fx',txt);mk.title='heard: '+(orig||'—');x.append(mk,document.createTextNode(' '))}
+  }}else x.append(document.createTextNode(s.text));
+  return x;
+}
+function renderLines(d){
+  const box=$('#lines'),v=window.innerWidth>860?$('#lp'):$('#view');
+  const k=JSON.stringify([d.meta.progress,d.segments.map(s=>[s.i,s.text,s.parts,s.draft,s.speaker,s.topic])]);if(keys.l===k)return;keys.l=k;
+  const bottom=v.scrollHeight-v.scrollTop-v.clientHeight<120;
+  box.textContent='';
+  if(!d.segments.length){box.append(el('div','empty',d.meta.status==='processing'?'Importing the recording ('+(d.meta.progress||'')+') — this page fills in by itself.':'No text yet'));return}
+  // blocks = consecutive lines of one speaker within one topic; each can be translated on hover
+  const blocks=[];
+  for(const s of d.segments){const b=blocks[blocks.length-1];if(!b||s.label!==b.label||(s.topic&&s.topic!==b.topic))blocks.push({label:s.label,topic:s.topic||(b&&b.topic),items:[s],newTopic:!!(s.topic&&(!b||s.topic!==b.topic))});else b.items.push(s)}
+  for(const b of blocks){
+    if(b.newTopic)box.append(el('div','topic',b.topic));
+    const w=el('div','blk');
+    const s0=b.items[0];
+    if(b.label){
+      const n=parseInt(b.label.replace(/\D/g,''))||1,sp=el('div','sprow sp'+(((n-1)%6)+1),s0.speaker);
+      sp.title=s0.auto?'Recognised voice — click to confirm or correct':'Click to name this speaker';
+      sp.onclick=()=>nameSpeaker(b.label,s0.auto?s0.speaker.replace(/\?$/,''):(s0.speaker===b.label?'':s0.speaker));
+      w.append(sp);
+    }
+    for(const s of b.items){
+      const r=el('div',s.draft?'ln draft':'ln');
+      const t=el('button','t',clock(s.wall));t.title='Listen to this passage';t.onclick=()=>play(s.start,s.end,t);
+      r.append(t,lineText(s));w.append(r);
+    }
+    const fin=b.items.filter(s=>!s.draft);
+    if(fin.length)w.dataset.a=Math.min(...fin.map(s=>s.i));
+    if(d.ai.translate&&fin.length){
+      const tb=el('button','trb',d.ai.translate.toUpperCase());tb.title='Translate this block to '+(LN[d.ai.translate]||d.ai.translate);
+      tb.onclick=()=>translateBlock(fin,b.label?s0.speaker:'');w.append(tb);
+    }
+    box.append(w);
+  }
+  if(d.meta.status==='live'&&bottom)v.scrollTop=v.scrollHeight;
+}
+
+/* --- translation toast --- */
+function hideToast(){toast=null;$('#toast').hidden=true}
+async function translateBlock(items,speaker){
+  const a=Math.min(...items.map(s=>s.i)),b=Math.max(...items.map(s=>s.i));
+  toast={a,b,title:(speaker?speaker+' · ':'')+clock(items[0].wall)+'–'+clock(items[items.length-1].wall).slice(0,5)};
+  showToast();
+  if(items.some(s=>!s.tr)){
+    try{await api('/api/session/'+cur+'/translate',{from:a,to:b})}catch(e){$('#toastB').textContent='Translation failed: '+e.message;return}
+    // poll faster than the page tick until this block is translated
+    for(let k=0;k<40&&toast&&toast.a===a;k++){await new Promise(r=>setTimeout(r,1000));
+      try{const d=await api('/api/session/'+cur);lastD=d;showToast();if(d.segments.filter(s=>!s.draft&&s.i>=a&&s.i<=b).every(s=>s.tr))break}catch(_){}}
+  }
+}
+function showToast(){
+  if(!toast||toast.upload||!lastD)return;
+  const items=lastD.segments.filter(s=>!s.draft&&s.i>=toast.a&&s.i<=toast.b);
+  const done=items.length&&items.every(s=>s.tr);
+  $('#toastT').textContent=(LN[lastD.ai.translate]||lastD.ai.translate)+' · '+toast.title;
+  const B=$('#toastB');B.className='tb'+(done?'':' wait');
+  B.textContent=done?items.map(s=>s.tr).join(' '):'Translating…';
+  $('#toastC').hidden=!done;
+  $('#toast').hidden=false;
+  placeToast();
+}
+// The translation window sits right at its block (below the button, or above if there is
+// no room) and follows it while the transcript scrolls. Uploads keep the corner.
+function placeToast(){
+  const T=$('#toast');if(T.hidden||!toast)return;
+  if(toast.upload){T.style.left=T.style.top='';T.style.right='20px';T.style.bottom='20px';return}
+  const blk=document.querySelector('.blk[data-a="'+toast.a+'"]');if(!blk)return;
+  const r=blk.getBoundingClientRect(),w=T.offsetWidth,h=T.offsetHeight,m=12;
+  let left=Math.max(m,Math.min(r.right-w,window.innerWidth-w-m));
+  let top=r.top+30;
+  if(top+h>window.innerHeight-m)top=r.top-h-6>m?r.top-h-6:Math.max(m,window.innerHeight-h-m);
+  T.style.right=T.style.bottom='auto';T.style.left=left+'px';T.style.top=top+'px';
+}
+window.addEventListener('resize',placeToast);
+$('#toastX').onclick=hideToast;
+$('#file').onchange=e=>{uploadFile(e.target.files[0]);e.target.value=''};
+$('#toastC').onclick=async()=>{try{await navigator.clipboard.writeText($('#toastB').textContent);$('#toastC').textContent='Copied';setTimeout(()=>$('#toastC').textContent='Copy',1200)}catch(_){}};
+document.addEventListener('keydown',e=>{if(e.key==='Escape')hideToast()});
+
+/* --- right: options + summary --- */
+function renderOptions(d){
+  const fin=d.segments.filter(s=>!s.draft),untr=fin.filter(s=>!s.tr).length;
+  const k=JSON.stringify([d.meta,d.files,d.ai.translating,untr]);if(keys.o===k)return;keys.o=k;
+  const o=$('#opt');o.textContent='';
+  const dl=el('div','opt');dl.append(el('span','lbl','Downloads'));
+  if(!d.files.length)dl.append(el('span','sub','after the meeting'));
+  for(const f of d.files){const a=el('a',null,fileLabel(f));a.href='/files/'+cur+'/'+f;dl.append(a)}
+  o.append(dl);
+  if(d.ai.translate&&fin.length){
+    const tr=el('div','opt');tr.append(el('span','lbl','Translation ('+(LN[d.ai.translate]||d.ai.translate)+') — hover a block and click '+d.ai.translate.toUpperCase()+' to translate just that part'));
+    const busy=d.ai.translating.length>0;
+    const b=el('button',null,busy?'Translating…':(untr?'Translate whole meeting ('+untr+' lines)':'Everything translated'));b.disabled=busy||!untr;
+    b.onclick=async()=>{b.disabled=true;b.textContent='Translating…';await api('/api/session/'+cur+'/translate',{});keys.o='';tick()};
+    tr.append(b);o.append(tr);
+  }
+  if(d.meta.status==='failed'){
+    const fl=el('div','opt');const del=el('button',null,'Delete');
+    del.onclick=async()=>{await api('/api/session/'+cur+'/delete',{});cur=null;built=null;history.replaceState(null,'',location.pathname);tick()};
+    fl.append(el('span','sub',d.meta.error||'Import failed'),del);o.append(fl);
+  }
+  if(d.meta.status==='done'){
+    const re=el('div','opt');re.append(el('span','lbl','Transcribe again in another language (e.g. German) — corrections and summary are redone'));
+    const sel=el('select');for(const l of st.languages){const op=el('option',null,l==='auto'?'Auto':l.toUpperCase());op.value=l;sel.append(op)}
+    sel.value=d.meta.language||st.language;
+    const rb=el('button',null,'Re-transcribe');
+    rb.onclick=async()=>{if(!confirm('Transcribe this meeting again as '+sel.value.toUpperCase()+'?'))return;await api('/api/session/'+cur+'/retranscribe',{language:sel.value});keys={};tick()};
+    const del=el('button',null,'Delete meeting');del.onclick=async()=>{if(!confirm('Delete this meeting (text and audio)?'))return;await api('/api/session/'+cur+'/delete',{});cur=null;built=null;history.replaceState(null,'',location.pathname);tick()};
+    re.append(sel,rb,del);o.append(re);
+  }
+}
+function renderSummary(d){
+  const box=$('#cs');
+  if(!d.ai.enabled){box.hidden=true;return}
+  const s=d.summary;const k=JSON.stringify([s&&s.updated,d.ai.summary_busy,d.ai.lines_busy,sumLang]);if(keys.s===k)return;keys.s=k;
+  const w=$('#sum');w.textContent='';
+  const langs=['en'].concat(d.ai.translate?[d.ai.translate]:[]);
+  if(!langs.includes(sumLang))sumLang='en';
+  const tb=$('#tabs');tb.textContent='';
+  if(langs.length>1)for(const l of langs){const b=el('button',l===sumLang?'on':'',l.toUpperCase());b.onclick=e=>{e.preventDefault();sumLang=l;try{localStorage.setItem('sumLang',l)}catch(_){}renderSummary(d)};tb.append(b)}
+  const trBtn=label=>{const b=el('button',null,d.ai.summary_busy?'Working…':label);b.disabled=!!d.ai.summary_busy;b.onclick=async()=>{b.disabled=true;await api('/api/session/'+cur+'/summarize',{translate:true});keys.s='';tick()};return b};
+  if(!s)w.append(el('div','sub note','The summary appears after the first minutes of conversation and is updated every '+d.ai.summary_min+' min.'));
+  else if(sumLang!=='en'&&!s[sumLang]){const n=el('div','sub note');n.append(document.createTextNode('The '+(LN[sumLang]||sumLang)+' version is only written on request. '),trBtn('Translate now'));w.append(n)}
+  else{
+    if(sumLang!=='en'&&s.tr_updated&&s.tr_updated<s.updated){const n=el('div','sub note');n.append(document.createTextNode('Translation of the state at '+hm(s.tr_updated)+' — the English version is newer. '),trBtn('Update'));w.append(n)}
+    const c=el('div','col'),T=H[sumLang]||H.en,p=s[sumLang]||{};
+    if(s.agenda&&s.agenda.length){
+      c.append(el('h5',null,T.agenda));const ul=el('ul','ag');
+      for(const a of s.agenda){const li=el('li','ag-'+a.status);li.append(el('span','ic',ICON[a.status]||'○'),el('b',null,a.item));const ans=a['answer_'+sumLang];if(ans)li.append(document.createTextNode(' — '+ans));if(a.time)li.append(el('span','sub',' ('+a.time+')'));ul.append(li)}
+      c.append(ul);
+    }
+    if(p.summary)c.append(el('h5',null,T.summary),el('p',null,p.summary));
+    if(p.topics&&p.topics.length){
+      c.append(el('h5',null,T.topics));const ul=el('ul');
+      for(const t of p.topics){const li=el('li');li.append(el('b',null,t.title));const sp=[t.from,t.to].filter(Boolean).join('–');if(sp)li.append(el('span','sub',' '+sp));if(t.summary)li.append(document.createTextNode(' — '+t.summary));ul.append(li)}
+      c.append(ul);
+    }
+    for(const key of ['goals','decisions','open_questions','action_items','notes']){const it=p[key]||[];if(!it.length)continue;c.append(el('h5',null,T[key]));const ul=el('ul');for(const x of it)ul.append(el('li',null,x));c.append(ul)}
+    w.append(c);
+  }
+  const f=el('div','sub foot');
+  if(s)f.append(el('span',null,'Updated '+hm(s.updated)+(s.final?' · final':' · live, every '+d.ai.summary_min+' min')));
+  if(d.ai.lines_busy)f.append(el('span',null,'correcting…'));
+  const b=el('button',null,d.ai.summary_busy?'Updating…':'Update now');b.disabled=!!d.ai.summary_busy;
+  b.onclick=async()=>{b.disabled=true;await api('/api/session/'+cur+'/summarize',{});keys.s='';tick()};
+  f.append(b);w.append(f);
+}
+
+async function view(){
+  const v=$('#view');
+  if(cur==='next'){if(built!=='next'){build('next');const n=await api('/api/next');setNotes(n.memo,n.agenda)}return}
+  if(!cur){built=null;v.innerHTML='<div class="pane"><div class="empty">Meetings appear here as soon as someone speaks.</div></div>';return}
+  let d;try{d=await api('/api/session/'+cur)}catch(e){built=null;v.innerHTML='<div class="pane"><div class="empty">Meeting not found</div></div>';return}
+  if(built!==cur)build(cur);
+  lastD=d;
+  setNotes(d.memo,d.agenda);renderMeta(d);renderLines(d);renderOptions(d);renderSummary(d);
+  if(toast)showToast();
+}
+async function tick(){if(await status()){await list();await view()}}
+$('#pause').onclick=async()=>{await api('/api/pause',{paused:!st.paused});tick()};
+$('#end').onclick=async()=>{if(confirm('End the current meeting now?')){await api('/api/end',{});tick()}};
+$('#lang').onchange=async e=>{await api('/api/language',{language:e.target.value});tick()};
+window.onhashchange=async()=>{if(dirty)await saveNotes();cur=location.hash.slice(1)||null;built=null;tick()};
+tick();setInterval(tick,4000);
+</script></body></html>

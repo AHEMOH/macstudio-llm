@@ -833,7 +833,33 @@ def ai_map(d):
     return {r["i"]: r for r in read_jsonl(os.path.join(d, "ai.jsonl")) if "i" in r}
 
 
-def llm(messages, max_tokens, temperature, timeout=900):
+def parse_json_reply(raw):
+    """JSON object from an LLM reply; repairs the usual small slips (code fences, trailing
+    commas, raw control characters inside strings)."""
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+    a, b = t.find("{"), t.rfind("}")
+    if a < 0 or b < a:
+        raise ValueError("LLM reply without JSON: %r" % raw[:200])
+    s = t[a:b + 1]
+    try:
+        return json.loads(s)
+    except ValueError:
+        return json.loads(re.sub(r",\s*([}\]])", r"\1", s), strict=False)
+
+
+def llm(messages, max_tokens, temperature, timeout=900, tag="AI"):
+    """→ (parsed JSON object, raw reply text). One retry (more room, cooler) when the reply
+    is cut off or not valid JSON — the identical prompt keeps the retry cache-friendly."""
+    try:
+        return llm_once(messages, max_tokens, temperature, timeout, tag)
+    except ValueError as e:
+        log("%s: %s — retrying once" % (tag, e))
+        return llm_once(messages, int(max_tokens * 1.5), min(temperature, 0.1), timeout, tag + " (retry)")
+
+
+def llm_once(messages, max_tokens, temperature, timeout, tag):
+    """Logs prompt/cached tokens: the prompts are built append-only so oMLX's paged
+    KV/SSD prefix cache can reuse earlier calls."""
     body = {"model": AI_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
             "response_format": {"type": "json_object"}}
     req = Request(AI_URL, data=json.dumps(body).encode("utf-8"),
@@ -848,12 +874,15 @@ def llm(messages, max_tokens, temperature, timeout=900):
         raise ValueError("LLM HTTP %s: %s" % (e.code, msg))
     except (URLError, socket.timeout, ConnectionError) as e:
         raise Transient("LLM not reachable (%s)" % getattr(e, "reason", e))
-    txt = (((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-    txt = re.sub(r"^```(?:json)?\s*|\s*```$", "", txt)
-    a, b = txt.find("{"), txt.rfind("}")
-    if a < 0 or b < a:
-        raise ValueError("LLM reply without JSON: %r" % txt[:200])
-    return json.loads(txt[a:b + 1])
+    choice = (d.get("choices") or [{}])[0]
+    raw = ((choice.get("message") or {}).get("content") or "").strip()
+    u = d.get("usage") or {}
+    log("%s: prompt %s tokens (cached %s), reply %s" % (
+        tag, u.get("prompt_tokens"), (u.get("prompt_tokens_details") or {}).get("cached_tokens"),
+        u.get("completion_tokens")))
+    if choice.get("finish_reason") == "length":
+        raise ValueError("reply cut off at max_tokens=%d" % max_tokens)
+    return parse_json_reply(raw), raw
 
 
 def notes_block(notes):
@@ -865,37 +894,147 @@ def notes_block(notes):
     return out
 
 
-def ai_fix_translate(group, prev_txt, notes):
+# Corrections run as ONE growing conversation per meeting: static system prompt, then
+# batch after batch (user: lines, assistant: its exact JSON reply). Each call is the
+# previous call + the new batch, so oMLX's paged KV/SSD prefix cache reuses the whole
+# history. A new conversation starts only when the notes or the text revision change,
+# or the history passes CONV_MAX_CHARS (~25k tokens) — then it is seeded with the topics
+# so far and the last corrected lines.
+CONV_MAX_CHARS = 90000
+
+
+def lines_system_prompt():
+    p = ("You correct automatic speech recognition (ASR) output of %s, batch by batch as the meeting goes on. "
+         "For every batch, first decide which topic is being discussed right now — from the earlier batches, the "
+         "participants' notes and the lines themselves (if it has not changed, repeat the previous topic text "
+         "exactly) — and use that topic to judge which terms, names and numbers are plausible. Then, for every "
+         "numbered line, return 'fixed': the same line with ONLY clear recognition errors corrected — misheard "
+         "technical or medical terms, names, numbers, units, wrong homophones, broken words. Do not paraphrase, "
+         "do not shorten, do not reorder, keep filler words and the speaker's own grammar; if nothing is clearly "
+         "wrong, return the line unchanged." % AI_CONTEXT)
+    p += ' Answer with JSON only: {"topic": "the current topic in a few words", "lines": [{"n": 1, "fixed": "..."}]}'
+    return p
+
+
+def translate_system_prompt():
     tl = LANG_NAMES.get(TRANSLATE, TRANSLATE)
-    sys_p = ("You correct automatic speech recognition (ASR) output of %s. For every numbered line return "
-             "'fixed': the same line with ONLY clear recognition errors corrected — misheard technical or "
-             "medical terms, names, numbers, units, wrong homophones, broken words. Do not paraphrase, do not "
-             "shorten, do not reorder, keep filler words and the speaker's own grammar. If nothing is clearly "
-             "wrong, return the line unchanged." % AI_CONTEXT)
-    if TRANSLATE:
-        sys_p += (" Also return 'tr': a faithful %s translation of the fixed line, with correct %s technical "
-                  "and medical terminology; keep drug names, abbreviations and numbers." % (tl, tl))
-    sys_p += ' Answer with JSON only: {"lines": [{"n": 1, "fixed": "..."%s}]}' % (', "tr": "..."' if TRANSLATE else "")
-    user = notes_block(notes)
-    if prev_txt:
-        user += "Preceding lines (context only, do not return them):\n%s\n\n" % prev_txt
-    user += "Lines:\n" + "\n".join("%d. %s" % (n, e["text"]) for n, e in enumerate(group, 1))
-    res = llm([{"role": "system", "content": sys_p}, {"role": "user", "content": user}],
-              max_tokens=300 + 160 * len(group) * (2 if TRANSLATE else 1), temperature=0.1)
+    return ("You translate lines of %s into %s. Translate every numbered line faithfully and completely, with "
+            "correct %s technical and medical terminology; keep drug names, abbreviations and numbers; do not "
+            "merge or split lines. Answer with JSON only: {\"lines\": [{\"n\": 1, \"tr\": \"...\"}]}"
+            % (AI_CONTEXT, tl, tl))
+
+
+def tr_map(d):
+    return {r["i"]: r.get("tr") for r in read_jsonl(os.path.join(d, "tr.jsonl")) if "i" in r and r.get("tr")}
+
+
+# Translation is on request only, and runs outside the AI queue: each request starts
+# right away (oMLX batches concurrent requests), and a long range is split into groups
+# of TR_GROUP lines translated TR_PARALLEL at a time. Static system prompt = cache prefix.
+TR_GROUP = 15
+TR_PARALLEL = 3
+TR_SEM = threading.Semaphore(TR_PARALLEL)
+
+
+def translate_group(sid, group, ai):
+    user = "Lines:\n" + "\n".join("%d. %s" % (n, (ai.get(e["i"]) or {}).get("fixed") or e["text"])
+                                  for n, e in enumerate(group, 1))
+    with TR_SEM:
+        res, _raw = llm([{"role": "system", "content": translate_system_prompt()}, {"role": "user", "content": user}],
+                        max_tokens=300 + 200 * len(group), temperature=0.1, tag="AI translate %s" % sid)
     by_n = {}
     for x in res.get("lines") or []:
         try:
             by_n[int(x.get("n"))] = x
         except (TypeError, ValueError, AttributeError):
             pass
-    recs = []
-    for n, e in enumerate(group, 1):
-        x = by_n.get(n, {})
-        fixed = " ".join(str(x.get("fixed") or "").split())
-        ok = bool(fixed) and fix_ok(e["text"], fixed)
-        recs.append({"i": e["i"], "fixed": fixed if ok else e["text"], "rejected": bool(fixed) and not ok,
-                     "tr": " ".join(str(x.get("tr") or "").split()) or None})
-    return recs
+    return [{"i": e["i"], "tr": " ".join(str((by_n.get(n) or {}).get("tr") or "").split())}
+            for n, e in enumerate(group, 1)]
+
+
+def ai_translate(sid, rng):
+    """Translate the lines with live index in [a, b] that have no translation yet."""
+    if not TRANSLATE:
+        return
+    a, b = rng
+    meta = load_meta(sid)
+    if not meta:
+        return
+    d = sdir(sid)
+    ai, have = ai_map(d), tr_map(d)
+    ents = [e for e in merged_entries(meta) if not e["draft"]]
+    todo = [e for e in ents if a <= e["i"] <= b and e["i"] not in have and not (ai.get(e["i"]) or {}).get("tr")]
+    groups = [todo[k:k + TR_GROUP] for k in range(0, len(todo), TR_GROUP)]
+    results, errors = [], []
+
+    def run(g):
+        for attempt in range(3):
+            try:
+                recs = translate_group(sid, g, ai)
+                with LOCK:
+                    if os.path.isdir(d):
+                        append_jsonl(os.path.join(d, "tr.jsonl"), [r for r in recs if r["tr"]])
+                return
+            except Transient as e:
+                S.ai_error = str(e)
+                time.sleep(10)
+            except Exception as e:
+                errors.append(e)
+                return
+
+    threads = [threading.Thread(target=run, args=(g,), daemon=True) for g in groups]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors:
+        S.ai_error = "AI translate: %s" % errors[0]
+        log("translation of %s: %d group(s) failed: %s" % (sid, len(errors), errors[0]))
+    meta = load_meta(sid)
+    if meta and meta.get("status") == "done":
+        write_transcripts(d, meta)
+
+
+def translate_async(sid, rng):
+    """Start a translation now (not via the queue); the page polls ai.translating."""
+    if not (AI_ON and TRANSLATE):
+        return
+    key = ("translate", sid, rng)
+    with LOCK:
+        if key in AI_PENDING:
+            return
+        AI_PENDING.add(key)
+
+    def run():
+        try:
+            ai_translate(sid, rng)
+        except Exception:
+            log("translation of %s failed:\n%s" % (sid, traceback.format_exc()))
+        finally:
+            with LOCK:
+                AI_PENDING.discard(key)
+
+    threading.Thread(target=run, daemon=True).start()
+
+
+def new_conversation(key, notes, ents, done, first_i):
+    """Seed text for a fresh correction conversation (goes before the first batch)."""
+    head = ""
+    if notes.get("agenda") or notes.get("memo"):
+        head += "Participants' notes for this meeting:\n%s\n\n" % "\n".join(
+            x for x in (notes.get("agenda"), notes.get("memo")) if x)
+    before = [e for e in ents if e["i"] < first_i]
+    topics = []
+    for e in before:
+        t = (done.get(e["i"]) or {}).get("topic")
+        if t and (not topics or topics[-1] != t):
+            topics.append(t)
+    if topics:
+        head += "Topics earlier in this meeting: %s\n\n" % "; ".join(topics[-8:])
+    if before:
+        head += "Last lines before this batch (already corrected, context only):\n%s\n\n" % "\n".join(
+            (done.get(e["i"]) or {}).get("fixed") or e["text"] for e in before[-8:])
+    return {"key": key, "head": head, "msgs": [], "chars": len(head)}
 
 
 def ai_lines(sid):
@@ -905,20 +1044,43 @@ def ai_lines(sid):
     d = sdir(sid)
     done = ai_map(d)
     ents = [e for e in merged_entries(meta) if not e["draft"]]
-    pos = {e["i"]: k for k, e in enumerate(ents)}
     todo = [e for e in ents if e["i"] not in done]
     if not todo:
         return
     notes = read_notes(d)
+    key = "%s|%s|%s" % (meta.get("text_rev", 0), AI_CONTEXT, notes["memo"] + "\x00" + notes["agenda"])
+    conv_file = os.path.join(d, "ai_conv.json")
+    conv = read_json(conv_file, None)
+    system = {"role": "system", "content": lines_system_prompt()}
     for k in range(0, len(todo), AI_BATCH):
         group = todo[k:k + AI_BATCH]
-        p = pos[group[0]["i"]]
-        prev = "\n".join((done.get(e["i"]) or {}).get("fixed") or e["text"] for e in ents[max(0, p - 6):p])
-        recs = ai_fix_translate(group, prev, notes)
+        if not conv or conv.get("key") != key or conv.get("chars", 0) > CONV_MAX_CHARS:
+            conv = new_conversation(key, notes, ents, done, group[0]["i"])
+        user = ("" if conv["msgs"] else conv["head"]) + "Batch:\n" + "\n".join(
+            "%d. %s" % (n, e["text"]) for n, e in enumerate(group, 1))
+        res, raw = llm([system] + conv["msgs"] + [{"role": "user", "content": user}],
+                       max_tokens=300 + 160 * len(group), temperature=0.1, tag="AI lines %s" % sid)
+        topic = " ".join(str(res.get("topic") or "").split())[:80] or None
+        by_n = {}
+        for x in res.get("lines") or []:
+            try:
+                by_n[int(x.get("n"))] = x
+            except (TypeError, ValueError, AttributeError):
+                pass
+        recs = []
+        for n, e in enumerate(group, 1):
+            x = by_n.get(n, {})
+            fixed = " ".join(str(x.get("fixed") or "").split())
+            ok = bool(fixed) and fix_ok(e["text"], fixed)
+            recs.append({"i": e["i"], "fixed": fixed if ok else e["text"], "rejected": bool(fixed) and not ok,
+                         "topic": topic})
         if not os.path.isdir(d):
             return   # deleted meanwhile
         append_jsonl(os.path.join(d, "ai.jsonl"), recs)
         done.update({r["i"]: r for r in recs})
+        conv["msgs"] += [{"role": "user", "content": user}, {"role": "assistant", "content": raw}]
+        conv["chars"] += len(user) + len(raw)
+        write_json(conv_file, conv)
     meta = load_meta(sid)
     if meta and meta.get("status") == "done":
         write_transcripts(d, meta)
@@ -928,7 +1090,35 @@ def _str_list(v):
     return [" ".join(str(x).split()) for x in (v if isinstance(v, list) else []) if str(x).strip()][:20]
 
 
-def ai_summary(sid, final):
+def summary_system_prompt(with_tr):
+    """Static (cache prefix): instructions + output format; nothing meeting-specific."""
+    langs = ["en"] + ([TRANSLATE] if TRANSLATE and with_tr else [])
+    one = ('{"summary": "3-6 sentences", "topics": [{"title": "...", "from": "HH:MM", "to": "HH:MM", '
+           '"summary": "1-3 sentences"}], "goals": [], "decisions": [], "open_questions": [], '
+           '"action_items": [], "notes": []}')
+    fmt = ("{" + ", ".join('"%s": %s' % (l, one) for l in langs)
+           + ', "agenda": [{"n": 1, "status": "discussed | partly | open", "time": "HH:MM or empty", '
+           + ", ".join('"answer_%s": "..."' % l for l in langs) + "}]}")
+    p = ("You write the minutes of %s. Use only what the transcript and the participants' notes say — never "
+         "invent facts, numbers, names or results. The transcript comes from speech recognition and may contain "
+         "errors; speaker names may be placeholders like 'Speaker 2'; '--- topic: … ---' lines mark where an "
+         "assistant saw the topic change (a hint, merge or split topics as the content requires). "
+         "Write the minutes in %s%s. 'topics' = the meeting's topics in the order they came up, each with its "
+         "time range and what was said about it. 'goals' = goals the meeting itself names. Lists hold short "
+         "items and may be empty. 'agenda' = one entry per numbered goal/question of the participants (empty "
+         "list if they gave none): status 'discussed' (clearly covered), 'partly', or 'open' (not covered yet); "
+         "time = when it was mainly discussed; answer = what was said or decided about it in one or two "
+         "sentences (empty if open). Answer with JSON only, in this format:\n%s"
+         % (AI_CONTEXT, " and ".join(LANG_NAMES.get(l, l) for l in langs),
+            " — the %s part is a faithful translation of the English part" % LANG_NAMES.get(TRANSLATE, TRANSLATE)
+            if len(langs) > 1 else "", fmt))
+    return p, langs
+
+
+def ai_summary(sid, mode):
+    """mode: 'live' (every few minutes) / 'final' (end of the meeting) write English only;
+    'tr' / 'final_tr' add the translation — only on request (button), never automatically."""
+    final = mode.startswith("final")
     meta = load_meta(sid)
     if not meta:
         return
@@ -936,45 +1126,38 @@ def ai_summary(sid, final):
     segs = session_segments(meta)
     if not segs:
         return
-    text = "\n".join("[%s] %s%s" % (time.strftime("%H:%M", time.localtime(s["wall"])),
-                                    (s["speaker_plain"] + ": ") if s["speaker_plain"] else "", s["text"])
-                     for s in segs)
+    # Prompt order for the prefix cache: static system prompt → transcript (only grows
+    # between runs) → notes/goals (may be edited) → the one line that differs live/final.
+    rows, topic = [], None
+    for s in segs:
+        if s.get("topic") and s["topic"] != topic:
+            topic = s["topic"]
+            rows.append("--- topic: %s ---" % topic)
+        rows.append("[%s] %s%s" % (time.strftime("%H:%M", time.localtime(s["wall"])),
+                                   (s["speaker_plain"] + ": ") if s["speaker_plain"] else "", s["text"]))
+    text = "\n".join(rows)
     if len(text) > 150000:
         text = "…\n" + text[-150000:]
     notes = read_notes(d)
     agenda = agenda_items(notes["agenda"])
-    langs = ["en"] + ([TRANSLATE] if TRANSLATE else [])
-    one = ('{"summary": "3-6 sentences", "goals": [], "decisions": [], "open_questions": [], '
-           '"action_items": [], "notes": []}')
-    fmt = "{" + ", ".join('"%s": %s' % (l, one) for l in langs)
-    if agenda:
-        fmt += (', "agenda": [{"n": 1, "status": "discussed | partly | open", "time": "HH:MM or empty", '
-                + ", ".join('"answer_%s": "..."' % l for l in langs) + "}]")
-    fmt += "}"
-    sys_p = ("You write the minutes of %s. Use only what the transcript and the participants' notes say — "
-             "never invent facts, numbers, names or results. The transcript comes from speech recognition and "
-             "may contain errors; speaker names may be placeholders like 'Speaker 2'." % AI_CONTEXT)
-    user = notes_block(dict(notes, agenda=""))
-    if agenda:
-        user += ("The participants' own goals and questions — check each against the transcript:\n%s\n\n"
-                 % "\n".join("%d. %s" % (n, a) for n, a in enumerate(agenda, 1)))
-    user += "Transcript%s:\n%s\n\n" % ("" if final else " so far (the meeting is still running)", text)
-    user += ("Write the minutes in %s%s. Lists hold short items and may be empty; 'goals' are the goals the "
-             "meeting itself names. "
-             % (" and ".join(LANG_NAMES.get(l, l) for l in langs),
-                " — the %s part is a faithful translation of the English part" % LANG_NAMES.get(TRANSLATE, TRANSLATE)
-                if TRANSLATE else ""))
-    if agenda:
-        user += ("For each numbered goal/question: status 'discussed' (clearly covered), 'partly' or 'open' "
-                 "(not covered%s); time = when it was mainly discussed; answer = what was said or decided about "
-                 "it, one or two sentences (empty if open). " % ("" if final else " yet"))
-    user += "Answer with JSON only, in this format:\n" + fmt
-    res = llm([{"role": "system", "content": sys_p}, {"role": "user", "content": user}],
-              max_tokens=1800 * len(langs) + 200 * len(agenda), temperature=0.3, timeout=1500)
+    sys_p, langs = summary_system_prompt(mode in ("tr", "final_tr"))
+    user = "Transcript:\n%s\n\n" % text
+    if notes["memo"]:
+        user += "The participants' notes (context, names, vocabulary):\n%s\n\n" % notes["memo"]
+    user += ("The participants' own goals and questions:\n%s\n\n" % "\n".join(
+        "%d. %s" % (n, a) for n, a in enumerate(agenda, 1)) if agenda else "The participants gave no goals or questions.\n\n")
+    user += "The meeting has ended." if final else "The meeting is still running — this is the state so far."
+    res, _raw = llm([{"role": "system", "content": sys_p}, {"role": "user", "content": user}],
+                    max_tokens=2200 * len(langs) + 200 * len(agenda), temperature=0.3, timeout=1500,
+                    tag="AI summary %s" % sid)
     out = {"updated": time.time(), "final": final, "langs": langs, "agenda": []}
     for l in langs:
         p = res.get(l) if isinstance(res.get(l), dict) else {}
-        out[l] = {"summary": " ".join(str(p.get("summary") or "").split())}
+        out[l] = {"summary": " ".join(str(p.get("summary") or "").split()), "topics": []}
+        for t in (p.get("topics") if isinstance(p.get("topics"), list) else [])[:30]:
+            if isinstance(t, dict) and str(t.get("title") or "").strip():
+                out[l]["topics"].append({k: " ".join(str(t.get(k) or "").split())[:400 if k == "summary" else 80]
+                                         for k in ("title", "from", "to", "summary")})
         for k in SUMMARY_KEYS:
             out[l][k] = _str_list(p.get(k))
     by_n = {}
@@ -993,35 +1176,53 @@ def ai_summary(sid, final):
         out["agenda"].append(a)
     if not os.path.isdir(d):
         return
+    prev = read_json(os.path.join(d, "summary.json"), {}) or {}
+    if TRANSLATE and TRANSLATE in langs:
+        out["tr_updated"] = out["updated"]
+    elif TRANSLATE and prev.get(TRANSLATE):
+        # English-only live update: keep the last translation (older state, shown with its time)
+        out[TRANSLATE] = prev[TRANSLATE]
+        out["langs"] = langs + [TRANSLATE]
+        out["tr_updated"] = prev.get("tr_updated") or prev.get("updated")
+        old = {a.get("item"): a for a in prev.get("agenda") or []}
+        for a in out["agenda"]:
+            a["answer_" + TRANSLATE] = (old.get(a["item"]) or {}).get("answer_" + TRANSLATE, "")
     write_json(os.path.join(d, "summary.json"), out)
     write_summary_md(d, meta, out, notes)
 
 
-def ai_enqueue(kind, sid, final=False):
-    if not AI_ON:
+AI_PRIO = {"lines": 0, "translate": 1, "summary": 2}
+
+
+def ai_enqueue(kind, sid, arg=None):
+    """kind 'lines' (corrections), 'translate' (arg = (first_i, last_i)), 'summary'
+    (arg = 'live' | 'tr' | 'final'). One queue, one job at a time (one LLM)."""
+    if not AI_ON or (kind == "translate" and not TRANSLATE):
         return
-    key = (kind, sid, final)
+    key = (kind, sid, arg)
     with LOCK:
         if key in AI_PENDING:
             return
         AI_PENDING.add(key)
-    AI_Q.put((0 if kind == "lines" else 1, next(AI_SEQ), key))
+    AI_Q.put((AI_PRIO[kind], next(AI_SEQ), key))
 
 
 def ai_busy(sid, kind):
     with LOCK:
-        return any(k[0] == kind and k[1] == sid for k in AI_PENDING)
+        return [k[2] for k in AI_PENDING if k[0] == kind and k[1] == sid]
 
 
 def ai_loop():
     while True:
         _p, _s, key = AI_Q.get()
-        kind, sid, final = key
+        kind, sid, arg = key
         try:
             if kind == "lines":
                 ai_lines(sid)
+            elif kind == "translate":
+                ai_translate(sid, arg)
             else:
-                ai_summary(sid, final)
+                ai_summary(sid, arg)
             S.ai_error = ""
         except Transient as e:
             S.ai_error = str(e)
@@ -1029,7 +1230,7 @@ def ai_loop():
             time.sleep(30)
             with LOCK:
                 AI_PENDING.discard(key)
-            ai_enqueue(kind, sid, final)
+            ai_enqueue(kind, sid, arg)
             continue
         except Exception as e:
             S.ai_error = "AI %s: %s" % (kind, e)
@@ -1050,20 +1251,22 @@ def session_segments(meta):
     turns, _c = load_turns(d)
     names = read_names(d)
     ai = ai_map(d)
+    trs = tr_map(d)
     out = []
     for e in merged_entries(meta):
         lbl = speaker_for(turns, e["start"], e["end"])
         a = None if e["draft"] else ai.get(e["i"])
-        text, parts, tr = e["text"], None, None
+        text, parts, tr, topic = e["text"], None, None, None
         if a:
-            tr = a.get("tr") or None
+            tr = trs.get(e["i"]) or a.get("tr") or None
+            topic = a.get("topic") or None
             if a.get("fixed") and not a.get("rejected"):
                 text = a["fixed"]
                 parts = diff_parts(e["text"], text)
                 if all(p[1] is None for p in parts):
                     parts = None
         out.append({"i": e["i"], "wall": e["wall"], "start": e["start"], "end": e["end"], "text": text,
-                    "parts": parts, "tr": tr, "draft": e["draft"], "label": lbl,
+                    "parts": parts, "tr": tr, "topic": topic, "draft": e["draft"], "label": lbl,
                     "speaker": display_name(names, lbl), "speaker_plain": display_name(names, lbl, False),
                     "auto": bool(lbl and names.get(lbl, {}).get("auto"))})
     return out
@@ -1073,14 +1276,20 @@ def write_transcripts(d, meta):
     segs = session_segments(meta)
     head = "Meeting %s\n\n" % time.strftime("%Y-%m-%d %H:%M", time.localtime(meta["started"]))
 
-    def line(s, text):
-        return "[%s] %s%s\n" % (time.strftime("%H:%M:%S", time.localtime(s["wall"])),
-                                s["speaker_plain"] + ": " if s["speaker_plain"] else "", text)
+    def body(pick):
+        out, topic = [], None
+        for s in segs:
+            if s.get("topic") and s["topic"] != topic:
+                topic = s["topic"]
+                out.append("\n— %s —\n" % topic)
+            out.append("[%s] %s%s\n" % (time.strftime("%H:%M:%S", time.localtime(s["wall"])),
+                                        s["speaker_plain"] + ": " if s["speaker_plain"] else "", pick(s)))
+        return head + "".join(out)
 
-    write_text(os.path.join(d, "transcript.txt"), head + "".join(line(s, s["text"]) for s in segs))
-    if TRANSLATE:
+    write_text(os.path.join(d, "transcript.txt"), body(lambda s: s["text"]))
+    if TRANSLATE and any(s["tr"] for s in segs):   # translations exist only on request
         write_text(os.path.join(d, "transcript.%s.txt" % TRANSLATE),
-                   head + "".join(line(s, s["tr"] or s["text"]) for s in segs))
+                   body(lambda s: s["tr"] or "(%s) %s" % ("not translated", s["text"])))
     write_text(os.path.join(d, "transcript.srt"), "".join(
         "%d\n%s --> %s\n%s%s\n\n" % (k, srt_time(s["start"]), srt_time(max(s["end"], s["start"] + 0.5)),
                                      s["speaker_plain"] + ": " if s["speaker_plain"] else "", s["text"])
@@ -1089,9 +1298,10 @@ def write_transcripts(d, meta):
 
 SUMMARY_TITLES = {
     "en": {"summary": "Summary", "goals": "Goals", "decisions": "Decisions", "open_questions": "Open questions",
-           "action_items": "Action items", "notes": "Notes", "agenda": "Your goals and questions"},
+           "action_items": "Action items", "notes": "Notes", "agenda": "Your goals and questions",
+           "topics": "Topics"},
     "ru": {"summary": "Кратко", "goals": "Цели", "decisions": "Решения", "open_questions": "Открытые вопросы",
-           "action_items": "Задачи", "notes": "Заметки", "agenda": "Ваши цели и вопросы"},
+           "action_items": "Задачи", "notes": "Заметки", "agenda": "Ваши цели и вопросы", "topics": "Темы"},
 }
 
 
@@ -1115,6 +1325,13 @@ def write_summary_md(d, meta, summ, notes):
         p = summ.get(l) or {}
         if p.get("summary"):
             md += ["### " + tt["summary"], "", p["summary"], ""]
+        if p.get("topics"):
+            md += ["### " + tt["topics"], ""]
+            for t in p["topics"]:
+                span = "–".join(x for x in (t.get("from"), t.get("to")) if x)
+                md.append("- **%s**%s%s" % (t["title"], " (%s)" % span if span else "",
+                                            " — " + t["summary"] if t.get("summary") else ""))
+            md.append("")
         for k in SUMMARY_KEYS:
             if p.get(k):
                 md += ["### " + tt[k], ""] + ["- " + x for x in p[k]] + [""]
@@ -1130,7 +1347,7 @@ def clip_wav(sid, start, end):
     start, end = max(0.0, start - 0.5), end + 0.5
     end = min(end, start + 180)
     files = [(c, os.path.join(d, "chunks", c["file"])) for c in meta.get("chunks") or []
-             if c["off"] < end and c["off"] + c["dur"] > start]
+             if c.get("file") and c["off"] < end and c["off"] + c["dur"] > start]
     if files and all(os.path.exists(p) for _c, p in files):
         out, w_out = io.BytesIO(), None
         for c, p in files:
@@ -1233,7 +1450,7 @@ def _finalize(sid):
         shutil.rmtree(cdir, ignore_errors=True)
     log("meeting %s finalized" % sid)
     ai_enqueue("lines", sid)
-    ai_enqueue("summary", sid, True)
+    ai_enqueue("summary", sid, "final")
 
 
 def retranscribe(sid, lang):
@@ -1259,7 +1476,102 @@ def retranscribe(sid, lang):
         save_meta(meta)
         write_transcripts(d, meta)
     ai_enqueue("lines", sid)
-    ai_enqueue("summary", sid, True)
+    ai_enqueue("summary", sid, "final")
+
+
+# --- uploaded recordings (iPhone voice memos, mp3, wav, …) ------------------------------
+
+UPLOADS = os.path.join(DATA, "uploads")
+UPLOAD_MAX = 4 * 1024 ** 3
+IMPORT_SEM = threading.Semaphore(1)
+
+
+def start_import(path, filename, end_epoch, lang):
+    """Create the meeting right away (status 'processing') and import in the background."""
+    probe = subprocess.run([FFMPEG, "-hide_banner", "-i", path], capture_output=True, text=True)
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", probe.stderr)
+    secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3)) if m else 0.0
+    if not m:
+        raise ValueError("not an audio file ffmpeg can read")
+    started = (end_epoch - secs) if end_epoch else time.time() - secs
+    with LOCK:
+        sid = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(started))
+        while os.path.exists(sdir(sid)):
+            started += 1
+            sid = time.strftime("%Y-%m-%d_%H%M%S", time.localtime(started))
+        os.makedirs(sdir(sid))
+        meta = {"id": sid, "started": started, "ended": started + secs, "last_speech": started + secs,
+                "audio_sec": round(secs, 3), "language": lang, "status": "processing", "progress": "queued",
+                "final": False, "first_words": "", "source": "upload", "filename": filename[:200],
+                "upload_path": path, "chunks": [{"file": None, "wall": started, "off": 0.0, "dur": round(secs, 3)}],
+                "refined_upto": 1, "text_rev": 0}
+        save_meta(meta)
+    threading.Thread(target=import_upload, args=(sid,), daemon=True).start()
+    log("upload %s → meeting %s (%.0f s)" % (filename, sid, secs))
+    return sid
+
+
+def import_upload(sid):
+    with IMPORT_SEM:
+        d = sdir(sid)
+        meta = read_json(os.path.join(d, "meta.json"))
+        if not meta or meta.get("status") != "processing":
+            return
+
+        def progress(p):
+            meta["progress"] = p
+            save_meta(meta)
+
+        src, flac, wav = meta.get("upload_path"), os.path.join(d, "audio.flac"), os.path.join(d, "import.wav")
+        try:
+            progress("converting")
+            r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", src, "-vn", "-ac", "1",
+                                "-ar", "16000", "-c:a", "pcm_s16le", wav], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise ValueError("ffmpeg: " + r.stderr.strip()[-300:])
+            subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", wav, "-c:a", "flac", flac],
+                           check=True, capture_output=True)
+            secs, _db = wav_info(wav)
+            meta["audio_sec"], meta["chunks"][0]["dur"] = round(secs, 3), round(secs, 3)
+            meta["ended"] = meta["last_speech"] = meta["started"] + secs
+            progress("transcribing")
+            for attempt in range(3):
+                try:
+                    ents = stt_entries(meta, flac, 0.0, [0, 1], 0, meta.get("language") or DEFAULT_LANG,
+                                       timeout=max(900, int(secs)))
+                    break
+                except Transient as e:
+                    if attempt == 2:
+                        raise
+                    log("import %s: %s — retrying" % (sid, e))
+                    time.sleep(30)
+            with LOCK:
+                write_entries(sid, ents)
+            if SPEAKERS:
+                progress("finding speakers")
+                try:
+                    with DIAR_LOCK:
+                        write_json(os.path.join(d, "speakers.json"), diarize(wav, d))
+                    recognize(d)
+                except Exception as e:
+                    log("diarization of upload %s failed: %s" % (sid, e))
+            meta["first_words"] = first_words(" ".join(e["text"] for e in ents))
+            meta["status"], meta["final"] = "done", True
+            meta.pop("progress", None)
+            save_meta(meta)
+            write_transcripts(d, meta)
+            ai_enqueue("lines", sid)
+            ai_enqueue("summary", sid, "final")
+            log("upload %s imported: %d lines" % (sid, len(ents)))
+        except Exception as e:
+            log("import of %s failed:\n%s" % (sid, traceback.format_exc()))
+            meta["status"], meta["error"] = "failed", str(e)[:300]
+            meta.pop("progress", None)
+            save_meta(meta)
+        finally:
+            for p in (wav, src):
+                if p and os.path.exists(p):
+                    os.remove(p)
 
 
 def list_sessions():
@@ -1277,7 +1589,7 @@ def list_sessions():
         if not meta:
             continue
         out.append({k: meta.get(k) for k in ("id", "started", "ended", "audio_sec", "status", "final",
-                                             "first_words", "language")})
+                                             "first_words", "language", "source", "filename", "progress")})
     out.sort(key=lambda m: m["started"] or 0, reverse=True)
     return out
 
@@ -1314,7 +1626,7 @@ def worker_tick():
                     and mark > S.summary_mark.get(sess["id"], 0)):
                 S.last_summary_enq = time.time()
                 S.summary_mark[sess["id"]] = mark
-                ai_enqueue("summary", sess["id"])
+                ai_enqueue("summary", sess["id"], "live")
     return False
 
 
@@ -1373,260 +1685,36 @@ def recover():
     if resume:
         log("resuming meeting %s" % resume["id"])
         ai_enqueue("lines", resume["id"])
+    for m in list_sessions():   # uploads a restart interrupted
+        if m["status"] == "processing":
+            meta = read_json(os.path.join(sdir(m["id"]), "meta.json")) or {}
+            if meta.get("upload_path") and os.path.exists(meta["upload_path"]):
+                threading.Thread(target=import_upload, args=(m["id"],), daemon=True).start()
+            else:
+                meta.update(status="failed", error="upload lost by a restart — please upload again")
+                meta.pop("progress", None)
+                save_meta(meta)
+    for m in list_sessions():   # finished meetings whose AI work a restart interrupted
+        if m["status"] == "done" and AI_ON:
+            d = sdir(m["id"])
+            if os.path.exists(os.path.join(d, "live.jsonl")) and not os.path.exists(os.path.join(d, "summary.json")):
+                ai_enqueue("lines", m["id"])
+                ai_enqueue("summary", m["id"], "final")
 
 
 # --- web ----------------------------------------------------------------------
 
-PAGE = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Meetings</title>
-<style>
-:root{--bg:#f6f6f4;--panel:#fff;--text:#1c1c1a;--muted:#6d6d68;--line:#e2e2dd;--accent:#2b63d9;--rec:#d03b3b;--warn:#b7791f;--ok:#2e8b57;--mark:#fff0a8}
-@media (prefers-color-scheme:dark){:root{--bg:#151514;--panel:#1e1e1c;--text:#ebebe8;--muted:#9b9b95;--line:#32322e;--accent:#7ea6ff;--rec:#ff6b6b;--warn:#e0b04a;--ok:#5cc98b;--mark:#5c4b00}}
-*{box-sizing:border-box}
-html,body{height:100%}
-body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
-header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
-.st{display:flex;align-items:center;gap:8px;font-weight:600}
-.dot{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
-.dot.rec{background:var(--rec);animation:blink 1.6s ease-in-out infinite}
-.dot.warn{background:var(--warn)}
-@keyframes blink{50%{opacity:.3}}
-.sub{color:var(--muted);font-size:13px}
-.grow{flex:1}
-button,select{font:inherit;font-size:14px;padding:5px 12px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);cursor:pointer}
-button:hover,select:hover{border-color:var(--accent)}
-button:disabled{opacity:.6;cursor:default}
-#msg{width:100%;font-size:13px;color:var(--warn)}
-#msg:empty{display:none}
-main{flex:1;display:grid;grid-template-columns:260px 1fr;min-height:0}
-nav{border-right:1px solid var(--line);overflow-y:auto}
-nav a{display:block;padding:9px 16px;border-bottom:1px solid var(--line);color:inherit;text-decoration:none}
-nav a.on{background:var(--panel);box-shadow:inset 3px 0 0 var(--accent)}
-nav a.next .d{color:var(--accent)}
-nav .d{font-weight:600;font-size:14px}
-nav .m{color:var(--muted);font-size:12.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-section{overflow-y:auto;padding:14px 24px 40px}
-.meta{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;color:var(--muted);font-size:13px;margin-bottom:10px}
-.meta a{color:var(--accent);text-decoration:none}
-.meta button,.meta select{font-size:12.5px;padding:2px 9px}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:10px 14px;margin:0 0 12px}
-.card>summary{cursor:pointer;font-weight:600;font-size:14px}
-.card label{display:block;font-size:12.5px;color:var(--muted);margin:10px 0 4px}
-textarea{width:100%;font:inherit;font-size:14px;padding:8px;border:1px solid var(--line);border-radius:7px;background:var(--bg);color:var(--text);resize:vertical}
-.cols{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:8px}
-.cols.one{grid-template-columns:1fr}
-.col h4{margin:0 0 2px;font-size:12px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
-.col h5{margin:12px 0 3px;font-size:13.5px}
-.col p{margin:0}
-.col ul{margin:0;padding-left:18px}
-ul.ag{list-style:none;padding-left:0}
-ul.ag li{margin:4px 0}
-.ic{display:inline-block;width:20px;font-weight:700}
-.ag-discussed .ic{color:var(--ok)}.ag-partly .ic{color:var(--warn)}.ag-open .ic{color:var(--muted)}
-.foot{display:flex;gap:12px;align-items:center;margin-top:10px}
-.foot button{font-size:12.5px;padding:2px 9px}
-#lines .ln{display:grid;grid-template-columns:70px 1fr;gap:10px;padding:3px 0}
-#lines.tr .ln{grid-template-columns:70px 1fr 1fr;gap:10px 20px}
-.ln .t{border:0;background:none;padding:2px 0 0;color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums;text-align:left;cursor:pointer;align-self:start}
-.ln .t:hover,.ln .t.playing{color:var(--accent)}
-.ln .t.playing::after{content:' ▶'}
-.ln.draft .x{color:var(--muted);font-style:italic}
-.ln .tr{opacity:.9}
-mark.fx{background:var(--mark);color:inherit;border-radius:3px;padding:0 2px;cursor:help}
-del.fx{color:var(--muted);cursor:help}
-.sprow{font-weight:600;font-size:13px;margin:12px 0 2px 80px;cursor:pointer;width:max-content}
-.sprow:hover{text-decoration:underline}
-.sp1{color:#2b63d9}.sp2{color:#c0392b}.sp3{color:#2e8b57}.sp4{color:#8e44ad}.sp5{color:#d35400}.sp6{color:#16a085}
-@media (prefers-color-scheme:dark){.sp1{color:#7ea6ff}.sp2{color:#ff7b6b}.sp3{color:#5cc98b}.sp4{color:#c39bff}.sp5{color:#ffad60}.sp6{color:#4fd1c5}}
-.empty{color:var(--muted);text-align:center;padding:48px 16px}
-@media (max-width:720px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}nav{max-height:30vh;border-right:0;border-bottom:1px solid var(--line)}section{padding:12px 16px 32px}
- .cols{grid-template-columns:1fr}#lines.tr .ln{grid-template-columns:56px 1fr}#lines.tr .ln .tr{grid-column:2;color:var(--muted)}#lines .ln{grid-template-columns:56px 1fr}.sprow{margin-left:66px}}
-</style></head><body>
-<header>
- <div class="st"><span id="dot" class="dot"></span><span id="stxt">…</span></div>
- <span id="sess" class="sub"></span>
- <span class="grow"></span>
- <select id="lang" title="Transcription language of the current meeting"></select>
- <button id="pause"></button>
- <button id="end" hidden>End meeting</button>
- <div id="msg"></div>
-</header>
-<main><nav id="list"></nav><section id="view"></section></main>
-<script>
-const $=s=>document.querySelector(s);
-let st=null,cur=location.hash.slice(1)||null,built=null,keys={},dirty=false;
-const player=new Audio();
-const pad=n=>String(n).padStart(2,'0');
-const clock=ts=>{const d=new Date(ts*1000);return pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds())};
-const hm=ts=>clock(ts).slice(0,5);
-const day=ts=>new Date(ts*1000).toLocaleDateString(undefined,{weekday:'short',day:'numeric',month:'short'});
-const dur=s=>{s=Math.round(s||0);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?h+' h '+m+' min':m?m+' min':s+' s'};
-function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
-async function api(p,body){const o=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};const r=await fetch(p,o);if(!r.ok)throw new Error(await r.text());return r.json()}
-const CAP={recording:['Recording','rec'],'no-mic':['Microphone not connected',''],paused:['Paused',''],'no-permission':['No microphone permission','warn'],error:['Recording error','warn'],stale:['Capture agent not running','warn'],absent:['Capture agent not running','warn'],stopped:['Capture agent stopped','warn']};
-const LN={en:'English',ru:'Русский',de:'Deutsch'};
-const H={en:{summary:'Summary',goals:'Goals',decisions:'Decisions',open_questions:'Open questions',action_items:'Action items',notes:'Notes',agenda:'Your goals & questions'},
- ru:{summary:'Кратко',goals:'Цели',decisions:'Решения',open_questions:'Открытые вопросы',action_items:'Задачи',notes:'Заметки',agenda:'Ваши цели и вопросы'}};
-const ICON={discussed:'✓',partly:'◐',open:'○'};
-function fileLabel(f){return {'transcript.txt':'Text','transcript.srt':'SRT','summary.md':'Summary','audio.flac':'Audio'}[f]||(f.startsWith('transcript.')?'Text '+f.split('.')[1].toUpperCase():f)}
-async function status(){
-  try{st=await api('/api/status')}catch(e){$('#stxt').textContent='Server not reachable';$('#dot').className='dot warn';return false}
-  const c=CAP[st.capture.state]||[st.capture.state,''];
-  $('#stxt').textContent=c[0];$('#dot').className='dot '+c[1];
-  const s=st.session;
-  $('#sess').textContent=s?'Meeting since '+hm(s.started)+' · '+dur(s.audio_sec)+' speech':'';
-  $('#pause').textContent=st.paused?'Resume':'Pause';
-  $('#end').hidden=!s;
-  const L=$('#lang');
-  if(!L.options.length)for(const l of st.languages){const o=el('option',null,l==='auto'?'Auto':l.toUpperCase());o.value=l;L.append(o)}
-  if(document.activeElement!==L)L.value=st.language;
-  const m=[];
-  if(st.capture.state==='no-permission')m.push('Allow the microphone for MeetingRecorder on the Mac screen (VNC), or in System Settings › Privacy & Security › Microphone.');
-  if(st.error)m.push(st.error);
-  if(st.ai_error)m.push(st.ai_error);
-  if(st.backlog>3)m.push(st.backlog+' audio chunks waiting for transcription.');
-  $('#msg').textContent=m.join('  ');
-  return true;
-}
-async function list(){
-  const ss=await api('/api/sessions');
-  if(!cur&&ss.length)cur=ss[0].id;
-  const nav=$('#list');nav.textContent='';
-  const nx=el('a','next'+(cur==='next'?' on':''));nx.href='#next';nx.append(el('div','d','＋ Next meeting'),el('div','m','prepare goals, questions, notes'));nav.append(nx);
-  if(!ss.length)nav.append(el('div','empty','No meetings yet'));
-  for(const s of ss){
-    const a=el('a');a.href='#'+s.id;if(s.id===cur)a.className='on';
-    a.append(el('div','d',day(s.started)+', '+hm(s.started)+(s.status==='live'?'  ● live':s.status==='finalizing'?'  …':'')));
-    a.append(el('div','m',dur(s.audio_sec)+(s.first_words?' · '+s.first_words:'')));
-    nav.append(a);
-  }
-}
-async function saveNotes(){
-  if(!built)return;
-  const body={memo:$('#memo').value,agenda:$('#agenda').value};
-  const url=built==='next'?'/api/next':'/api/session/'+built+'/notes';
-  try{await api(url,body);dirty=false;$('#saved').textContent='saved'}catch(e){$('#saved').textContent='not saved: '+e.message}
-}
-function build(kind){
-  const v=$('#view');v.textContent='';keys={};dirty=false;
-  const notes='<details class="card" open><summary>Goals, questions &amp; notes</summary>'+
-   '<label for="agenda">Your goals and questions — one per line. The AI checks whether each one was discussed.</label><textarea id="agenda" rows="4"></textarea>'+
-   '<label for="memo">Notes — context, names, terms. Helps the AI with corrections and the summary.</label><textarea id="memo" rows="3"></textarea>'+
-   '<div class="sub" id="saved"></div></details>';
-  if(kind==='next')v.innerHTML='<div class="meta"><span><b>Next meeting</b></span><span>Goals and notes entered here are attached to the next meeting when it starts.</span></div>'+notes;
-  else v.innerHTML='<div class="meta" id="mh"></div>'+notes+'<details class="card" open id="cs"><summary>AI summary</summary><div id="sum"></div></details><div id="lines"></div>';
-  let t=null;
-  for(const id of ['memo','agenda']){const a=$('#'+id);a.oninput=()=>{dirty=true;$('#saved').textContent='…';clearTimeout(t);t=setTimeout(saveNotes,1000)};a.onblur=()=>{if(dirty)saveNotes()}}
-  built=kind;
-}
-function setNotes(memo,agenda){if(dirty)return;for(const [id,val] of [['memo',memo],['agenda',agenda]]){const a=$('#'+id);if(a&&document.activeElement!==a&&a.value!==(val||''))a.value=val||''}}
-function renderMeta(d){
-  const k=JSON.stringify([d.meta,d.files]);if(keys.m===k)return;keys.m=k;
-  const m=$('#mh');m.textContent='';
-  m.append(el('span',null,day(d.meta.started)+', '+hm(d.meta.started)+(d.meta.ended?'–'+hm(d.meta.ended):'')));
-  m.append(el('span',null,dur(d.meta.audio_sec)+' speech'));
-  const sl={live:'live',finalizing:'finishing…'}[d.meta.status];if(sl)m.append(el('span',null,sl));
-  for(const f of d.files){const a=el('a',null,fileLabel(f));a.href='/files/'+cur+'/'+f;m.append(a)}
-  if(d.meta.status==='done'){
-    const sel=el('select');sel.title='Language for re-transcribing';
-    for(const l of st.languages){const o=el('option',null,l==='auto'?'Auto':l.toUpperCase());o.value=l;sel.append(o)}
-    sel.value=d.meta.language||st.language;
-    const rb=el('button',null,'Re-transcribe');rb.title='Transcribe the whole meeting again in the chosen language';
-    rb.onclick=async()=>{if(!confirm('Transcribe this meeting again as '+sel.value.toUpperCase()+'? Corrections, translation and summary are redone.'))return;await api('/api/session/'+cur+'/retranscribe',{language:sel.value});keys={};tick()};
-    const b=el('button',null,'Delete');b.onclick=async()=>{if(!confirm('Delete this meeting (text and audio)?'))return;await api('/api/session/'+cur+'/delete',{});cur=null;built=null;history.replaceState(null,'',location.pathname);tick()};
-    m.append(sel,rb,b);
-  }
-}
-function renderSummary(d){
-  const box=$('#cs');
-  if(!d.ai.enabled){box.hidden=true;return}
-  const s=d.summary;const k=JSON.stringify([s&&s.updated,d.ai.summary_busy,d.ai.lines_busy]);if(keys.s===k)return;keys.s=k;
-  const w=$('#sum');w.textContent='';
-  if(!s)w.append(el('div','sub','The summary appears after the first minutes of conversation and is updated every '+d.ai.summary_min+' min.'));
-  else{
-    const cols=el('div',s.langs.length>1?'cols':'cols one');
-    for(const l of s.langs){
-      const c=el('div','col'),T=H[l]||H.en,p=s[l]||{};
-      if(s.langs.length>1)c.append(el('h4',null,LN[l]||l.toUpperCase()));
-      if(s.agenda&&s.agenda.length){
-        c.append(el('h5',null,T.agenda));const ul=el('ul','ag');
-        for(const a of s.agenda){const li=el('li','ag-'+a.status);li.append(el('span','ic',ICON[a.status]||'○'),el('b',null,a.item));const ans=a['answer_'+l];if(ans)li.append(document.createTextNode(' — '+ans));if(a.time)li.append(el('span','sub',' ('+a.time+')'));ul.append(li)}
-        c.append(ul);
-      }
-      if(p.summary)c.append(el('h5',null,T.summary),el('p',null,p.summary));
-      for(const key of ['goals','decisions','open_questions','action_items','notes']){const it=p[key]||[];if(!it.length)continue;c.append(el('h5',null,T[key]));const ul=el('ul');for(const x of it)ul.append(el('li',null,x));c.append(ul)}
-      cols.append(c);
-    }
-    w.append(cols);
-  }
-  const f=el('div','sub foot');
-  if(s)f.append(el('span',null,'Updated '+hm(s.updated)+(s.final?' · final':' · live, every '+d.ai.summary_min+' min')));
-  if(d.ai.lines_busy)f.append(el('span',null,'correcting/translating…'));
-  const b=el('button',null,d.ai.summary_busy?'Updating…':'Update now');b.disabled=!!d.ai.summary_busy;
-  b.onclick=async()=>{b.disabled=true;await api('/api/session/'+cur+'/summarize',{});keys.s='';tick()};
-  f.append(b);w.append(f);
-}
-function play(a,b,btn){
-  player.pause();
-  document.querySelectorAll('.t.playing').forEach(e=>e.classList.remove('playing'));
-  if(btn.dataset.on==='1'){btn.dataset.on='';return}
-  document.querySelectorAll('.t').forEach(e=>e.dataset.on='');
-  btn.dataset.on='1';btn.classList.add('playing');
-  player.src='/api/session/'+cur+'/clip?start='+a.toFixed(2)+'&end='+b.toFixed(2);
-  player.onended=()=>{btn.classList.remove('playing');btn.dataset.on=''};
-  player.play().catch(()=>{btn.classList.remove('playing');btn.dataset.on=''});
-}
-async function nameSpeaker(label,current){
-  const n=prompt('Name for '+label+' (whole meeting; empty = back to "'+label+'"):',current);
-  if(n===null)return;
-  await api('/api/session/'+cur+'/speaker',{label:label,name:n});keys.l='';tick();
-}
-function renderLines(d){
-  const box=$('#lines'),v=$('#view');
-  const k=JSON.stringify(d.segments);if(keys.l===k)return;keys.l=k;
-  const bottom=v.scrollHeight-v.scrollTop-v.clientHeight<120;
-  box.className=d.ai.translate?'tr':'';box.textContent='';
-  if(!d.segments.length){box.append(el('div','empty','No text yet'));return}
-  let prev=null;
-  for(const s of d.segments){
-    if(s.label&&s.label!==prev){
-      const n=parseInt(s.label.replace(/\D/g,''))||1,b=el('div','sprow sp'+(((n-1)%6)+1),s.speaker);
-      b.title=s.auto?'Recognised voice — click to confirm or correct':'Click to name this speaker';
-      b.onclick=()=>nameSpeaker(s.label,s.auto?s.speaker.replace(/\?$/,''):(s.speaker===s.label?'':s.speaker));
-      box.append(b);
-    }
-    if(s.label)prev=s.label;
-    const r=el('div',s.draft?'ln draft':'ln');
-    const t=el('button','t',clock(s.wall));t.title='Listen to this passage';t.onclick=()=>play(s.start,s.end,t);
-    const x=el('span','x');
-    if(s.parts){for(const [txt,orig] of s.parts){
-      if(orig==null)x.append(document.createTextNode(txt+' '));
-      else if(txt===''){const dl=el('del','fx',orig);dl.title='removed by the AI correction';x.append(dl,document.createTextNode(' '))}
-      else{const mk=el('mark','fx',txt);mk.title='heard: '+(orig||'—');x.append(mk,document.createTextNode(' '))}
-    }}else x.append(document.createTextNode(s.text));
-    r.append(t,x);
-    if(d.ai.translate)r.append(el('span','tr',s.tr||''));
-    box.append(r);
-  }
-  if(d.meta.status==='live'&&bottom)v.scrollTop=v.scrollHeight;
-}
-async function view(){
-  const v=$('#view');
-  if(cur==='next'){if(built!=='next'){build('next');const n=await api('/api/next');setNotes(n.memo,n.agenda)}return}
-  if(!cur){built=null;v.textContent='';v.append(el('div','empty','Meetings appear here as soon as someone speaks.'));return}
-  let d;try{d=await api('/api/session/'+cur)}catch(e){built=null;v.textContent='';v.append(el('div','empty','Meeting not found'));return}
-  if(built!==cur)build(cur);
-  setNotes(d.memo,d.agenda);renderMeta(d);renderSummary(d);renderLines(d);
-}
-async function tick(){if(await status()){await list();await view()}}
-$('#pause').onclick=async()=>{await api('/api/pause',{paused:!st.paused});tick()};
-$('#end').onclick=async()=>{if(confirm('End the current meeting now?')){await api('/api/end',{});tick()}};
-$('#lang').onchange=async e=>{await api('/api/language',{language:e.target.value});tick()};
-window.onhashchange=async()=>{if(dirty)await saveNotes();cur=location.hash.slice(1)||null;built=null;tick()};
-tick();setInterval(tick,4000);
-</script></body></html>
-"""
+# The page lives in meetings-ui.html next to this file (installed to libexec by setup.sh) and is
+# read on every request, so a UI change needs no daemon restart.
+UI_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meetings-ui.html")
+
+
+def page():
+    try:
+        with open(UI_FILE, "rb") as f:
+            return f.read()
+    except OSError:
+        return b"<!doctype html><meta charset=utf-8><title>Meetings</title><p>meetings-ui.html is missing."
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1653,7 +1741,7 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(u.query)
         try:
             if p == "/":
-                return self.send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                return self.send(200, page(), "text/html; charset=utf-8")
             if p == "/api/status":
                 return self.send(200, self.status())
             if p == "/api/sessions":
@@ -1684,8 +1772,54 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
+    def upload(self):
+        # Raw body (no multipart). The custom X-Requested-With header makes a cross-site
+        # browser request need a CORS preflight, which this server never answers.
+        if self.headers.get("X-Requested-With") != "meetings":
+            return self.send(403, {"error": "missing X-Requested-With"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            n = 0
+        if n <= 0 or n > UPLOAD_MAX:
+            return self.send(413, {"error": "empty or too large (max 4 GB)"})
+        from urllib.parse import unquote
+        name = os.path.basename(unquote(self.headers.get("X-Filename") or "recording")) or "recording"
+        ext = (os.path.splitext(name)[1].lower() or ".bin")[:8]
+        try:
+            end = float(self.headers.get("X-File-Date") or 0) / 1000.0 or None
+        except ValueError:
+            end = None
+        if end and not (946684800 < end < time.time() + 86400):
+            end = None
+        lang = str(self.headers.get("X-Language") or get_language()).lower()
+        if not LANG_RE.match(lang):
+            lang = get_language()
+        os.makedirs(UPLOADS, exist_ok=True)
+        path = os.path.join(UPLOADS, uuid.uuid4().hex + re.sub(r"[^.a-z0-9]", "", ext))
+        left = n
+        with open(path, "wb") as f:
+            while left > 0:
+                buf = self.rfile.read(min(left, 1 << 20))
+                if not buf:
+                    break
+                f.write(buf)
+                left -= len(buf)
+        if left:
+            os.remove(path)
+            return self.send(400, {"error": "upload interrupted"})
+        try:
+            sid = start_import(path, name, end, lang)
+        except Exception as e:
+            if os.path.exists(path):
+                os.remove(path)
+            return self.send(400, {"error": str(e)})
+        return self.send(200, {"id": sid})
+
     def do_POST(self):
         p = urlparse(self.path).path.rstrip("/")
+        if p == "/api/upload":
+            return self.upload()
         # JSON-only: a cross-site page cannot send this without a CORS preflight we never answer.
         if not self.headers.get("Content-Type", "").startswith("application/json"):
             return self.send(415, {"error": "application/json required"})
@@ -1730,8 +1864,19 @@ class Handler(BaseHTTPRequestHandler):
         if action == "summarize":
             if not AI_ON:
                 return self.send(409, {"error": "AI is off (MEETINGS_AI=0)"})
-            ai_enqueue("summary", sid, meta.get("status") == "done")
-            return self.send(200, {"queued": True})
+            mode = ("final" if meta.get("status") == "done" else "live") + ("_tr" if body.get("translate") else "")
+            mode = {"live_tr": "tr"}.get(mode, mode)
+            ai_enqueue("summary", sid, mode)
+            return self.send(200, {"queued": mode})
+        if action == "translate":
+            if not (AI_ON and TRANSLATE):
+                return self.send(409, {"error": "translation is off (MEETINGS_TRANSLATE empty)"})
+            try:
+                rng = (int(body.get("from", 0)), int(body.get("to", 10 ** 12)))
+            except (TypeError, ValueError):
+                return self.send(400, {"error": "from/to must be line indices"})
+            translate_async(sid, rng)
+            return self.send(200, {"started": list(rng)})
         if action == "retranscribe":
             lang = str(body.get("language", "")).lower()
             if not LANG_RE.match(lang):
@@ -1741,7 +1886,7 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=retranscribe, args=(sid, lang), daemon=True).start()
             return self.send(200, {"started": True})
         if action == "delete":
-            if meta.get("status") != "done":
+            if meta.get("status") not in ("done", "failed"):
                 return self.send(409, {"error": "meeting is still running"})
             shutil.rmtree(sdir(sid), ignore_errors=True)
             log("meeting %s deleted" % sid)
@@ -1764,7 +1909,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(404, {"error": "not found"})
         d = sdir(sid)
         files = [f for f in FILES if os.path.exists(os.path.join(d, f))]
-        public = {k: meta.get(k) for k in ("id", "started", "ended", "audio_sec", "status", "final", "language")}
+        public = {k: meta.get(k) for k in ("id", "started", "ended", "audio_sec", "status", "final", "language",
+                                           "source", "filename", "progress", "error")}
         segs = session_segments(meta)
         for s in segs:
             s.pop("speaker_plain", None)
@@ -1772,7 +1918,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send(200, {"meta": public, "segments": segs, "files": files, "memo": notes["memo"],
                         "agenda": notes["agenda"], "summary": read_json(os.path.join(d, "summary.json")),
                         "ai": {"enabled": AI_ON, "translate": TRANSLATE, "summary_min": SUMMARY_MIN,
-                               "summary_busy": ai_busy(sid, "summary"), "lines_busy": ai_busy(sid, "lines")}})
+                               "summary_busy": bool(ai_busy(sid, "summary")), "lines_busy": bool(ai_busy(sid, "lines")),
+                               "translating": [list(r) for r in ai_busy(sid, "translate")]}})
 
     def file(self, sid, name):
         path = os.path.join(sdir(sid), name)

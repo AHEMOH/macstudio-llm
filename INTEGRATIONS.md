@@ -324,8 +324,16 @@ compliant, no driver) and every meeting in the room is recorded and transcribed 
 the remote side of a Teams call, as long as it plays through a loudspeaker in the room.
 Open **`http://mac.home.arpa:8765/`**:
 
-- **Live text:** a quick draft every 10 s (grey), replaced every minute by a refined
-  version of that minute (transcribed in one piece — no words cut at chunk borders).
+Left the transcript, right the meeting's options, your goals/notes and the AI summary
+(each scrolls on its own).
+
+- **Live text:** a quick draft every 10 s (grey), replaced about every minute by a
+  refined block that ends in a pause (transcribed in one piece — no words cut). The
+  refined blocks are the meeting's text.
+- **AI corrections** (local LLM, `main-fast`): misheard words are fixed — **highlighted**,
+  hover shows what was heard. The AI first works out the current **topic** (shown as
+  dividers) and judges terms by it and by your notes.
+- **Listen back:** click a line's time to hear exactly that passage.
 - **Speakers:** "Speaker 1, 2, …" — FluidAudio's diarization over the whole meeting,
   re-run every minute and once more at the end (separates voices, not seats, so the
   loudspeaker's remote participants are separated too). A voice keeps its number for
@@ -333,14 +341,28 @@ Open **`http://mac.home.arpa:8765/`**:
   whole meeting and its downloads, and the voice goes into a small local library
   (`voices.json`): in later meetings a matching voice is named automatically, shown
   with a `?` (click to confirm or correct).
+- **Your goals & questions** (one per line) and **notes**, per meeting — or prepared under
+  **Next meeting** before it starts. The AI summary (every 5 min, English) checks each
+  goal/question: ✓ discussed · ◐ partly · ○ open, with what was said and when; it also
+  lists the topics, decisions, open questions and action items.
+- **Translation only on request** (`MEETINGS_TRANSLATE`, e.g. `ru`): hover a speaker block
+  and click its language button — the translation opens in a small window; "Translate
+  whole meeting" and the summary's language tab do the rest. Nothing is translated live.
 - **End of a meeting:** after 10 min without speech, when the mic is unplugged, or with
-  **End meeting**. Then the whole meeting is transcribed once more in one piece and
-  **Text / SRT / Audio** downloads appear. Silence is never stored.
-- **Pause / Resume** and the language (`EN`, `DE`, `RU`, `Auto`) are on the page.
+  **End meeting**. Speakers are recomputed over the whole meeting, the summary is final,
+  and **Text / SRT / Summary / Audio** downloads appear. Silence is never stored.
+  **Re-transcribe** a finished meeting in another language (e.g. German) from the panel.
+- **Upload a recording** (iPhone voice memo, m4a, mp3, wav, …) in the meeting list: it
+  goes through the same pipeline and becomes a normal meeting (time = the file's date).
+- **Pause / Resume** and the language (`EN`, `DE`, `RU`, `Auto`) are on the page. Mixed
+  German/English: choose `Auto` (Parakeet detects the language per sentence).
 
 Everything runs on the Mac: speech-to-text is the `stt` backend (Parakeet, Neural
-Engine), speaker labels are FluidAudio (Neural Engine) — nothing leaves the LAN. The
-page has **no login** (like the gateway): keep it inside the LAN.
+Engine), speaker labels are FluidAudio (Neural Engine), the AI is the local gateway —
+nothing leaves the LAN. The AI prompts are built append-only (one growing conversation
+per meeting for corrections; summary = fixed instructions → transcript → notes), so
+oMLX's KV/SSD prefix cache reuses earlier calls (`llm-logs meetings` shows `cached`).
+The page has **no login** (like the gateway): keep it inside the LAN.
 
 **Turn it on** (on the Mac, one line each):
 
@@ -371,8 +393,13 @@ the recording half (`com.local.meetings.capture`) runs in the auto-login session
 | `MEETINGS_CHUNK_SEC` | `10` | Draft delay in seconds |
 | `MEETINGS_REFINE_SEC` | `60` | Refine the draft every N seconds of speech (0 = drafts only) |
 | `MEETINGS_GAP_MIN` | `10` | Minutes of silence that end a meeting |
-| `MEETINGS_FINAL_PASS` | `1` | Transcribe the whole meeting once more at the end |
+| `MEETINGS_FINAL_PASS` | `0` | Transcribe the whole meeting once more at the end (replaces the block text — corrections are redone) |
 | `MEETINGS_SPEAKERS` | `1` | Speaker labels (builds `fluidaudiocli` once, a few minutes) |
+| `MEETINGS_AI` | `1` | AI corrections, topics, summary, goal check (needs `INSTALL_MLX`) |
+| `MEETINGS_AI_MODEL` | `main-fast` | Gateway alias it uses |
+| `MEETINGS_AI_CONTEXT` | _(empty)_ | What the meetings are about, one phrase — steers corrections and summaries |
+| `MEETINGS_TRANSLATE` | _(empty)_ | Language for on-request translation (e.g. `ru`); empty = none |
+| `MEETINGS_SUMMARY_MIN` | `5` | Minutes between live summary updates |
 | `MEETINGS_AUDIO_RETENTION_DAYS` | `30` | Delete meeting audio after N days; transcripts stay (0 = keep) |
 | `MEETINGS_DATA_DIR` | `/Users/Shared/meetings` | `sessions/<date_time>/` = one meeting: `transcript.txt/.srt`, `audio.flac` |
 | `MEETINGS_SESSION_USER` | `colima-svc` | Auto-login account whose session holds the mic permission |
@@ -383,10 +410,15 @@ the recording half (`com.local.meetings.capture`) runs in the auto-login session
 |---|---|
 | `GET /api/status` | recording state, current meeting, language, backlog |
 | `GET /api/sessions` | meetings, newest first |
-| `GET /api/session/<id>` | one meeting: `segments` = `{wall, text, draft, label, speaker, auto}` (`label` = "Speaker N", `speaker` = its name if set) |
+| `GET /api/session/<id>` | one meeting: `segments` = `{i, wall, start, end, text, parts, tr, topic, draft, label, speaker, auto}` (`parts` = AI changes with the original, `label` = "Speaker N", `speaker` = its name if set), plus `summary`, `memo`, `agenda` |
+| `GET /api/session/<id>/clip?start=&end=` | WAV of that stretch (audio seconds) |
 | `POST /api/session/<id>/speaker` `{"label":"Speaker 2","name":"…"}` | name a speaker (empty name = reset) |
+| `POST /api/session/<id>/notes` `{"memo":"…","agenda":"…"}` · `/api/next` (same body) | notes and goals of a meeting / of the next one |
+| `POST /api/session/<id>/translate` `{"from":i,"to":i}` (empty = all) · `/summarize` `{"translate":true}` | translation / summary on request |
+| `POST /api/session/<id>/retranscribe` `{"language":"de"}` · `/delete` | finished meetings |
+| `POST /api/upload` (raw body, headers `X-Requested-With: meetings`, `X-Filename`, optional `X-File-Date` ms, `X-Language`) | import a recording → `{"id": …}` |
 | `GET /api/live?since=<i>` | new live lines of all meetings after index `i` (`kind`: `draft` or `refined`; a `refined` line's `block` = the chunk range whose drafts it replaces) |
-| `GET /files/<id>/transcript.txt` · `.srt` · `audio.flac` | downloads |
+| `GET /files/<id>/transcript.txt` · `transcript.<lang>.txt` · `.srt` · `summary.md` · `audio.flac` | downloads |
 | `POST /api/pause` `{"paused":true}` · `/api/language` `{"language":"de"}` · `/api/end` | controls (JSON body required) |
 
 **Check it:**
