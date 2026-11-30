@@ -1511,6 +1511,242 @@ def ask_all(history):
             "raw": raw, "turn": turn}
 
 
+# --- MCP server for agents (anonymised, aggregated) ---------------------------------------
+# POST /mcp (JSON-RPC, MCP streamable-HTTP transport, JSON responses), Bearer token. For
+# agents on the LAN that plan work around the meetings. Never hands out transcripts or
+# quotes. Two privacy layers: (1) the local LLM rewrites/answers with names → neutral roles
+# and private matters left out (and reports the names it removed); (2) a fixed redaction
+# of every known name (speaker names, voice library, names the LLM found, MEETINGS_MCP_REDACT)
+# plus e-mail addresses and phone numbers.
+
+MCP_ON = os.environ.get("MEETINGS_MCP", "0") == "1" and AI_ON
+MCP_TOKEN = os.environ.get("MEETINGS_MCP_TOKEN", "")
+MCP_EXTRA = [x.strip() for x in (os.environ.get("MEETINGS_MCP_REDACT") or "").split(",") if x.strip()]
+MCP_NAMES = os.path.join(DATA, "mcp_names.json")
+MCP_LOCK = threading.Lock()
+PRIVACY_RULES = (
+    "PRIVACY — the output goes to external agents: never output names of people (replace them by a neutral "
+    "role such as 'the PhD candidate', 'the supervisor', 'a clinician', 'a team member'); leave out personal "
+    "and private matters entirely (family, private plans, job applications, HR, salaries, health or "
+    "circumstances of participants, contact data, locations of people); no verbatim quotes. Keep project "
+    "facts: methods, analyses, data sets, cohorts, numbers, decisions, tasks, timelines, open questions.")
+
+
+def known_names():
+    names = set(MCP_EXTRA) | set((read_json(VOICES, {}) or {}).keys()) | set(read_json(MCP_NAMES, []) or [])
+    for m in list_sessions():
+        names.update(v.get("name", "") for v in read_names(sdir(m["id"])).values())
+    return {n for n in names if n and len(n) >= 2 and n.lower() not in ("me", "i", "we", "speaker", "you")}
+
+
+def remember_names(found):
+    found = {" ".join(str(x).split()) for x in (found or []) if str(x).strip()}
+    if not found:
+        return
+    with MCP_LOCK:
+        have = set(read_json(MCP_NAMES, []) or [])
+        if not found <= have:
+            write_json(MCP_NAMES, sorted(have | found))
+
+
+def redact(text, names=None):
+    if not text:
+        return text
+    for n in sorted(names if names is not None else known_names(), key=len, reverse=True):
+        for part in {n} | ({p for p in n.split() if len(p) >= 3} if " " in n else set()):
+            text = re.sub(r"(?i)(?<!\w)%s(?!\w)" % re.escape(part), "[person]", text)
+    text = re.sub(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+", "[e-mail]", text)
+    text = re.sub(r"(?<!\w)\+?\d[\d ()/.-]{8,}\d(?!\w)", lambda m: "[number]" if len(re.sub(r"\D", "", m.group(0))) >= 9 else m.group(0), text)
+    return text
+
+
+def redact_obj(o, names):
+    if isinstance(o, str):
+        return redact(o, names)
+    if isinstance(o, list):
+        return [redact_obj(x, names) for x in o]
+    if isinstance(o, dict):
+        return {k: redact_obj(v, names) for k, v in o.items()}
+    return o
+
+
+def mcp_brief(sid):
+    """Anonymised brief of a finished meeting (from its English summary; cached per version)."""
+    d = sdir(sid)
+    meta = load_meta(sid)
+    summ = read_json(os.path.join(d, "summary.json"), None)
+    if not meta or meta.get("status") != "done" or not summ or not summ.get("en"):
+        return None
+    cache = read_json(os.path.join(d, "mcp_brief.json"), None)
+    if cache and cache.get("src") == summ.get("updated") and cache.get("title") == meeting_title(meta):
+        return redact_obj(cache["brief"], known_names())
+    en = summ["en"]
+    src = {"title": meeting_title(meta), "summary": en.get("summary", ""), "topics": en.get("topics", []),
+           "decisions": en.get("decisions", []), "action_items": en.get("action_items", []),
+           "open_questions": en.get("open_questions", []), "goals": en.get("goals", []), "notes": en.get("notes", []),
+           "agenda": [{"item": a["item"], "status": a["status"], "answer": a.get("answer_en", "")}
+                      for a in summ.get("agenda") or []]}
+    sys_p = ("You prepare meeting minutes of %s for sharing with external planning agents. %s Rewrite the JSON "
+             "below accordingly: same structure and keys, items that are purely personal are dropped, nothing new "
+             "is added. Add 'names_found': every person name you removed. Answer with JSON only." % (AI_CONTEXT, PRIVACY_RULES))
+    res, _raw = llm([{"role": "system", "content": sys_p},
+                     {"role": "user", "content": json.dumps(src, ensure_ascii=False)}],
+                    max_tokens=600 + len(json.dumps(src)) // 2, temperature=0.1, tag="MCP brief %s" % sid)
+    remember_names(res.get("names_found"))
+    brief = {"meeting_id": sid, "date": time.strftime("%Y-%m-%d", time.localtime(meta["started"])),
+             "time": time.strftime("%H:%M", time.localtime(meta["started"])),
+             "duration_min": round((meta.get("audio_sec") or 0) / 60),
+             "title": " ".join(str(res.get("title") or "").split())[:100],
+             "summary": " ".join(str(res.get("summary") or "").split()),
+             "topics": [{k: " ".join(str(t.get(k) or "").split()) for k in ("title", "from", "to", "summary")}
+                        for t in (res.get("topics") or []) if isinstance(t, dict)][:30]}
+    for k in ("decisions", "action_items", "open_questions", "goals", "notes"):
+        brief[k] = _str_list(res.get(k))
+    brief["agenda"] = [{k: " ".join(str(a.get(k) or "").split()) for k in ("item", "status", "answer")}
+                       for a in (res.get("agenda") or []) if isinstance(a, dict)][:30]
+    write_json(os.path.join(d, "mcp_brief.json"), {"src": summ.get("updated"), "title": meeting_title(meta), "brief": brief})
+    return redact_obj(brief, known_names())
+
+
+def mcp_meetings(since=None, limit=50):
+    names, out = known_names(), []
+    for m in list_sessions():
+        if m["status"] != "done":
+            continue
+        day = time.strftime("%Y-%m-%d", time.localtime(m["started"]))
+        if since and day < since:
+            continue
+        summ = read_json(os.path.join(sdir(m["id"]), "summary.json"), {}) or {}
+        out.append({"meeting_id": m["id"], "date": day, "time": time.strftime("%H:%M", time.localtime(m["started"])),
+                    "duration_min": round((m.get("audio_sec") or 0) / 60), "title": redact(m.get("title") or "", names),
+                    "topics": [redact(t.get("title", ""), names) for t in ((summ.get("en") or {}).get("topics") or [])]})
+        if len(out) >= limit:
+            break
+    return out
+
+
+def mcp_overview(since=None, limit=10):
+    briefs = []
+    for m in mcp_meetings(since, limit):
+        b = mcp_brief(m["meeting_id"])
+        if b:
+            briefs.append({k: b[k] for k in ("meeting_id", "date", "title", "decisions", "action_items",
+                                              "open_questions", "agenda")})
+    return {"meetings": briefs, "note": "Newest first. Names are replaced by roles; private matters are left out."}
+
+
+def mcp_ask(question, meeting_id=None):
+    names = known_names()
+    if meeting_id:
+        meta = load_meta(meeting_id)
+        if not meta or meta.get("status") != "done":
+            return {"answer": "Unknown or unfinished meeting."}
+        segs = session_segments(meta)
+        day = time.strftime("%Y-%m-%d", time.localtime(meta["started"]))
+        material = "Meeting %s:\n%s" % (day, "\n".join(
+            "[%s] %s" % (time.strftime("%H:%M", time.localtime(s["wall"])), s["text"]) for s in segs))[:150000]
+    else:
+        hits = vsearch(question, limit=10)
+        material = "\n\n".join("Meeting %s %s:\n%s" % (
+            time.strftime("%Y-%m-%d", time.localtime((load_meta(h["session"]) or {}).get("started") or h["wall"])),
+            time.strftime("%H:%M", time.localtime(h["wall"])),
+            re.sub(r"(?m)^[^:\n]{1,40}: ", "", h["text"])) for h in hits) or "(nothing found)"
+    sys_p = ("You answer questions of external planning agents about recorded project meetings (%s), using ONLY the "
+             "material given. %s Give aggregated, factual answers (decisions, tasks, methods, numbers, status, open "
+             "questions) and mention meeting dates (YYYY-MM-DD) where useful. If the material does not contain the "
+             "answer, say so. Answer in English. Answer with JSON only: {\"answer\": \"...\", \"names_found\": [\"every "
+             "person name in the material\"]}" % (AI_CONTEXT, PRIVACY_RULES))
+    res, _raw = llm([{"role": "system", "content": sys_p},
+                     {"role": "user", "content": "Material:\n%s\n\nQuestion: %s" % (material, question)}],
+                    max_tokens=900, temperature=0.2, timeout=600, tag="MCP ask")
+    remember_names(res.get("names_found"))
+    return {"answer": redact(" ".join(str(res.get("answer") or "").split()), known_names() | names)}
+
+
+MCP_TOOLS = [
+    {"name": "list_meetings",
+     "description": "List finished, recorded project meetings (newest first): id, date, duration, title, topics. "
+                    "No content, no names.",
+     "inputSchema": {"type": "object", "properties": {
+         "since": {"type": "string", "description": "only meetings on/after this date, YYYY-MM-DD"},
+         "limit": {"type": "integer", "description": "max meetings (default 50)"}}}},
+    {"name": "meeting_brief",
+     "description": "Anonymised brief of one meeting: summary, topics with times, decisions, action items, open "
+                    "questions, goals and the check of the participants' own goals. People appear as roles.",
+     "inputSchema": {"type": "object", "properties": {"meeting_id": {"type": "string"}}, "required": ["meeting_id"]}},
+    {"name": "project_overview",
+     "description": "For planning: decisions, action items and open questions across recent meetings (anonymised).",
+     "inputSchema": {"type": "object", "properties": {
+         "since": {"type": "string", "description": "YYYY-MM-DD"},
+         "limit": {"type": "integer", "description": "max meetings (default 10)"}}}},
+    {"name": "ask",
+     "description": "Ask a question about the meetings (all, or one via meeting_id). Answered by a local model from "
+                    "the recordings — aggregated and anonymised: no names, no quotes, no private matters.",
+     "inputSchema": {"type": "object", "properties": {
+         "question": {"type": "string"}, "meeting_id": {"type": "string"}}, "required": ["question"]}},
+]
+
+
+def mcp_call(name, args):
+    lim = lambda v, d: max(1, min(int(v), 200)) if str(v or "").isdigit() else d
+    since = args.get("since") if re.match(r"^\d{4}-\d{2}-\d{2}$", str(args.get("since") or "")) else None
+    if name == "list_meetings":
+        return mcp_meetings(since, lim(args.get("limit"), 50))
+    if name == "meeting_brief":
+        sid = str(args.get("meeting_id") or "")
+        if not SID_RE.match(sid):
+            raise ValueError("meeting_id like 2026-11-30_094433 (see list_meetings)")
+        return mcp_brief(sid) or {"error": "no brief — unknown meeting, not finished, or no summary yet"}
+    if name == "project_overview":
+        return mcp_overview(since, lim(args.get("limit"), 10))
+    if name == "ask":
+        q = " ".join(str(args.get("question") or "").split())[:1000]
+        if not q:
+            raise ValueError("question required")
+        sid = str(args.get("meeting_id") or "") or None
+        if sid and not SID_RE.match(sid):
+            raise ValueError("meeting_id like 2026-11-30_094433")
+        return mcp_ask(q, sid)
+    raise KeyError(name)
+
+
+def mcp_handle(msg):
+    """One JSON-RPC message → response dict, or None for notifications."""
+    mid, method, params = msg.get("id"), msg.get("method"), msg.get("params") or {}
+    if mid is None:
+        return None   # notification (e.g. notifications/initialized)
+
+    def ok(result):
+        return {"jsonrpc": "2.0", "id": mid, "result": result}
+
+    def err(code, text):
+        return {"jsonrpc": "2.0", "id": mid, "error": {"code": code, "message": text}}
+
+    if method == "initialize":
+        return ok({"protocolVersion": params.get("protocolVersion") or "2025-06-18",
+                   "capabilities": {"tools": {"listChanged": False}},
+                   "serverInfo": {"name": "meetings", "version": "1.0"},
+                   "instructions": "Recorded project meetings (%s), anonymised: people appear as roles, private "
+                                   "matters are left out, no transcripts. Start with list_meetings or "
+                                   "project_overview; ask answers free questions." % AI_CONTEXT})
+    if method == "ping":
+        return ok({})
+    if method == "tools/list":
+        return ok({"tools": MCP_TOOLS})
+    if method == "tools/call":
+        name, args = params.get("name"), params.get("arguments") or {}
+        log("MCP %s %s" % (name, ",".join(sorted(args))))
+        try:
+            data = mcp_call(name, args)
+        except KeyError:
+            return err(-32602, "unknown tool %s" % name)
+        except (ValueError, Transient) as e:
+            return ok({"content": [{"type": "text", "text": str(e)}], "isError": True})
+        return ok({"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=1)}],
+                   "isError": False})
+    return err(-32601, "method not found: %s" % method)
+
+
 # --- chat about a meeting --------------------------------------------------------------
 # Prompt = static system prompt → first user turn: transcript + notes + question → the
 # follow-ups. A new chat on the same meeting shares the transcript prefix (KV/SSD cache),
@@ -2634,6 +2870,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"exact": exact, "related": related})
             if p == "/api/index":
                 return self.send(200, index_status())
+            if p == "/mcp":   # no server-initiated stream; POST only
+                return self.send(405, {"error": "use POST"}, extra={"Allow": "POST"})
             if p == "/api/live":
                 try:
                     since = int((q.get("since") or ["0"])[0])
@@ -2702,8 +2940,34 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": str(e)})
         return self.send(200, {"id": sid})
 
+    def mcp(self):
+        """MCP streamable-HTTP endpoint (JSON responses only, no SSE stream)."""
+        import hmac
+        if not MCP_ON:
+            return self.send(404, {"error": "MCP is off (MEETINGS_MCP=0)"})
+        auth = self.headers.get("Authorization", "")
+        if not MCP_TOKEN or not hmac.compare_digest(auth.encode(), ("Bearer " + MCP_TOKEN).encode()):
+            return self.send(401, {"error": "Authorization: Bearer <MEETINGS_MCP_TOKEN> required"},
+                             extra={"WWW-Authenticate": "Bearer"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            msg = json.loads(self.rfile.read(n) or b"null")
+        except ValueError:
+            return self.send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
+        if isinstance(msg, list):
+            out = [r for r in (mcp_handle(m) for m in msg if isinstance(m, dict)) if r]
+        elif isinstance(msg, dict):
+            out = mcp_handle(msg)
+        else:
+            return self.send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}})
+        if not out:
+            return self.send(202, b"", "application/json")
+        self.send(200, out)
+
     def do_POST(self):
         p = urlparse(self.path).path.rstrip("/")
+        if p == "/mcp":
+            return self.mcp()
         if p == "/api/upload":
             return self.upload()
         # JSON-only: a cross-site page cannot send this without a CORS preflight we never answer.

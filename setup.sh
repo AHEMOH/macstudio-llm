@@ -243,6 +243,9 @@ CONFIG_KEYS=(
   MEETINGS_AI_CONTEXT
   MEETINGS_TRANSLATE
   MEETINGS_SUMMARY_MIN
+  MEETINGS_MCP
+  MEETINGS_MCP_TOKEN
+  MEETINGS_MCP_REDACT
   MEETINGS_AUDIO_RETENTION_DAYS
   AUTO_ACCEPT
 )
@@ -419,6 +422,9 @@ config_default() {
     MEETINGS_AI_CONTEXT)         echo "" ;;
     MEETINGS_TRANSLATE)          echo "" ;;
     MEETINGS_SUMMARY_MIN)        echo 5 ;;
+    MEETINGS_MCP)                echo 0 ;;
+    MEETINGS_MCP_TOKEN)          echo "" ;;
+    MEETINGS_MCP_REDACT)         echo "" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo 30 ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
@@ -575,6 +581,9 @@ config_hint() {
     MEETINGS_AI_MODEL)           echo "Gateway alias for the AI layer (default main-fast = the main model without thinking)" ;;
     MEETINGS_AI_CONTEXT)         echo "What the meetings are about, one phrase — steers corrections and summaries (e.g. 'a paediatric nephrology study meeting'). Empty = 'a work meeting'" ;;
     MEETINGS_TRANSLATE)          echo "Two-letter language for the live translation column + the second summary (e.g. ru, de). Empty = no translation" ;;
+    MEETINGS_MCP)                echo "1 = MCP endpoint http://<mac>:MEETINGS_PORT/mcp for agents on the LAN (token below): list meetings, anonymised briefs, project overview, questions — never transcripts, names become roles, private matters are left out. Opt-in (default 0). NOTE: the web page itself has no login yet" ;;
+    MEETINGS_MCP_TOKEN)          echo "Bearer token for the MCP endpoint. Empty = auto-generated on the next --apply when MEETINGS_MCP=1. Plaintext in this 644 conf — LAN-only, like DASHBOARD_TOKEN" ;;
+    MEETINGS_MCP_REDACT)         echo "Extra words the MCP answers must never contain, comma-separated (e.g. names of patients, partners or places). Speaker names and names the AI finds are redacted automatically" ;;
     MEETINGS_SUMMARY_MIN)        echo "Minutes between live summary updates while a meeting runs (default 5); a final one is written at the end" ;;
     MEETINGS_SPEAKERS)           echo "1 = label who speaks (Speaker 1, 2, …) with FluidAudio's offline diarization on the Neural Engine — re-run over the whole meeting after every refine and at the end (measured ~90x real time). Builds the fluidaudiocli once from the FluidAudio version the stt server uses. 0 = no labels (default 1)" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo "Delete a meeting's audio.flac after this many days (default 30; 0 = keep forever). Transcripts are kept" ;;
@@ -3286,6 +3295,13 @@ meetings_agent_plist() {
 
 ensure_meetings_dirs() {
   [ "${INSTALL_MEETINGS:-0}" = 1 ] || return 0
+  # MCP token: generated once (same idempotent pattern as DASHBOARD_TOKEN)
+  if [ "${MEETINGS_MCP:-0}" = 1 ] && [ -z "${MEETINGS_MCP_TOKEN:-}" ]; then
+    MEETINGS_MCP_TOKEN=$(/usr/bin/openssl rand -hex 24)
+    save_config_key MEETINGS_MCP_TOKEN "$MEETINGS_MCP_TOKEN"
+    export MEETINGS_MCP_TOKEN
+    ok "generated MEETINGS_MCP_TOKEN (in $CONF_FILE)"
+  fi
   local d="${MEETINGS_DATA_DIR:-/Users/Shared/meetings}"
   /bin/mkdir -p "$d/spool" "$d/run" "$d/sessions"
   /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d" "$d/spool" "$d/run" "$d/sessions"
