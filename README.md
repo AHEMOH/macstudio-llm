@@ -498,7 +498,7 @@ use the menu) to change a live box.
 | `BESZEL_GPU_COLLECTOR` | `macmon` | GPU source (`macmon` or `powermetrics`, empty = off). Beszel shows no ANE |
 | `INSTALL_MEETINGS` | `0` | Meeting recorder (USB mic → live transcripts) — **off by default**, needs `INSTALL_VOICE=1` |
 | `MEETINGS_PORT` | `8765` | Its web page + API (LAN, no login) |
-| `MEETINGS_DEVICE` / `MEETINGS_LANGUAGE` | `ReSpeaker` / `en` | Mic name to look for; default language (`de`, `ru`, `auto`, … — also on the page) |
+| `MEETINGS_DEVICE` / `MEETINGS_LANGUAGE` | `ReSpeaker` / `auto` | Mic name to look for; default language (`auto` = detected, or `en`, `de`, `ru`, … — also on the page) |
 | `MEETINGS_CHUNK_SEC` / `MEETINGS_REFINE_SEC` | `10` / `60` | Draft delay; how often the draft is re-transcribed as one block |
 | `MEETINGS_GAP_MIN` | `10` | Minutes of silence that end a meeting |
 | `MEETINGS_FINAL_PASS` / `MEETINGS_SPEAKERS` | `1` / `1` | Whole-meeting pass at the end; speaker labels |

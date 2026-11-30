@@ -410,7 +410,7 @@ the recording half (`com.local.meetings.capture`) runs in the auto-login session
 | `INSTALL_MEETINGS` | `0` | Run the recorder (needs `INSTALL_VOICE=1`) |
 | `MEETINGS_PORT` | `8765` | Web page + API |
 | `MEETINGS_DEVICE` | `ReSpeaker` | Part of the mic's name (`ffmpeg -f avfoundation -list_devices true -i ''`) |
-| `MEETINGS_LANGUAGE` | `en` | Default language: `en`, `de`, `ru`, … (Parakeet's 25) or `auto` |
+| `MEETINGS_LANGUAGE` | `auto` | Default language: `auto` (detected per chunk), or `en`, `de`, `ru`, … (Parakeet's 25) to force one |
 | `MEETINGS_CHUNK_SEC` | `10` | Draft delay in seconds |
 | `MEETINGS_REFINE_SEC` | `60` | Refine the draft every N seconds of speech (0 = drafts only) |
 | `MEETINGS_GAP_MIN` | `10` | Minutes of silence that end a meeting |

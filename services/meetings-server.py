@@ -80,7 +80,7 @@ def env_float(name, default):
 
 PORT = env_int("MEETINGS_PORT", 8765)
 DATA = os.environ.get("MEETINGS_DATA_DIR") or "/Users/Shared/meetings"
-DEFAULT_LANG = (os.environ.get("MEETINGS_LANGUAGE") or "en").strip().lower()
+DEFAULT_LANG = (os.environ.get("MEETINGS_LANGUAGE") or "auto").strip().lower()
 GAP_SEC = max(1, env_int("MEETINGS_GAP_MIN", 10)) * 60
 RETENTION_DAYS = env_int("MEETINGS_AUDIO_RETENTION_DAYS", 30)
 MIN_DBFS = env_float("MEETINGS_MIN_DBFS", -60.0)
@@ -125,10 +125,10 @@ NEXT = os.path.join(DATA, "next.json")
 
 LANG_RE = re.compile(r"^(auto|[a-z]{2})$")
 if not LANG_RE.match(DEFAULT_LANG):
-    DEFAULT_LANG = "en"
+    DEFAULT_LANG = "auto"
 if not re.match(r"^[a-z]{2}$", TRANSLATE) or TRANSLATE == "en":
     TRANSLATE = ""
-LANGS = ["en", "de", "ru", "auto"]
+LANGS = ["auto", "en", "de", "ru"]
 if DEFAULT_LANG not in LANGS:
     LANGS.insert(0, DEFAULT_LANG)
 LANG_NAMES = {"en": "English", "de": "German", "ru": "Russian", "uk": "Ukrainian", "fr": "French",

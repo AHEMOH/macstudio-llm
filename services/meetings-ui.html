@@ -12,7 +12,19 @@ body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 -apple-system
 header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
 .st{display:flex;align-items:center;gap:8px;font-weight:600}
 #gear{padding:5px 9px}
-#askall.on{border-color:var(--accent);color:var(--accent)}
+.seg{display:inline-flex;align-items:center}
+.seg .sl{color:var(--muted);font-size:13.5px;margin-right:6px}
+.seg button{border-radius:0;margin-left:-1px}
+.seg button:first-of-type{border-radius:7px 0 0 7px;margin-left:0}.seg button:last-of-type{border-radius:0 7px 7px 0}
+.seg button.on{background:var(--accent);border-color:var(--accent);color:#fff;position:relative}
+.seg button:disabled{opacity:.45;cursor:default}
+.askp{position:fixed;top:52px;right:12px;z-index:40;width:min(520px,calc(100vw - 24px));max-height:calc(100vh - 70px);display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);padding:10px 14px 12px}
+.askp[hidden]{display:none}
+.askp .ah{display:flex;align-items:center;gap:8px}
+.askp .ah button{padding:3px 10px;font-size:13px}
+.askp #ixs{margin:2px 0 0}.askp #ixs:empty{display:none}
+.askp #chat{flex:1 1 auto;min-height:0;max-height:none}
+@media (prefers-color-scheme:dark){.seg button.on{color:#0d1b3d}}
 .gearp{position:fixed;top:52px;right:12px;z-index:50;width:min(440px,calc(100vw - 24px));max-height:calc(100vh - 70px);overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);padding:12px 16px 14px;font-size:13.5px}
 .gearp h3{margin:12px 0 4px;font-size:14px}.gearp h3:first-child{margin-top:0}
 .gearp p{margin:4px 0}
@@ -56,8 +68,6 @@ body.editmode #lp{background:repeating-linear-gradient(135deg,transparent 0 14px
 .tedit button{font-size:12.5px;padding:2px 9px}
 .askhead{max-width:820px}
 .askhead h2{font-size:17px;margin:4px 0}
-#askpane{max-width:820px}
-#askpane #chat{max-height:none}
 .editbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:6px 10px;margin-bottom:8px;border:1px dashed var(--accent);border-radius:8px;font-size:13px;color:var(--accent);background:var(--panel)}
 mark.ed{background:var(--edit);color:inherit;border-radius:3px;padding:0 2px;cursor:help}
 del.ed{color:var(--muted);cursor:help}
@@ -162,10 +172,16 @@ del.fx{color:var(--muted);cursor:help}
  <select id="lang" title="Transcription language of the current meeting"></select>
  <button id="pause"></button>
  <button id="end" hidden>End meeting</button>
- <button id="askall" title="Questions across every meeting">✦ Ask all</button>
+ <span class="seg" id="askseg" title="Ask about this meeting or all meetings — answers only from the transcripts, with links"><span class="sl">✦ Ask</span><button data-m="this">This</button><button data-m="all">All</button></span>
  <button id="upl" title="Upload a recording (iPhone memo, m4a, mp3, wav, …)">⇪ Upload</button>
  <button id="gear" title="Recorder apps for Teams calls on a PC or Mac" aria-haspopup="dialog" aria-expanded="false">⚙</button>
  <div class="gearp" id="gearp" hidden role="dialog" aria-label="Recorder apps"></div>
+ <div class="askp" id="askp" hidden role="dialog" aria-label="Ask">
+  <div class="ah"><b id="askt"></b><span class="grow"></span><button id="askn" title="Start a new chat (forget the questions so far)">New chat</button><button id="askx" title="Close (Esc)">✕</button></div>
+  <div class="sub" id="asksub"></div><div class="meta" id="ixs"></div>
+  <div id="chat"></div>
+  <div class="ask"><textarea id="askq" rows="2"></textarea><div class="row"><button id="askb">Ask</button><span class="sub" id="asks"></span></div></div>
+ </div>
  <div id="msg"></div>
 </header>
 <main><nav id="nav"><div class="srch"><input id="q" type="search" placeholder="Search all meetings…" autocomplete="off"></div><div id="list"></div></nav><div class="gutter" id="ngut" title="Drag to resize the list (double-click: default)"></div><section id="view"></section></main>
@@ -340,15 +356,8 @@ function build(kind){
     '<div class="gutter" id="gut" title="Drag to resize"></div>'+
     '<aside class="pane side"><details class="card" open><summary>Meeting</summary><div id="opt"></div></details>'+NOTES+
     '<details class="card" open id="cs"><summary>AI summary<span class="tabs" id="tabs"></span></summary><div id="sum"></div></details>'+
-    '<details class="card" open id="cc"><summary>Ask about this meeting</summary><div id="chat"></div>'+
-    '<div class="ask"><textarea id="askq" rows="2" placeholder="Ask a question — answered only from this meeting, with time links"></textarea>'+
-    '<div class="row"><button id="askb">Ask</button><button id="askn" title="Start a new chat (forget the questions so far)">New chat</button><span class="sub" id="asks"></span></div></div></details>'+
     '</aside></div>';
     initSplit();
-    $('#askb').onclick=ask;
-    $('#askn').onclick=()=>{chats[cur]={hist:[],view:[]};renderChat();$('#askq').focus()};
-    $('#askq').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask()}};
-    renderChat();
     $('#lp').addEventListener('scroll',placeToast,{passive:true});
   }
   let t=null;
@@ -557,7 +566,35 @@ function reblockAsk(a,z,btn){
 
 /* --- chat about the meeting (answers only from the transcript, with time links) --- */
 const chats={};   // meeting id → {hist: what goes to the server, view: what is shown}
-function chatOf(){return chats[cur]||(chats[cur]={hist:[],view:[]})}
+let askMode=null,askShown=null;   // panel: null = closed, 'this' = current meeting, 'all' = every meeting
+const thisOk=()=>!!cur&&!['next','ask','apps'].includes(cur);
+function askKey(){return askMode==='all'?'ask':(thisOk()?cur:null)}
+function chatOf(){const k=askKey();return k?(chats[k]||(chats[k]={hist:[],view:[]})):{hist:[],view:[]}}
+function setAsk(m){
+  askMode=m;$('#askp').hidden=!m;askShown=null;
+  if(m)gear(false);
+  updateAsk();
+  if(m&&askKey())$('#askq').focus();
+}
+function updateAsk(){
+  for(const b of document.querySelectorAll('#askseg button'))b.classList.toggle('on',b.dataset.m===askMode);
+  document.querySelector('#askseg [data-m=this]').disabled=!thisOk();
+  if(!askMode)return;
+  const all=askMode==='all',k=askKey();
+  $('#askt').textContent=all?'✦ All meetings':'✦ This meeting'+(lastD&&lastD.meta.id===cur&&lastD.meta.title?' — '+lastD.meta.title:'');
+  $('#asksub').textContent=all?'Answers only from your recorded meetings — found by meaning — with links to meeting and time.'
+    :k?'Answers only from this meeting, with time links.':'Open a meeting on the left to ask about it — or switch to All.';
+  $('#ixs').hidden=!all;
+  $('#askq').disabled=$('#askb').disabled=!k||!!(chats[k]&&chats[k].busy);
+  $('#askq').placeholder=all?'e.g. What did we decide about the Olink analysis? Who works on the obesity data?':'Ask a question about this meeting';
+  if(k!==askShown){askShown=k;renderChat()}
+  if(all)indexStatus();
+}
+document.querySelectorAll('#askseg button').forEach(b=>b.onclick=e=>{e.stopPropagation();setAsk(askMode===b.dataset.m?null:b.dataset.m)});
+$('#askx').onclick=()=>setAsk(null);
+$('#askb').onclick=ask;
+$('#askn').onclick=()=>{const k=askKey();if(!k)return;chats[k]={hist:[],view:[]};renderChat();$('#askq').focus()};
+$('#askq').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask()}};
 function goRef(ref){if(ref.session&&ref.session!==cur)goTo(ref.session,ref.wall);else jumpToWall(ref.wall)}
 function renderAnswer(box,m){
   for(const p of m.answer.split(/(\[#\d+\]|\[\d{1,2}:\d{2}(?::\d{2})?\])/)){
@@ -577,23 +614,24 @@ function renderChat(){
   for(const m of chatOf().view){
     box.append(el('div','cq',m.q));
     const a=el('div','ca'+(m.pending?' wait':'')+(m.found===false?' nf':''));
-    if(m.pending)a.textContent='Looking through the meeting…';else renderAnswer(a,m);
+    if(m.pending)a.textContent=askMode==='all'?'Looking through the meetings…':'Looking through the meeting…';else renderAnswer(a,m);
     box.append(a);
   }
   box.scrollTop=box.scrollHeight;
 }
 async function ask(){
-  const q=$('#askq').value.trim();if(!q||$('#askb').disabled)return;
-  const c=chatOf(),sid=cur,item={q,pending:true,refs:[]};
-  c.view.push(item);$('#askq').value='';$('#askb').disabled=true;renderChat();
+  const q=$('#askq').value.trim(),sid=askKey();if(!q||!sid||$('#askb').disabled)return;
+  const c=chatOf(),item={q,pending:true,refs:[]};
+  c.view.push(item);c.busy=true;$('#askq').value='';renderChat();updateAsk();
   const hist=c.hist.concat([{role:'user',content:q}]);
   try{const all=sid==='ask',r=await api(all?'/api/ask_all':'/api/session/'+sid+'/ask',{history:hist});
     // across meetings the server adds the found passages to the question — keep its version
     c.hist=c.hist.concat([{role:'user',content:all?r.turn:q},{role:'assistant',content:r.raw}]);
     Object.assign(item,{pending:false,answer:r.answer,refs:r.refs,found:r.found})}
   catch(e){Object.assign(item,{pending:false,answer:'Sorry — '+(e.message||'no answer'),refs:[]})}
-  if($('#askb'))$('#askb').disabled=false;
-  if(cur===sid)renderChat();
+  c.busy=false;
+  if(askKey()===sid)renderChat();
+  updateAsk();
 }
 
 /* --- translation toast --- */
@@ -721,18 +759,6 @@ function renderSummary(d){
   f.append(b);w.append(f);
 }
 
-function buildAsk(){
-  const v=$('#view');keys={};hideToast();
-  v.innerHTML='<div class="pane" style="padding:12px 22px 40px"><div class="askhead"><h2>✦ Ask all meetings</h2>'+
-    '<div class="sub">Answers only from your recorded meetings — found by meaning (embed + rerank) — with links to the meeting and time.</div>'+
-    '<div class="meta" id="ixs" style="margin-top:6px"></div></div>'+
-    '<div id="askpane"><div id="chat"></div><div class="ask"><textarea id="askq" rows="2" placeholder="e.g. What did we decide about the Olink analysis? Who works on the obesity data?"></textarea>'+
-    '<div class="row"><button id="askb">Ask</button><button id="askn">New chat</button></div></div></div></div>';
-  $('#askb').onclick=ask;
-  $('#askn').onclick=()=>{chats.ask={hist:[],view:[]};renderChat();$('#askq').focus()};
-  $('#askq').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();ask()}};
-  built='ask';renderChat();
-}
 async function indexStatus(){
   let s;try{s=await api('/api/index')}catch(_){return}
   const k=JSON.stringify(s);if(keys.ix===k)return;keys.ix=k;
@@ -767,18 +793,17 @@ async function buildApps(){
 }
 function gear(open){
   const P=$('#gearp'),B=$('#gear');open=open==null?P.hidden:open;
-  P.hidden=!open;B.setAttribute('aria-expanded',open);if(open)buildApps();
+  P.hidden=!open;B.setAttribute('aria-expanded',open);if(open){if(askMode)setAsk(null);buildApps()}
 }
 $('#gear').onclick=e=>{e.stopPropagation();gear()};
-$('#askall').onclick=()=>{location.hash='ask'};
 $('#upl').onclick=()=>$('#file').click();
 document.addEventListener('click',e=>{const P=$('#gearp');if(!P.hidden&&!P.contains(e.target))gear(false)});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#gearp').hidden)gear(false)});
+document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(!$('#gearp').hidden)gear(false);else if(askMode&&$('#pop').hidden)setAsk(null)});
 async function view(){
   const v=$('#view');
   if(cur==='apps'){gear(true);history.replaceState(null,'',location.pathname);cur=null;built=null;return tick()}
-  $('#askall').classList.toggle('on',cur==='ask');
-  if(cur==='ask'){if(built!=='ask')buildAsk();indexStatus();return}
+  if(cur==='ask'){setAsk('all');history.replaceState(null,'',location.pathname);cur=null;built=null;return tick()}
+  updateAsk();
   if(cur==='next'){if(built!=='next'){build('next');const n=await api('/api/next');setNotes(n.memo,n.agenda)}return}
   if(!cur){built=null;v.innerHTML='<div class="pane"><div class="empty">Meetings appear here as soon as someone speaks.</div></div>';return}
   let d;try{d=await api('/api/session/'+cur)}catch(e){built=null;v.innerHTML='<div class="pane"><div class="empty">Meeting not found</div></div>';return}

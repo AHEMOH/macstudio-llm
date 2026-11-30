@@ -411,7 +411,7 @@ config_default() {
     MEETINGS_DATA_DIR)           echo /Users/Shared/meetings ;;
     MEETINGS_SESSION_USER)       echo colima-svc ;;
     MEETINGS_DEVICE)             echo ReSpeaker ;;
-    MEETINGS_LANGUAGE)           echo en ;;
+    MEETINGS_LANGUAGE)           echo auto ;;
     MEETINGS_CHUNK_SEC)          echo 10 ;;
     MEETINGS_REFINE_SEC)         echo 60 ;;
     MEETINGS_GAP_MIN)            echo 10 ;;
@@ -572,7 +572,7 @@ config_hint() {
     MEETINGS_DATA_DIR)           echo "Where audio chunks, transcripts and meeting audio live (default /Users/Shared/meetings — shared by TARGET_USER and MEETINGS_SESSION_USER)" ;;
     MEETINGS_SESSION_USER)       echo "Auto-login account whose GUI session runs the capture agent (default colima-svc, same account as IMMICH_SESSION_USER). macOS only grants microphone access to a GUI session, never over SSH or to a LaunchDaemon" ;;
     MEETINGS_DEVICE)             echo "Part of the audio input's name to record from (default ReSpeaker; see: ffmpeg -f avfoundation -list_devices true -i '')" ;;
-    MEETINGS_LANGUAGE)           echo "Default transcription language: a two-letter code of Parakeet's 25 languages (en, de, ru, …) or auto. Changeable on the web page (default en)" ;;
+    MEETINGS_LANGUAGE)           echo "Default transcription language: a two-letter code of Parakeet's 25 languages (en, de, ru, …) or auto. Changeable on the web page (default auto)" ;;
     MEETINGS_CHUNK_SEC)          echo "Length of the recorded chunks = delay of the live text in seconds (default 10). Shorter = faster live text, more cut words between chunks (the final pass fixes those)" ;;
     MEETINGS_REFINE_SEC)         echo "Live text comes as a quick draft per chunk (grey on the page); every this many seconds of speech the drafts are transcribed again as one block with full context and replaced (default 60; 0 = drafts only). The final pass still re-does the whole meeting" ;;
     MEETINGS_GAP_MIN)            echo "A meeting ends after this many minutes without speech (default 10); the next speech starts a new one" ;;
