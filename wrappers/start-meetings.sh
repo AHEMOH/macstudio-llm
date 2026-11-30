@@ -23,6 +23,8 @@ export MEETINGS_AI_MODEL="${MEETINGS_AI_MODEL:-main-fast}"
 export MEETINGS_AI_CONTEXT="${MEETINGS_AI_CONTEXT:-}"
 export MEETINGS_TRANSLATE="${MEETINGS_TRANSLATE:-}"
 export MEETINGS_SUMMARY_MIN="${MEETINGS_SUMMARY_MIN:-5}"
+# Which model the `embed` alias serves — stored with the vector index; a change re-embeds all.
+export MEETINGS_EMBED_ID="${ALIAS_EMBED:-embed}"
 export MEETINGS_SPEAKERS="${MEETINGS_SPEAKERS:-1}"
 # FluidAudio CLI for speaker diarization, built by ensure_meetings_diarizer().
 export MEETINGS_DIARIZE_BIN="${TARGET_HOME:-/Users/mac}/projects/fluidaudio-cli/.build/release/fluidaudiocli"

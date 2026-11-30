@@ -236,6 +236,23 @@ def load_meta(sid):
     return read_json(os.path.join(sdir(sid), "meta.json"))
 
 
+def update_meta(sid, **kv):
+    """Set fields on a meeting's meta — the open meeting in memory, any other on disk."""
+    with LOCK:
+        if S.session and S.session["id"] == sid:
+            S.session.update(kv)
+            save_meta(S.session)
+            return
+        meta = read_json(os.path.join(sdir(sid), "meta.json"))
+        if meta:
+            meta.update(kv)
+            save_meta(meta)
+
+
+def meeting_title(meta):
+    return meta.get("title_manual") or meta.get("ai_title") or ""
+
+
 def read_notes(d):
     return {"memo": read_text(os.path.join(d, "memo.txt")), "agenda": read_text(os.path.join(d, "agenda.txt"))}
 
@@ -849,6 +866,7 @@ def set_speaker_name(sid, label, name):
     meta = load_meta(sid)
     if meta and meta.get("status") == "done":
         write_transcripts(d, meta)
+    mark_dirty(sid)
 
 
 def display_name(names, label, mark_auto=True):
@@ -907,6 +925,7 @@ def parse_json_reply(raw):
     # list closed too early: '..."}], {"title": …' (seen live with gemma in long summaries) —
     # inside an object a ',' after ']' must be followed by a key, never by '{'
     s = re.sub(r"\}\s*\]\s*,\s*\{", "}, {", s)
+    s = re.sub(r"\}\s*\]\s*,\s*\[\s*\{", "}, {", s)   # … or reopened as a new list: '"}], [{"title"'
     s = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', s)  # unquoted keys
     try:
         return json.loads(s, strict=False)
@@ -1068,6 +1087,7 @@ def set_deleted(sid, keys, deleted, why="deleted"):
     meta = load_meta(sid)
     if meta and meta.get("status") == "done":
         write_transcripts(d, meta)
+    mark_dirty(sid)
 
 
 def set_edit(sid, key, text):
@@ -1078,6 +1098,7 @@ def set_edit(sid, key, text):
     meta = load_meta(sid)
     if meta and meta.get("status") == "done":
         write_transcripts(d, meta)
+    mark_dirty(sid)
 
 
 # Translation is on request only, and runs outside the AI queue: each request starts
@@ -1240,6 +1261,254 @@ def ai_lines(sid):
     meta = load_meta(sid)
     if meta and meta.get("status") == "done":
         write_transcripts(d, meta)
+    mark_dirty(sid)
+
+
+# --- vector index (for search by meaning and the chat across all meetings) -------------------
+# Each meeting is cut into passages of ~PASSAGE_WORDS words (break at topic changes), embedded
+# with the gateway's `embed` alias (BGE-M3, multilingual) and stored per meeting in
+# vectors.json (float32, base64) together with the embed model id (ALIAS_EMBED). Only passages
+# whose text changed are embedded again; a different model id re-embeds everything. Queries:
+# cosine over all passages → the gateway's `rerank` alias picks the best.
+
+import base64
+import hashlib
+import heapq
+import operator
+
+GATEWAY = AI_URL.rsplit("/v1/", 1)[0]
+EMBED_ID = os.environ.get("MEETINGS_EMBED_ID") or "embed"
+INDEX_ON = AI_ON
+PASSAGE_WORDS = 90
+INDEX_DIRTY = set()
+VEC_CACHE = {}   # sid → (mtime, [passages with unpacked vectors])
+
+
+def gateway_post(path, body, timeout=300):
+    req = Request(GATEWAY + path, data=json.dumps(body).encode("utf-8"),
+                  headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local"})
+    try:
+        with urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except HTTPError as e:
+        msg = e.read()[:300].decode("utf-8", "replace")
+        if e.code >= 500 or e.code == 429:
+            raise Transient("gateway %s HTTP %s %s" % (path, e.code, msg))
+        raise ValueError("gateway %s HTTP %s: %s" % (path, e.code, msg))
+    except (URLError, socket.timeout, ConnectionError) as e:
+        raise Transient("gateway not reachable (%s)" % getattr(e, "reason", e))
+
+
+def embed(texts):
+    out = []
+    for k in range(0, len(texts), 32):
+        d = gateway_post("/v1/embeddings", {"model": "embed", "input": texts[k:k + 32]})
+        for item in sorted(d.get("data") or [], key=lambda x: x.get("index", 0)):
+            out.append(unit(item["embedding"]))
+    if len(out) != len(texts):
+        raise ValueError("embed returned %d vectors for %d texts" % (len(out), len(texts)))
+    return out
+
+
+def rerank(query, docs, top_n):
+    d = gateway_post("/v1/rerank", {"model": "rerank", "query": query, "documents": docs,
+                                    "top_n": top_n, "return_documents": False})
+    return [r["index"] for r in d.get("results") or []]
+
+
+def vpack(v):
+    return base64.b64encode(array.array("f", v).tobytes()).decode("ascii")
+
+
+def vunpack(s):
+    a = array.array("f")
+    a.frombytes(base64.b64decode(s))
+    return a
+
+
+def mark_dirty(sid):
+    if INDEX_ON:
+        with LOCK:
+            INDEX_DIRTY.add(sid)
+
+
+def build_passages(meta):
+    segs = [s for s in session_segments(meta) if not s["draft"]]
+    day = time.strftime("%a %d %b %Y", time.localtime(meta["started"]))
+    out, cur = [], None
+    for s in segs:
+        if cur and (cur["words"] >= PASSAGE_WORDS or (s.get("topic") and s["topic"] != cur["topic"])):
+            out.append(cur)
+            cur = None
+        if not cur:
+            cur = {"wall": s["wall"], "start": s["start"], "topic": s.get("topic") or "", "lines": [], "words": 0}
+        cur["lines"].append("%s%s" % (s["speaker_plain"] + ": " if s["speaker_plain"] else "", s["text"]))
+        cur["end"] = s["wall"]
+        cur["words"] += len(s["text"].split())
+    if cur:
+        out.append(cur)
+    for p in out:
+        p["text"] = "\n".join(p.pop("lines"))
+        p["etext"] = "Meeting %s%s\n%s" % (day, ", topic: " + p["topic"] if p["topic"] else "", p["text"])
+        p["h"] = hashlib.sha1(p["etext"].encode("utf-8")).hexdigest()[:16]
+        p.pop("words", None)
+    return out
+
+
+def index_session(sid, force=False):
+    meta = load_meta(sid)
+    d = sdir(sid)
+    if not meta or meta.get("status") not in ("done", "live") or not os.path.isdir(d):
+        return 0
+    passages = build_passages(meta)
+    old = read_json(os.path.join(d, "vectors.json"), {}) or {}
+    cache = {} if force or old.get("model") != EMBED_ID else {c["h"]: c["v"] for c in old.get("passages") or []}
+    need = [p for p in passages if p["h"] not in cache]
+    if need:
+        for p, v in zip(need, embed([p["etext"] for p in need])):
+            cache[p["h"]] = vpack(v)
+    for p in passages:
+        p["v"] = cache[p["h"]]
+        p.pop("etext", None)
+    if os.path.isdir(d):
+        write_json(os.path.join(d, "vectors.json"), {"model": EMBED_ID, "updated": time.time(), "passages": passages})
+    return len(need)
+
+
+def index_loop():
+    """Background: (re)index meetings marked dirty; at start every meeting whose index is
+    missing or was built with another embed model."""
+    for m in list_sessions():
+        v = read_json(os.path.join(sdir(m["id"]), "vectors.json"), {}) or {}
+        if m["status"] == "done" and v.get("model") != EMBED_ID:
+            mark_dirty(m["id"])
+    while True:
+        time.sleep(20)
+        with LOCK:
+            todo = sorted(INDEX_DIRTY)
+            INDEX_DIRTY.clear()
+        for sid in todo:
+            try:
+                n = index_session(sid)
+                if n:
+                    log("index %s: %d passages embedded" % (sid, n))
+            except Transient as e:
+                log("index %s: %s — later" % (sid, e))
+                mark_dirty(sid)
+            except Exception:
+                log("index %s failed:\n%s" % (sid, traceback.format_exc()))
+
+
+def load_vectors(sid):
+    p = os.path.join(sdir(sid), "vectors.json")
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        VEC_CACHE.pop(sid, None)
+        return []
+    c = VEC_CACHE.get(sid)
+    if c and c[0] == mt:
+        return c[1]
+    d = read_json(p, {}) or {}
+    if d.get("model") != EMBED_ID:
+        return []
+    ps = []
+    for x in d.get("passages") or []:
+        x = dict(x)
+        x["vec"] = vunpack(x.pop("v"))
+        x["session"] = sid
+        ps.append(x)
+    VEC_CACHE[sid] = (mt, ps)
+    return ps
+
+
+def vsearch(query, limit=8, sid=None, pool=40):
+    """Passages by meaning: cosine pre-selection, then the reranker."""
+    sessions = [sid] if sid else [m["id"] for m in list_sessions()]
+    allp = [p for s in sessions for p in load_vectors(s)]
+    if not allp:
+        return []
+    qv = embed([query])[0]
+    top = heapq.nlargest(pool, allp, key=lambda p: sum(map(operator.mul, qv, p["vec"])))
+    try:
+        order = rerank(query, [p["text"] for p in top], min(limit, len(top)))
+        hits = [top[i] for i in order if 0 <= i < len(top)]
+    except (Transient, ValueError) as e:
+        log("rerank unavailable, cosine order used: %s" % e)
+        hits = top[:limit]
+    return [{k: p.get(k) for k in ("session", "wall", "end", "start", "topic", "text")} for p in hits[:limit]]
+
+
+def index_status():
+    ms = [m for m in list_sessions() if m["status"] == "done"]
+    n, passages = 0, 0
+    for m in ms:
+        v = load_vectors(m["id"])
+        if v:
+            n += 1
+            passages += len(v)
+    with LOCK:
+        dirty = len(INDEX_DIRTY)
+    return {"model": EMBED_ID, "meetings": len(ms), "indexed": n, "passages": passages, "pending": dirty,
+            "enabled": INDEX_ON}
+
+
+# --- chat across all meetings ------------------------------------------------------------
+
+def ask_all_system_prompt():
+    return ("You answer questions across a collection of recorded meetings (%s). With every question you get "
+            "numbered passages [#n] from those meetings (date, time, speaker, topic) — use ONLY them. Never "
+            "invent facts, names, numbers, dates, results or decisions. If the passages do not answer the "
+            "question, say so plainly ('I could not find this in the meetings.') and, if useful, what related "
+            "things were said. Mention the meeting date when it matters. Support statements with the passage "
+            "numbers in square brackets, e.g. [#2], right after the statement — at most %d per answer. Answer in "
+            "the language of the question, concisely. Answer with JSON only: "
+            '{"answer": "text with [#n] citations", "found": true or false}' % (AI_CONTEXT, CHAT_MAX_REFS))
+
+
+def ask_all(history):
+    """history: earlier turns exactly as returned by this endpoint (user turns already carry
+    their passages) + the new plain question last."""
+    q = history[-1]["content"]
+    prev = [m["content"] for m in history[:-1] if m["role"] == "user"]
+    query = q if not prev else (prev[-1].rsplit("Question: ", 1)[-1] + " " + q)
+    hits = vsearch(query, limit=8)
+    lines = []
+    for n, h in enumerate(hits, 1):
+        meta = load_meta(h["session"]) or {}
+        lines.append("[#%d] Meeting %s · %s%s\n%s" % (
+            n, time.strftime("%a %d %b %Y %H:%M", time.localtime(meta.get("started") or h["wall"])),
+            time.strftime("%H:%M:%S", time.localtime(h["wall"])),
+            " · topic: " + h["topic"] if h.get("topic") else "", h["text"]))
+    turn = ("Passages:\n%s\n\nQuestion: %s" % ("\n\n".join(lines), q)) if lines else \
+        "Passages: (none found)\n\nQuestion: %s" % q
+    msgs = [{"role": "system", "content": ask_all_system_prompt()}] + history[:-1] + [{"role": "user", "content": turn}]
+    res, raw = llm(msgs, max_tokens=900, temperature=0.2, timeout=600, tag="AI ask-all")
+    answer = " ".join(str(res.get("answer") or "").split())
+    answer = re.sub(r"\[#(\d+(?:\s*[,;]\s*#?\d+)+)\]",
+                    lambda m: " ".join("[#%s]" % t.strip().lstrip("#") for t in re.split(r"[,;]", m.group(1))), answer)
+    refs, seen = [], set()
+
+    def sub(m):
+        n = int(m.group(1))
+        if not 1 <= n <= len(hits):
+            return ""
+        if n not in seen:
+            if len(seen) >= CHAT_MAX_REFS:
+                return ""
+            seen.add(n)
+            h = hits[n - 1]
+            meta = load_meta(h["session"]) or {}
+            refs.append({"t": "#%d" % n, "session": h["session"], "wall": h["wall"],
+                         "label": time.strftime("%d %b %H:%M", time.localtime(h["wall"])),
+                         "meeting": time.strftime("%a %d %b, %H:%M", time.localtime(meta.get("started") or h["wall"])),
+                         "speaker": "", "text": h["text"][:160]})
+        return "[#%d]" % n
+
+    answer = re.sub(r"\s+([.,;:])", r"\1", re.sub(r"\[#(\d+)\]", sub, answer))
+    answer = re.sub(r"\s{2,}", " ", answer).strip()
+    return {"answer": answer or "(no answer)", "found": bool(res.get("found", True)), "refs": refs,
+            "raw": raw, "turn": turn}
 
 
 # --- chat about a meeting --------------------------------------------------------------
@@ -1284,6 +1553,19 @@ def ask_meeting(sid, history):
         raise ValueError("this meeting has no text yet")
     notes = read_notes(d)
     head = "Transcript:\n%s\n\n" % "\n".join(rows)
+    if len(head) > 150000 and INDEX_ON:
+        # very long meeting (> ~40k tokens): the passages most relevant to the first question
+        # instead of everything (the first turn stays fixed, so follow-ups keep the cache)
+        try:
+            hits = vsearch(history[0]["content"], limit=14, sid=sid)
+            keep = sorted({k for h in hits for k, s in enumerate(segs) if h["wall"] - 1 <= s["wall"] <= h["end"] + 1})
+            head = ("Transcript excerpts (the meeting is long — the passages most relevant to the question):\n%s\n\n"
+                    % "\n".join("[%s] %s%s" % (time.strftime("%H:%M:%S", time.localtime(segs[k]["wall"])),
+                                                segs[k]["speaker_plain"] + ": " if segs[k]["speaker_plain"] else "",
+                                                segs[k]["text"]) for k in keep))
+        except (Transient, ValueError) as e:
+            log("chat %s: no excerpts (%s), using the start of the transcript" % (sid, e))
+            head = head[:150000] + "\n…\n\n"
     if notes["agenda"] or notes["memo"]:
         head += "Participants' notes:\n%s\n\n" % "\n".join(x for x in (notes["agenda"], notes["memo"]) if x)
     msgs = [{"role": "system", "content": chat_system_prompt()}]
@@ -1344,14 +1626,16 @@ def summary_system_prompt(with_tr):
            '"summary": "1-3 sentences"}], "goals": ["goal the meeting names"], '
            '"decisions": ["what was agreed or decided"], "open_questions": ["question left unanswered"], '
            '"action_items": ["who does what (by when, if said)"], "notes": ["other important point, number or name"]}')
-    fmt = ("{" + ", ".join('"%s": %s' % (l, one) for l in langs)
+    fmt = ('{"title": "what the meeting was about, at most 8 words", '
+           + ", ".join('"%s": %s' % (l, one) for l in langs)
            + ', "agenda": [{"n": 1, "status": "discussed | partly | open", "time": "HH:MM or empty", '
            + ", ".join('"answer_%s": "..."' % l for l in langs) + "}]}")
     p = ("You write the minutes of %s. Use only what the transcript and the participants' notes say — never "
          "invent facts, numbers, names or results. The transcript comes from speech recognition and may contain "
          "errors; speaker names may be placeholders like 'Speaker 2'; '--- topic: … ---' lines mark where an "
          "assistant saw the topic change (a hint, merge or split topics as the content requires). "
-         "Write the minutes in %s%s. 'topics' = the meeting's topics in the order they came up, each with its "
+         "Write the minutes in %s%s. 'title' = a short, specific title of what the meeting was about (no date, "
+         "no 'Meeting about'). 'topics' = the meeting's topics in the order they came up, each with its "
          "time range and what was said about it. 'goals' = goals the meeting itself names. 'decisions' = "
          "everything agreed, chosen or settled, also small practical ones ('we use relative scaling', 'we "
          "meet again on Monday'). 'action_items' = every task someone takes on or is asked to do — 'I will…', "
@@ -1455,7 +1739,10 @@ def ai_summary(sid, mode):
     res, _raw = llm([{"role": "system", "content": sys_p}, {"role": "user", "content": user}],
                     max_tokens=4000 * len(langs) + 250 * len(agenda), temperature=0.3, timeout=1500,
                     tag="AI summary %s" % sid)
-    out = {"updated": time.time(), "final": final, "langs": langs, "agenda": []}
+    out = {"updated": time.time(), "final": final, "langs": langs, "agenda": [],
+           "title": " ".join(str(res.get("title") or "").split()).strip(" .\"'")[:80]}
+    if final and out["title"]:   # the AI's title of a finished meeting (a manual one wins)
+        update_meta(sid, ai_title=out["title"])
     for l in langs:
         p = res.get(l) if isinstance(res.get(l), dict) else {}
         out[l] = {"summary": " ".join(str(p.get("summary") or "").split()), "topics": []}
@@ -1842,6 +2129,7 @@ def _finalize(sid):
     if os.path.exists(flac):
         shutil.rmtree(cdir, ignore_errors=True)
     log("meeting %s finalized" % sid)
+    mark_dirty(sid)
     ai_enqueue("lines", sid)
     ai_enqueue("summary", sid, "final")
 
@@ -2101,6 +2389,8 @@ def split_meeting(sid, key):
         save_meta(meta)
         write_transcripts(d, meta)
     log("meeting %s split at %.1f s → new meeting %s (%d lines)" % (sid, t0, nsid, len(moved)))
+    mark_dirty(sid)
+    mark_dirty(nsid)
     ai_enqueue("lines", nsid)
     ai_enqueue("summary", sid, "final")
     ai_enqueue("summary", nsid, "final")
@@ -2165,8 +2455,10 @@ def list_sessions():
         meta = live if live and live["id"] == n else read_json(os.path.join(sdir(n), "meta.json"))
         if not meta:
             continue
-        out.append({k: meta.get(k) for k in ("id", "started", "ended", "audio_sec", "status", "final",
-                                             "first_words", "language", "source", "filename", "progress")})
+        row = {k: meta.get(k) for k in ("id", "started", "ended", "audio_sec", "status", "final",
+                                        "first_words", "language", "source", "filename", "progress")}
+        row["title"] = meeting_title(meta)
+        out.append(row)
     out.sort(key=lambda m: m["started"] or 0, reverse=True)
     return out
 
@@ -2327,7 +2619,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, read_json(NEXT, {}) or {"memo": "", "agenda": ""})
             if p == "/api/search":
                 q = " ".join((q.get("q") or [""])[0].split())[:100]
-                return self.send(200, search(q) if len(q) >= 2 else [])
+                if len(q) < 2:
+                    return self.send(200, {"exact": [], "related": []})
+                exact, related = search(q), []
+                if INDEX_ON and len(q) >= 3:
+                    try:
+                        have = {(h["session"], round(h["wall"])) for h in exact}
+                        for h in vsearch(q, limit=8):
+                            if (h["session"], round(h["wall"])) not in have:
+                                meta = load_meta(h["session"]) or {}
+                                related.append(dict(h, started=meta.get("started"), title=meeting_title(meta)))
+                    except (Transient, ValueError) as e:
+                        log("search by meaning unavailable: %s" % e)
+                return self.send(200, {"exact": exact, "related": related})
+            if p == "/api/index":
+                return self.send(200, index_status())
             if p == "/api/live":
                 try:
                     since = int((q.get("since") or ["0"])[0])
@@ -2424,6 +2730,35 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/api/next":
             write_json(NEXT, {"memo": str(body.get("memo", ""))[:20000], "agenda": str(body.get("agenda", ""))[:20000]})
             return self.send(200, {"saved": True})
+        if p == "/api/reindex":
+            if not INDEX_ON:
+                return self.send(409, {"error": "AI is off (MEETINGS_AI=0)"})
+
+            def run():
+                for m in list_sessions():
+                    if m["status"] == "done":
+                        try:
+                            index_session(m["id"], force=True)
+                        except Exception as e:
+                            log("reindex %s: %s" % (m["id"], e))
+                log("index rebuilt (%s)" % EMBED_ID)
+            threading.Thread(target=run, daemon=True).start()
+            return self.send(200, {"started": True})
+        if p == "/api/ask_all":
+            if not INDEX_ON:
+                return self.send(409, {"error": "AI is off (MEETINGS_AI=0)"})
+            hist = body.get("history")
+            if (not isinstance(hist, list) or not hist or len(hist) > 30
+                    or any(not isinstance(m, dict) or m.get("role") not in ("user", "assistant")
+                           or not isinstance(m.get("content"), str) for m in hist)
+                    or hist[-1]["role"] != "user"):
+                return self.send(400, {"error": "history = [{role, content}, …] ending with the question"})
+            try:
+                return self.send(200, ask_all([{"role": m["role"], "content": m["content"][:20000]} for m in hist]))
+            except Transient as e:
+                return self.send(503, {"error": str(e)})
+            except ValueError as e:
+                return self.send(400, {"error": str(e)})
         m = re.match(r"^/api/session/([0-9_-]+)/([a-z]+)$", p)
         if not m or not SID_RE.match(m.group(1)):
             return self.send(404, {"error": "not found"})
@@ -2441,6 +2776,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, {"error": "label must be 'Speaker N'"})
             set_speaker_name(sid, label, name)
             return self.send(200, {"label": label, "name": name})
+        if action == "title":
+            title = " ".join(str(body.get("title") or "").split())[:80]
+            update_meta(sid, title_manual=title or None)   # empty = back to the AI's title
+            mark_dirty(sid)
+            return self.send(200, {"title": title or meta.get("ai_title") or ""})
         if action == "ask":
             if not AI_ON:
                 return self.send(409, {"error": "AI is off (MEETINGS_AI=0)"})
@@ -2529,6 +2869,7 @@ class Handler(BaseHTTPRequestHandler):
             if meta.get("status") not in ("done", "failed"):
                 return self.send(409, {"error": "meeting is still running"})
             shutil.rmtree(sdir(sid), ignore_errors=True)
+            VEC_CACHE.pop(sid, None)
             log("meeting %s deleted" % sid)
             return self.send(200, {"deleted": sid})
         self.send(404, {"error": "not found"})
@@ -2550,7 +2891,9 @@ class Handler(BaseHTTPRequestHandler):
         d = sdir(sid)
         files = [f for f in FILES if os.path.exists(os.path.join(d, f))]
         public = {k: meta.get(k) for k in ("id", "started", "ended", "audio_sec", "status", "final", "language",
-                                           "source", "filename", "progress", "error", "split_from", "split_to")}
+                                           "source", "filename", "progress", "error", "split_from", "split_to",
+                                           "ai_title", "title_manual")}
+        public["title"] = meeting_title(meta)
         segs = session_segments(meta, include_deleted=True)
         for s in segs:
             s.pop("speaker_plain", None)
@@ -2587,6 +2930,8 @@ def main():
     threading.Thread(target=housekeeping_loop, daemon=True).start()
     if AI_ON:
         threading.Thread(target=ai_loop, daemon=True).start()
+    if INDEX_ON:
+        threading.Thread(target=index_loop, daemon=True).start()
     httpd = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     httpd.daemon_threads = True
     log("meetings-server on :%d, data %s, STT %s, language %s, speakers %s, AI %s%s" % (
