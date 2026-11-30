@@ -238,6 +238,11 @@ CONFIG_KEYS=(
   MEETINGS_GAP_MIN
   MEETINGS_FINAL_PASS
   MEETINGS_SPEAKERS
+  MEETINGS_AI
+  MEETINGS_AI_MODEL
+  MEETINGS_AI_CONTEXT
+  MEETINGS_TRANSLATE
+  MEETINGS_SUMMARY_MIN
   MEETINGS_AUDIO_RETENTION_DAYS
   AUTO_ACCEPT
 )
@@ -407,8 +412,13 @@ config_default() {
     MEETINGS_CHUNK_SEC)          echo 10 ;;
     MEETINGS_REFINE_SEC)         echo 60 ;;
     MEETINGS_GAP_MIN)            echo 10 ;;
-    MEETINGS_FINAL_PASS)         echo 1 ;;
+    MEETINGS_FINAL_PASS)         echo 0 ;;
     MEETINGS_SPEAKERS)           echo 1 ;;
+    MEETINGS_AI)                 echo 1 ;;
+    MEETINGS_AI_MODEL)           echo main-fast ;;
+    MEETINGS_AI_CONTEXT)         echo "" ;;
+    MEETINGS_TRANSLATE)          echo "" ;;
+    MEETINGS_SUMMARY_MIN)        echo 5 ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo 30 ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
@@ -560,7 +570,12 @@ config_hint() {
     MEETINGS_CHUNK_SEC)          echo "Length of the recorded chunks = delay of the live text in seconds (default 10). Shorter = faster live text, more cut words between chunks (the final pass fixes those)" ;;
     MEETINGS_REFINE_SEC)         echo "Live text comes as a quick draft per chunk (grey on the page); every this many seconds of speech the drafts are transcribed again as one block with full context and replaced (default 60; 0 = drafts only). The final pass still re-does the whole meeting" ;;
     MEETINGS_GAP_MIN)            echo "A meeting ends after this many minutes without speech (default 10); the next speech starts a new one" ;;
-    MEETINGS_FINAL_PASS)         echo "1 = after a meeting ends, transcribe its whole audio once more in one piece (better text at the chunk borders). 0 = keep the live text (default 1)" ;;
+    MEETINGS_FINAL_PASS)         echo "1 = after a meeting ends, transcribe its whole audio once more in one piece (replaces the text, so corrections/translation/summary are redone). Default 0: the refined blocks already end in pauses and are the final text" ;;
+    MEETINGS_AI)                 echo "1 = AI layer through the local gateway (needs INSTALL_MLX): corrects misheard words (changes marked on the page, original kept), translates (MEETINGS_TRANSLATE), writes a live summary and checks the user's own goals/questions (default 1)" ;;
+    MEETINGS_AI_MODEL)           echo "Gateway alias for the AI layer (default main-fast = the main model without thinking)" ;;
+    MEETINGS_AI_CONTEXT)         echo "What the meetings are about, one phrase — steers corrections and summaries (e.g. 'a paediatric nephrology study meeting'). Empty = 'a work meeting'" ;;
+    MEETINGS_TRANSLATE)          echo "Two-letter language for the live translation column + the second summary (e.g. ru, de). Empty = no translation" ;;
+    MEETINGS_SUMMARY_MIN)        echo "Minutes between live summary updates while a meeting runs (default 5); a final one is written at the end" ;;
     MEETINGS_SPEAKERS)           echo "1 = label who speaks (Speaker 1, 2, …) with FluidAudio's offline diarization on the Neural Engine — re-run over the whole meeting after every refine and at the end (measured ~90x real time). Builds the fluidaudiocli once from the FluidAudio version the stt server uses. 0 = no labels (default 1)" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo "Delete a meeting's audio.flac after this many days (default 30; 0 = keep forever). Transcripts are kept" ;;
     *)                           echo "" ;;

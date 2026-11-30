@@ -15,7 +15,14 @@ export MEETINGS_LANGUAGE="${MEETINGS_LANGUAGE:-en}"
 export MEETINGS_GAP_MIN="${MEETINGS_GAP_MIN:-10}"
 export MEETINGS_REFINE_SEC="${MEETINGS_REFINE_SEC:-60}"
 export MEETINGS_AUDIO_RETENTION_DAYS="${MEETINGS_AUDIO_RETENTION_DAYS:-30}"
-export MEETINGS_FINAL_PASS="${MEETINGS_FINAL_PASS:-1}"
+export MEETINGS_FINAL_PASS="${MEETINGS_FINAL_PASS:-0}"
+# AI layer (corrections, translation, summary) through the local gateway — needs the MLX stack.
+if [ "${INSTALL_MLX:-1}" = 1 ]; then export MEETINGS_AI="${MEETINGS_AI:-1}"; else export MEETINGS_AI=0; fi
+export MEETINGS_AI_URL="http://127.0.0.1:${LITELLM_PORT:-11434}/v1/chat/completions"
+export MEETINGS_AI_MODEL="${MEETINGS_AI_MODEL:-main-fast}"
+export MEETINGS_AI_CONTEXT="${MEETINGS_AI_CONTEXT:-}"
+export MEETINGS_TRANSLATE="${MEETINGS_TRANSLATE:-}"
+export MEETINGS_SUMMARY_MIN="${MEETINGS_SUMMARY_MIN:-5}"
 export MEETINGS_SPEAKERS="${MEETINGS_SPEAKERS:-1}"
 # FluidAudio CLI for speaker diarization, built by ensure_meetings_diarizer().
 export MEETINGS_DIARIZE_BIN="${TARGET_HOME:-/Users/mac}/projects/fluidaudio-cli/.build/release/fluidaudiocli"
