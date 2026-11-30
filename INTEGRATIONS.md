@@ -457,7 +457,7 @@ is unreachable). No USB mic needed. Each computer is its own source (its host na
 call and a room meeting can run at the same time. "Me" = the speaker who is loudest on the
 mic channel — someone else in the room still gets their own speaker label.
 
-The page's **⚙ menu** (top right, next to Pause) offers both — along with "Ask all meetings" and "Upload recording":
+The page's **⚙ button** (top right, next to "✦ Ask all" and "⇪ Upload") offers both:
 
 - **Windows:** `MeetingRecorder-Setup-<version>.exe` — per user, no admin rights; asks for
   the server address; settings in `%APPDATA%\MeetingRecorder\config.json`, log in
