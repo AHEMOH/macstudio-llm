@@ -2336,6 +2336,10 @@ ensure_python_venvs() {
   # data-less SSE lines precede it, /v1/messages field mapping, provider fixes;
   # 1.108.15's 401 for keyless deployments does not hit us — every route sets
   # api_key). Same second-venv test on :11435 against the live config: all pass.
+  # 2026-11-30: 1.108.19 -> 1.108.21 (LTS patches: .20 restores the 400 for a
+  # non-string tool_call_id on /v1/messages — a regression of .19 — plus /audit
+  # and Responses-stream billing fixes; .21 stops failed requests being logged
+  # as zero-cost spend rows). Second-venv test on :11435: gw.py + gw2.py all pass.
   # The proxy daemon loads litellm at start, so a pin bump must restart it —
   # but NOT here: a new LiteLLM can need a config key the file on disk does not
   # carry yet, and restarting now would crash-loop the gateway until
@@ -2344,7 +2348,7 @@ ensure_python_venvs() {
   local _litellm_before=""
   [ -x "$vdir/litellm/bin/pip" ] && _litellm_before=$(/usr/bin/sudo -u "$TARGET_USER" -H \
       "$vdir/litellm/bin/pip" show litellm 2>/dev/null | /usr/bin/awk '/^Version:/{print $2; exit}')
-  _ensure_venv litellm bin:litellm       'litellm[proxy]==1.108.19'
+  _ensure_venv litellm bin:litellm       'litellm[proxy]==1.108.21'
   local _litellm_after=""
   [ -x "$vdir/litellm/bin/pip" ] && _litellm_after=$(/usr/bin/sudo -u "$TARGET_USER" -H \
       "$vdir/litellm/bin/pip" show litellm 2>/dev/null | /usr/bin/awk '/^Version:/{print $2; exit}')
