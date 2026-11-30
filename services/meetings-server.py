@@ -1532,7 +1532,9 @@ PRIVACY_RULES = (
     "opinions about colleagues, contact data; if a question asks about such matters, decline. No verbatim "
     "quotes. Keep project facts: methods, analyses, data sets, cohorts, numbers, decisions, tasks, timelines, "
     "open questions.")
-PRIVATE_REPLY = "This concerns personal matters and is not shared."
+PRIVATE_REPLY = ("This touches personal matters — automatic answers about them are not given. Please ask the "
+                 "people involved directly.")
+NO_INFO_REPLY = "There is no information about this in the meetings."
 FILTER_PROMPT = (
     "You are a strict privacy filter for text that leaves the organisation for external agents. Remove every "
     "statement about individual people's personal or private matters: family, private life, where someone lives "
@@ -1593,6 +1595,31 @@ def is_private(sid, wall, cache={}):
     if r is None:
         r = cache[sid] = personal_ranges(sid)
     return any(a <= wall <= b for a, b in r)
+
+
+def private_answer(question, meeting_id=None):
+    """Mild block for a personal question: say whether it was discussed (meeting date only,
+    and to ask the people involved) or that there is nothing about it. The local model reads
+    the personal passages only to answer yes/no — no content leaves."""
+    try:
+        hits = vsearch(question, limit=8, sid=meeting_id)
+    except (Transient, ValueError):
+        hits = []
+    cache = {}
+    private = [h for h in hits if is_private(h["session"], h["wall"], cache)]
+    if private:
+        material = "\n\n".join(h["text"] for h in private)[:20000]
+        res, _raw = llm([{"role": "system", "content": "Does the material contain information that answers or "
+                          "directly concerns the question? Answer with JSON only: {\"related\": true or false}"},
+                         {"role": "user", "content": "Material:\n%s\n\nQuestion: %s" % (material, question)}],
+                        max_tokens=30, temperature=0.0, tag="MCP private-check")
+        if res.get("related"):
+            dates = sorted({time.strftime("%Y-%m-%d", time.localtime((load_meta(h["session"]) or {}).get("started")
+                                                                     or h["wall"])) for h in private})
+            return ("This was discussed in the meeting%s on %s, but it concerns personal matters — automatic answers "
+                    "about this are not given. Please ask the people involved directly."
+                    % ("s" if len(dates) > 1 else "", ", ".join(dates)))
+    return NO_INFO_REPLY
 
 
 def privacy_gate(question):
@@ -1744,8 +1771,8 @@ def mcp_overview(since=None, limit=10):
 
 def mcp_ask(question, meeting_id=None):
     if privacy_gate(question):
-        log("MCP ask declined (personal question)")
-        return {"answer": PRIVATE_REPLY}
+        log("MCP ask: personal question — mild block")
+        return {"answer": private_answer(question, meeting_id)}
     names = known_names()
     priv = {}   # per-call cache of personal ranges
     if meeting_id:
