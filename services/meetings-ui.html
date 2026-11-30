@@ -75,6 +75,10 @@ ul.ag li{margin:4px 0}
 .ln .t:hover,.ln .t.playing{color:var(--accent)}
 .ln .t.playing::after{content:' ▶'}
 .ln.draft .x{color:var(--muted);font-style:italic}
+.ln.flash{animation:flash 2.4s ease-out}
+@keyframes flash{0%,30%{background:var(--mark)}100%{background:transparent}}
+.jump{color:var(--accent);cursor:pointer}
+.jump:hover{text-decoration:underline}
 mark.fx{background:var(--mark);color:inherit;border-radius:3px;padding:0 2px;cursor:help}
 del.fx{color:var(--muted);cursor:help}
 .empty{color:var(--muted);text-align:center;padding:48px 16px}
@@ -274,7 +278,7 @@ function renderLines(d){
       w.append(sp);
     }
     for(const s of b.items){
-      const r=el('div',s.draft?'ln draft':'ln');
+      const r=el('div',s.draft?'ln draft':'ln');r.dataset.w=s.wall;
       const t=el('button','t',clock(s.wall));t.title='Listen to this passage';t.onclick=()=>play(s.start,s.end,t);
       r.append(t,lineText(s));w.append(r);
     }
@@ -288,6 +292,20 @@ function renderLines(d){
   }
   if(d.meta.status==='live'&&bottom)v.scrollTop=v.scrollHeight;
 }
+
+/* --- jump from the summary (topic / goal time "HH:MM") to that spot of the transcript --- */
+function jumpTo(hhmm){
+  const m=/^(\d{1,2}):(\d{2})/.exec(hhmm||'');if(!m||!lastD)return;
+  const d=new Date(lastD.meta.started*1000);d.setHours(+m[1],+m[2],0,0);
+  let t=d.getTime()/1000;if(t<lastD.meta.started-43200)t+=86400;   // meeting across midnight
+  const rows=[...document.querySelectorAll('#lines .ln')];
+  const row=rows.find(r=>+r.dataset.w>=t-30)||rows[rows.length-1];if(!row)return;
+  const blk=row.closest('.blk'),prev=blk&&blk.previousElementSibling;
+  const head=blk&&blk.querySelector('.ln')===row&&prev&&prev.classList.contains('topic')?prev:null;
+  (head||(blk&&blk.querySelector('.ln')===row?blk:row)).scrollIntoView({behavior:'smooth',block:'start'});
+  row.classList.remove('flash');void row.offsetWidth;row.classList.add('flash');
+}
+function jumpEl(tag,cls,text,hhmm){const e=el(tag,cls+' jump',text);e.title='Jump to '+hhmm+' in the transcript';e.onclick=()=>jumpTo(hhmm);return e}
 
 /* --- translation toast --- */
 function hideToast(){toast=null;$('#toast').hidden=true}
@@ -379,13 +397,13 @@ function renderSummary(d){
     const c=el('div','col'),T=H[sumLang]||H.en,p=s[sumLang]||{};
     if(s.agenda&&s.agenda.length){
       c.append(el('h5',null,T.agenda));const ul=el('ul','ag');
-      for(const a of s.agenda){const li=el('li','ag-'+a.status);li.append(el('span','ic',ICON[a.status]||'○'),el('b',null,a.item));const ans=a['answer_'+sumLang];if(ans)li.append(document.createTextNode(' — '+ans));if(a.time)li.append(el('span','sub',' ('+a.time+')'));ul.append(li)}
+      for(const a of s.agenda){const li=el('li','ag-'+a.status);li.append(el('span','ic',ICON[a.status]||'○'),a.time?jumpEl('b','',a.item,a.time):el('b',null,a.item));const ans=a['answer_'+sumLang];if(ans)li.append(document.createTextNode(' — '+ans));if(a.time)li.append(document.createTextNode(' '),jumpEl('span','sub','('+a.time+')',a.time));ul.append(li)}
       c.append(ul);
     }
     if(p.summary)c.append(el('h5',null,T.summary),el('p',null,p.summary));
     if(p.topics&&p.topics.length){
       c.append(el('h5',null,T.topics));const ul=el('ul');
-      for(const t of p.topics){const li=el('li');li.append(el('b',null,t.title));const sp=[t.from,t.to].filter(Boolean).join('–');if(sp)li.append(el('span','sub',' '+sp));if(t.summary)li.append(document.createTextNode(' — '+t.summary));ul.append(li)}
+      for(const t of p.topics){const li=el('li');li.append(t.from?jumpEl('b','',t.title,t.from):el('b',null,t.title));const sp=[t.from,t.to].filter(Boolean).join('–');if(sp)li.append(el('span','sub',' '+sp));if(t.summary)li.append(document.createTextNode(' — '+t.summary));ul.append(li)}
       c.append(ul);
     }
     for(const key of ['goals','decisions','open_questions','action_items','notes']){const it=p[key]||[];if(!it.length)continue;c.append(el('h5',null,T[key]));const ul=el('ul');for(const x of it)ul.append(el('li',null,x));c.append(ul)}

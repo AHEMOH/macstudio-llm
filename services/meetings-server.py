@@ -863,6 +863,9 @@ def parse_json_reply(raw):
     except ValueError as e:
         first = e
     s = re.sub(r",\s*([}\]])", r"\1", s)                                    # trailing commas
+    # list closed too early: '..."}], {"title": …' (seen live with gemma in long summaries) —
+    # inside an object a ',' after ']' must be followed by a key, never by '{'
+    s = re.sub(r"\}\s*\]\s*,\s*\{", "}, {", s)
     s = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', s)  # unquoted keys
     try:
         return json.loads(s, strict=False)
@@ -1128,9 +1131,12 @@ def _str_list(v):
 def summary_system_prompt(with_tr):
     """Static (cache prefix): instructions + output format; nothing meeting-specific."""
     langs = ["en"] + ([TRANSLATE] if TRANSLATE and with_tr else [])
+    # Example items, not empty lists: with "[]" in the format the model tends to copy the
+    # empty list (seen live: a 55-min meeting came back with no decisions/action items).
     one = ('{"summary": "3-6 sentences", "topics": [{"title": "...", "from": "HH:MM", "to": "HH:MM", '
-           '"summary": "1-3 sentences"}], "goals": [], "decisions": [], "open_questions": [], '
-           '"action_items": [], "notes": []}')
+           '"summary": "1-3 sentences"}], "goals": ["goal the meeting names"], '
+           '"decisions": ["what was agreed or decided"], "open_questions": ["question left unanswered"], '
+           '"action_items": ["who does what (by when, if said)"], "notes": ["other important point, number or name"]}')
     fmt = ("{" + ", ".join('"%s": %s' % (l, one) for l in langs)
            + ', "agenda": [{"n": 1, "status": "discussed | partly | open", "time": "HH:MM or empty", '
            + ", ".join('"answer_%s": "..."' % l for l in langs) + "}]}")
@@ -1139,8 +1145,13 @@ def summary_system_prompt(with_tr):
          "errors; speaker names may be placeholders like 'Speaker 2'; '--- topic: … ---' lines mark where an "
          "assistant saw the topic change (a hint, merge or split topics as the content requires). "
          "Write the minutes in %s%s. 'topics' = the meeting's topics in the order they came up, each with its "
-         "time range and what was said about it. 'goals' = goals the meeting itself names. Lists hold short "
-         "items and may be empty. 'agenda' = one entry per numbered goal/question of the participants (empty "
+         "time range and what was said about it. 'goals' = goals the meeting itself names. 'decisions' = "
+         "everything agreed, chosen or settled, also small practical ones ('we use relative scaling', 'we "
+         "meet again on Monday'). 'action_items' = every task someone takes on or is asked to do — 'I will…', "
+         "'can you…', 'let's…', 'next step is…' — with the person if known (name or speaker label). "
+         "'open_questions' = questions raised but not answered. 'notes' = other important facts, numbers, "
+         "names. Go through the WHOLE transcript for these lists; each item is one short sentence; a list is "
+         "empty only if the transcript really has nothing for it. 'agenda' = one entry per numbered goal/question of the participants (empty "
          "list if they gave none): status 'discussed' (clearly covered), 'partly', or 'open' (not covered yet); "
          "time = when it was mainly discussed; answer = what was said or decided about it in one or two "
          "sentences (empty if open). Answer with JSON only, in this format:\n%s"
@@ -1183,7 +1194,7 @@ def ai_summary(sid, mode):
         "%d. %s" % (n, a) for n, a in enumerate(agenda, 1)) if agenda else "The participants gave no goals or questions.\n\n")
     user += "The meeting has ended." if final else "The meeting is still running — this is the state so far."
     res, _raw = llm([{"role": "system", "content": sys_p}, {"role": "user", "content": user}],
-                    max_tokens=2200 * len(langs) + 200 * len(agenda), temperature=0.3, timeout=1500,
+                    max_tokens=4000 * len(langs) + 250 * len(agenda), temperature=0.3, timeout=1500,
                     tag="AI summary %s" % sid)
     out = {"updated": time.time(), "final": final, "langs": langs, "agenda": []}
     for l in langs:
