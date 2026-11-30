@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Launched by com.local.meetings — meeting transcription server + web page
+# (services/meetings-server.py). Transcribes the chunks the capture agent
+# (com.local.meetings.capture) records, through the Parakeet STT backend
+# (INSTALL_VOICE, :VOICESTT_PUBLIC_PORT). stdlib-only, macOS' own python3.
+set -eu
+
+CONF=/usr/local/etc/macstudio.conf
+[ -r "$CONF" ] && . "$CONF"
+
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+export MEETINGS_PORT="${MEETINGS_PORT:-8765}"
+export MEETINGS_DATA_DIR="${MEETINGS_DATA_DIR:-/Users/Shared/meetings}"
+export MEETINGS_LANGUAGE="${MEETINGS_LANGUAGE:-en}"
+export MEETINGS_GAP_MIN="${MEETINGS_GAP_MIN:-10}"
+export MEETINGS_REFINE_SEC="${MEETINGS_REFINE_SEC:-60}"
+export MEETINGS_AUDIO_RETENTION_DAYS="${MEETINGS_AUDIO_RETENTION_DAYS:-30}"
+export MEETINGS_FINAL_PASS="${MEETINGS_FINAL_PASS:-1}"
+export MEETINGS_SPEAKERS="${MEETINGS_SPEAKERS:-1}"
+# FluidAudio CLI for speaker diarization, built by ensure_meetings_diarizer().
+export MEETINGS_DIARIZE_BIN="${TARGET_HOME:-/Users/mac}/projects/fluidaudio-cli/.build/release/fluidaudiocli"
+export MEETINGS_STT_URL="http://127.0.0.1:${VOICESTT_PUBLIC_PORT:-5006}/v1/audio/transcriptions"
+
+exec /usr/bin/python3 /usr/local/libexec/meetings-server.py

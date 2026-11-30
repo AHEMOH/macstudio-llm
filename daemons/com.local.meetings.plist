@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.local.meetings</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/start-meetings.sh</string>
+  </array>
+  <!-- Transcription + web page only; the microphone side is the LaunchAgent
+       com.local.meetings.capture in the auto-login session (see setup.sh). -->
+  <key>UserName</key><string>@TARGET_USER@</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <!-- Port in the plist so a MEETINGS_PORT change produces a plist diff -> reload. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MEETINGS_PORT</key><string>@MEETINGS_PORT@</string>
+  </dict>
+  <key>StandardOutPath</key><string>/var/log/macstudio/meetings.log</string>
+  <key>StandardErrorPath</key><string>/var/log/macstudio/meetings.log</string>
+</dict>
+</plist>

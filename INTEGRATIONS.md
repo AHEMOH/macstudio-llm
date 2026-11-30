@@ -317,6 +317,84 @@ The weekly autoupdate upgrades the formula (`brew upgrade`) and restarts the age
 
 ---
 
+## Meeting recorder (`INSTALL_MEETINGS`)
+
+Plug a USB microphone into the Mac (tested: Seeed **ReSpeaker 4 Mic Array**, class-
+compliant, no driver) and every meeting in the room is recorded and transcribed — also
+the remote side of a Teams call, as long as it plays through a loudspeaker in the room.
+Open **`http://mac.home.arpa:8765/`**:
+
+- **Live text:** a quick draft every 10 s (grey), replaced every minute by a refined
+  version of that minute (transcribed in one piece — no words cut at chunk borders).
+- **Speakers:** "Speaker 1, 2, …" — FluidAudio's diarization over the whole meeting,
+  re-run every minute and once more at the end (separates voices, not seats, so the
+  loudspeaker's remote participants are separated too).
+- **End of a meeting:** after 10 min without speech, when the mic is unplugged, or with
+  **End meeting**. Then the whole meeting is transcribed once more in one piece and
+  **Text / SRT / Audio** downloads appear. Silence is never stored.
+- **Pause / Resume** and the language (`EN`, `DE`, `RU`, `Auto`) are on the page.
+
+Everything runs on the Mac: speech-to-text is the `stt` backend (Parakeet, Neural
+Engine), speaker labels are FluidAudio (Neural Engine) — nothing leaves the LAN. The
+page has **no login** (like the gateway): keep it inside the LAN.
+
+**Turn it on** (on the Mac, one line each):
+
+```bash
+cd ~/macstudio-llm && git pull                        # get the latest repo
+sudo bash setup.sh --set-config INSTALL_VOICE 1       # the stt backend it transcribes with
+sudo bash setup.sh --set-config INSTALL_MEETINGS 1    # enable the recorder
+sudo bash setup.sh --apply                            # builds MeetingRecorder.app + the speaker tool, starts both halves
+```
+
+**One-time, on the Mac screen:** the first `--apply` makes macOS ask *"MeetingRecorder
+would like to access the microphone"*. Connect with VNC (`mac.home.arpa:5901`, or
+`http://mac.home.arpa:6080/vnc.html`) and click **Allow**. If you missed it: System
+Settings → Privacy & Security → Microphone → turn on **MeetingRecorder**. The page shows
+"No microphone permission" until then.
+
+Why VNC: macOS gives the microphone only to an app in a logged-in desktop session —
+never to anything started over SSH or as a background daemon (it refuses silently). So
+the recording half (`com.local.meetings.capture`) runs in the auto-login session of
+`MEETINGS_SESSION_USER` (default `colima-svc`, the account Colima already uses).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `INSTALL_MEETINGS` | `0` | Run the recorder (needs `INSTALL_VOICE=1`) |
+| `MEETINGS_PORT` | `8765` | Web page + API |
+| `MEETINGS_DEVICE` | `ReSpeaker` | Part of the mic's name (`ffmpeg -f avfoundation -list_devices true -i ''`) |
+| `MEETINGS_LANGUAGE` | `en` | Default language: `en`, `de`, `ru`, … (Parakeet's 25) or `auto` |
+| `MEETINGS_CHUNK_SEC` | `10` | Draft delay in seconds |
+| `MEETINGS_REFINE_SEC` | `60` | Refine the draft every N seconds of speech (0 = drafts only) |
+| `MEETINGS_GAP_MIN` | `10` | Minutes of silence that end a meeting |
+| `MEETINGS_FINAL_PASS` | `1` | Transcribe the whole meeting once more at the end |
+| `MEETINGS_SPEAKERS` | `1` | Speaker labels (builds `fluidaudiocli` once, a few minutes) |
+| `MEETINGS_AUDIO_RETENTION_DAYS` | `30` | Delete meeting audio after N days; transcripts stay (0 = keep) |
+| `MEETINGS_DATA_DIR` | `/Users/Shared/meetings` | `sessions/<date_time>/` = one meeting: `transcript.txt/.srt`, `audio.flac` |
+| `MEETINGS_SESSION_USER` | `colima-svc` | Auto-login account whose session holds the mic permission |
+
+**API** (JSON, same port) — e.g. for a live caption/translation page:
+
+| Call | Returns |
+|---|---|
+| `GET /api/status` | recording state, current meeting, language, backlog |
+| `GET /api/sessions` | meetings, newest first |
+| `GET /api/session/<id>` | one meeting: `segments` = `{wall, text, draft, speaker}` |
+| `GET /api/live?since=<i>` | new live lines of all meetings after index `i` (`kind`: `draft` or `refined`; a `refined` line's `block` = the chunk range whose drafts it replaces) |
+| `GET /files/<id>/transcript.txt` · `.srt` · `audio.flac` | downloads |
+| `POST /api/pause` `{"paused":true}` · `/api/language` `{"language":"de"}` · `/api/end` | controls (JSON body required) |
+
+**Check it:**
+
+```bash
+llm-status | grep meetings      # server daemon running
+llm-logs meetings               # transcription / meetings / speakers
+llm-logs meetings-capture       # microphone side: permission, device, ffmpeg
+sudo llm-restart meetings       # restart the server (recording keeps going)
+```
+
+---
+
 ## Home Assistant Voice Assistant (Wyoming)
 
 Separate from the MQTT bridge above — this gives Home Assistant's **Assist** voice

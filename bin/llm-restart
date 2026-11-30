@@ -41,6 +41,7 @@ label_for() {
     novnc)           echo com.local.novnc ;;
     paperless)       echo com.local.paperless.ocr ;;
     beszel)          echo com.local.beszel.agent ;;
+    meetings)        echo com.local.meetings ;;
     *)             echo "" ;;
   esac
 }
@@ -49,11 +50,11 @@ ALL_SHORT_NAMES=(main litellm immich-proxy immich docling-proxy docling \
                  images-proxy images \
                  voicestt-proxy voicestt voicetts-proxy voicetts voicewyoming-proxy \
                  node silicon ondemand watchdog preventsleep \
-                 dashboard mqtt vncfilter novnc paperless beszel)
+                 dashboard mqtt vncfilter novnc paperless beszel meetings)
 ALL_ALWAYS_ON=(main litellm immich-proxy docling-proxy images-proxy \
                voicestt-proxy voicetts-proxy voicewyoming-proxy \
                node silicon ondemand watchdog preventsleep \
-               dashboard mqtt vncfilter novnc paperless beszel)
+               dashboard mqtt vncfilter novnc paperless beszel meetings)
 
 implicit_all=0
 if [ $# -eq 0 ] || [ "${1:-}" = all ]; then

@@ -26,6 +26,10 @@ PLIST_DIR=/Library/LaunchDaemons
 MOTD_FILE=/etc/motd
 MOTD_BACKUP=/etc/motd.macstudio.bak
 MOTD_BASE=/etc/motd.macstudio.base
+# Meeting recorder capture side: a LaunchAgent in MEETINGS_SESSION_USER's GUI
+# session, NOT a LaunchDaemon — so not in ALL_LABELS (see ensure_meetings_capture).
+MEETINGS_AGENT_LABEL=com.local.meetings.capture
+MEETINGS_APP="$LIBEXEC_DIR/MeetingRecorder.app"
 
 # --- Labels & their plist source filenames ---------------------------------
 # Always-on services
@@ -51,6 +55,7 @@ ALWAYS_ON_LABELS=(
   com.local.novnc
   com.local.paperless.ocr
   com.local.beszel.agent
+  com.local.meetings
 )
 # On-demand backends (KeepAlive=false, RunAtLoad=false)
 ONDEMAND_LABELS=(
@@ -222,6 +227,18 @@ CONFIG_KEYS=(
   PAPERLESS_OCR_VLM_TIMEOUT_SEC
   PAPERLESS_OCR_PICTURE_DETECT
   PAPERLESS_OCR_PICTURE_TAG_PREFIX
+  INSTALL_MEETINGS
+  MEETINGS_PORT
+  MEETINGS_DATA_DIR
+  MEETINGS_SESSION_USER
+  MEETINGS_DEVICE
+  MEETINGS_LANGUAGE
+  MEETINGS_CHUNK_SEC
+  MEETINGS_REFINE_SEC
+  MEETINGS_GAP_MIN
+  MEETINGS_FINAL_PASS
+  MEETINGS_SPEAKERS
+  MEETINGS_AUDIO_RETENTION_DAYS
   AUTO_ACCEPT
 )
 # Bash-3.2 safe (macOS ships /bin/bash 3.2): lookup functions instead of
@@ -381,6 +398,18 @@ config_default() {
     PAPERLESS_OCR_VLM_TIMEOUT_SEC) echo 300 ;;
     PAPERLESS_OCR_PICTURE_DETECT) echo 1 ;;
     PAPERLESS_OCR_PICTURE_TAG_PREFIX) echo bild: ;;
+    INSTALL_MEETINGS)            echo 0 ;;
+    MEETINGS_PORT)               echo 8765 ;;
+    MEETINGS_DATA_DIR)           echo /Users/Shared/meetings ;;
+    MEETINGS_SESSION_USER)       echo colima-svc ;;
+    MEETINGS_DEVICE)             echo ReSpeaker ;;
+    MEETINGS_LANGUAGE)           echo en ;;
+    MEETINGS_CHUNK_SEC)          echo 10 ;;
+    MEETINGS_REFINE_SEC)         echo 60 ;;
+    MEETINGS_GAP_MIN)            echo 10 ;;
+    MEETINGS_FINAL_PASS)         echo 1 ;;
+    MEETINGS_SPEAKERS)           echo 1 ;;
+    MEETINGS_AUDIO_RETENTION_DAYS) echo 30 ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
   esac
@@ -522,6 +551,18 @@ config_hint() {
     PAPERLESS_OCR_VLM_TIMEOUT_SEC) echo "HTTP timeout (seconds) for a VLM page request (default 300; a big model can be slow)" ;;
     PAPERLESS_OCR_PICTURE_DETECT) echo "1 = when Apple Vision reads (almost) nothing, one VLM call checks whether the page is a picture (drawing/painting, photo, graphic). A picture gets a short title, an invisible 'Bildbeschreibung' text layer and a tag; documents (handwriting) take the VLM route as before. 0 = off" ;;
     PAPERLESS_OCR_PICTURE_TAG_PREFIX) echo "Tag prefix for detected pictures (default bild: -> bild:zeichnung, bild:foto, bild:grafik). Map them to a document type / person with a paperless workflow" ;;
+    INSTALL_MEETINGS)            echo "1 = meeting recorder: records the USB mic (MEETINGS_DEVICE) whenever it is plugged in, transcribes it live with the stt backend (needs INSTALL_VOICE=1) and serves the transcripts on MEETINGS_PORT. Opt-in (default 0). One-time: click Allow on the microphone prompt on the Mac screen (VNC) after the first --apply" ;;
+    MEETINGS_PORT)               echo "Web page + API of the meeting recorder (default 8765): http://<mac>:8765/. LAN, no login — like the gateway" ;;
+    MEETINGS_DATA_DIR)           echo "Where audio chunks, transcripts and meeting audio live (default /Users/Shared/meetings — shared by TARGET_USER and MEETINGS_SESSION_USER)" ;;
+    MEETINGS_SESSION_USER)       echo "Auto-login account whose GUI session runs the capture agent (default colima-svc, same account as IMMICH_SESSION_USER). macOS only grants microphone access to a GUI session, never over SSH or to a LaunchDaemon" ;;
+    MEETINGS_DEVICE)             echo "Part of the audio input's name to record from (default ReSpeaker; see: ffmpeg -f avfoundation -list_devices true -i '')" ;;
+    MEETINGS_LANGUAGE)           echo "Default transcription language: a two-letter code of Parakeet's 25 languages (en, de, ru, …) or auto. Changeable on the web page (default en)" ;;
+    MEETINGS_CHUNK_SEC)          echo "Length of the recorded chunks = delay of the live text in seconds (default 10). Shorter = faster live text, more cut words between chunks (the final pass fixes those)" ;;
+    MEETINGS_REFINE_SEC)         echo "Live text comes as a quick draft per chunk (grey on the page); every this many seconds of speech the drafts are transcribed again as one block with full context and replaced (default 60; 0 = drafts only). The final pass still re-does the whole meeting" ;;
+    MEETINGS_GAP_MIN)            echo "A meeting ends after this many minutes without speech (default 10); the next speech starts a new one" ;;
+    MEETINGS_FINAL_PASS)         echo "1 = after a meeting ends, transcribe its whole audio once more in one piece (better text at the chunk borders). 0 = keep the live text (default 1)" ;;
+    MEETINGS_SPEAKERS)           echo "1 = label who speaks (Speaker 1, 2, …) with FluidAudio's offline diarization on the Neural Engine — re-run over the whole meeting after every refine and at the end (measured ~90x real time). Builds the fluidaudiocli once from the FluidAudio version the stt server uses. 0 = no labels (default 1)" ;;
+    MEETINGS_AUDIO_RETENTION_DAYS) echo "Delete a meeting's audio.flac after this many days (default 30; 0 = keep forever). Transcripts are kept" ;;
     *)                           echo "" ;;
   esac
 }
@@ -708,6 +749,7 @@ motd_services() {
   # The dashboard gets its full URL (not just the port): the Paperless-OCR MOTD block links
   # into it, and it is the one web UI people actually open from the banner.
   [ "${INSTALL_DASHBOARD:-1}" = 1 ] && web+=("dashboard http://$(/bin/hostname 2>/dev/null || echo localhost):${DASHBOARD_PORT:-8090}")
+  [ "${INSTALL_MEETINGS:-0}" = 1 ] && web+=("meetings :${MEETINGS_PORT:-8765}")
   if [ "${INSTALL_REMOTE:-1}" = 1 ]; then
     web+=("VNC :5900")
     [ "${INSTALL_NOVNC:-1}" = 1 ] && web+=("noVNC :${NOVNC_PORT:-6080}")
@@ -819,6 +861,8 @@ load_config() {
         [ "${INSTALL_PAPERLESS_OCR:-0}" = 1 ] || continue ;;
       com.local.beszel.agent)
         [ "${INSTALL_BESZEL:-0}" = 1 ] || continue ;;
+      com.local.meetings)
+        [ "${INSTALL_MEETINGS:-0}" = 1 ] || continue ;;
     esac
     ACTIVE_LABELS+=("$_lbl")
   done
@@ -875,6 +919,7 @@ label_log() {
     com.local.novnc)             echo "$LOG_DIR/novnc.log" ;;
     com.local.paperless.ocr)     echo "$LOG_DIR/paperless-ocr.log" ;;
     com.local.beszel.agent)      echo "$LOG_DIR/beszel-agent.log" ;;
+    com.local.meetings)          echo "$LOG_DIR/meetings.log" ;;
     *) echo "$LOG_DIR/${1#com.local.}.log" ;;
   esac
 }
@@ -1073,7 +1118,10 @@ ensure_formulas() {
   # response_format afconvert can't produce (mp3/opus/aac/flac) — wav/aiff
   # work with zero extra dependencies. say-tts-server.py degrades gracefully
   # (501 with a clear message) if this is missing.
-  [ "${INSTALL_VOICE:-0}" = 1 ] && ensure_formula ffmpeg
+  # The meeting recorder captures and concatenates audio with ffmpeg.
+  if [ "${INSTALL_VOICE:-0}" = 1 ] || [ "${INSTALL_MEETINGS:-0}" = 1 ]; then
+    ensure_formula ffmpeg
+  fi
   # oMLX ≥ v0.7.1 builds its native Metal kernels via `make kernels` (CMake +
   # nanobind), no longer during `pip install -e` — see ensure_omlx_kernels().
   [ "${INSTALL_MLX:-1}" = 1 ] && ensure_formula cmake
@@ -2865,6 +2913,7 @@ service_py_label() {
     silicon-exporter.py)   echo com.local.silicon.exporter ;;
     ondemand-exporter.py)  echo com.local.ondemand.exporter ;;
     paperless-ocr.py)      echo com.local.paperless.ocr ;;
+    meetings-server.py)    echo com.local.meetings ;;
     vnc-secfilter.py)      echo com.local.vncfilter ;;
     *) echo "" ;;
   esac
@@ -2994,6 +3043,11 @@ render_all_plists() {
         # that only runs while TARGET_USER is logged in — nobody is after a reboot) and
         # not TARGET_USER (Local Network Privacy blocks non-Apple binaries from the LAN).
         [ "${INSTALL_BESZEL:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
+      com.local.meetings)
+        # Meeting transcription server + web page (stdlib python, TARGET_USER). The
+        # microphone side is the LaunchAgent com.local.meetings.capture, handled by
+        # ensure_meetings_capture() — not in ALL_LABELS (different launchd domain).
+        [ "${INSTALL_MEETINGS:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
     esac
     local before_hash; before_hash=$(hash_file "$dst")
     render_template "$src" "$dst" 644 root:wheel || true
@@ -3193,6 +3247,166 @@ mqtt_apply_warnings() {
   fi
 }
 
+# --- Meeting recorder (INSTALL_MEETINGS) -------------------------------------
+# Two halves, because macOS grants microphone access (TCC) only to a process in a
+# GUI session, attributed to its "responsible" app. Verified 2026-11-30: ffmpeg
+# started over SSH → tccd "Refusing TCCAccessRequest for service
+# kTCCServiceMicrophone … in background session", and ffmpeg hangs forever.
+#   - com.local.meetings.capture: LaunchAgent in MEETINGS_SESSION_USER's auto-login
+#     session (the account Colima already uses). It runs MeetingRecorder.app
+#     (services/meetings-app, ad-hoc signed), which asks for the microphone once and
+#     runs wrappers/start-meetings-capture.sh; that script's ffmpeg inherits the
+#     grant (tccd logs the app as "responsible"). It only writes WAV chunks.
+#   - com.local.meetings: normal LaunchDaemon (TARGET_USER) — transcription via the
+#     stt backend, meetings, web page. In ALL_LABELS like every other service.
+# Both share MEETINGS_DATA_DIR through group staff.
+meetings_agent_plist() {
+  echo "/Users/${MEETINGS_SESSION_USER:-colima-svc}/Library/LaunchAgents/$MEETINGS_AGENT_LABEL.plist"
+}
+
+ensure_meetings_dirs() {
+  [ "${INSTALL_MEETINGS:-0}" = 1 ] || return 0
+  local d="${MEETINGS_DATA_DIR:-/Users/Shared/meetings}"
+  /bin/mkdir -p "$d/spool" "$d/run" "$d/sessions"
+  /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d" "$d/spool" "$d/run" "$d/sessions"
+  /bin/chmod 2775 "$d" "$d/spool" "$d/run" "$d/sessions"
+  # launchd opens the agent's log as the session user; ensure_dirs keeps LOG_DIR
+  # files group-staff-writable (660), so it only has to exist.
+  [ -f "$LOG_DIR/meetings-capture.log" ] || /usr/bin/install -m 660 -o "${MEETINGS_SESSION_USER:-colima-svc}" -g staff /dev/null "$LOG_DIR/meetings-capture.log"
+}
+
+remove_meetings_capture() {
+  local uid plist; plist=$(meetings_agent_plist)
+  if uid=$(/usr/bin/id -u "${MEETINGS_SESSION_USER:-colima-svc}" 2>/dev/null); then
+    /bin/launchctl bootout "gui/$uid/$MEETINGS_AGENT_LABEL" 2>/dev/null || true
+  fi
+  if [ -f "$plist" ]; then /bin/rm -f "$plist"; ok "removed $plist (disabled by config)"; fi
+  if [ -d "$MEETINGS_APP" ]; then /bin/rm -rf "$MEETINGS_APP"; ok "removed $MEETINGS_APP"; fi
+  /bin/rm -f /var/macstudio/meetings-capture.sha256
+}
+
+# Builds MeetingRecorder.app ONLY when its source changed: every build gets a new
+# ad-hoc signature, and macOS then asks for the microphone again (Allow on the Mac
+# screen). Runs after render_wrappers (needs the installed capture script).
+ensure_meetings_capture() {
+  if [ "${INSTALL_MEETINGS:-0}" != 1 ]; then remove_meetings_capture; return 0; fi
+  local user="${MEETINGS_SESSION_USER:-colima-svc}" uid plist
+  plist=$(meetings_agent_plist)
+  if ! uid=$(/usr/bin/id -u "$user" 2>/dev/null); then
+    warn "MEETINGS_SESSION_USER '$user' does not exist — create the auto-login account first (see CLAUDE.md, Immich-ML), then re-run --apply"
+    return 1
+  fi
+
+  local src="$REPO_DIR/services/meetings-app" want have rebuilt=0
+  want=$(/bin/cat "$src/main.swift" "$src/Info.plist" | /usr/bin/shasum -a 256 | awk '{print $1}')
+  have=$(/bin/cat "$MEETINGS_APP/Contents/Resources/source.sha256" 2>/dev/null || true)
+  if [ "$want" != "$have" ] || [ ! -x "$MEETINGS_APP/Contents/MacOS/MeetingRecorder" ]; then
+    local tmp b; tmp=$(/usr/bin/mktemp -d -t meetings-app); b="$tmp/MeetingRecorder.app"
+    /bin/mkdir -p "$b/Contents/MacOS" "$b/Contents/Resources"
+    /bin/cp "$src/Info.plist" "$b/Contents/Info.plist"
+    # The source stamp goes in BEFORE codesign — writing into the bundle afterwards
+    # would break its seal, and TCC checks the signature.
+    echo "$want" >"$b/Contents/Resources/source.sha256"
+    if /usr/bin/xcrun --sdk macosx swiftc -O -module-cache-path "$tmp/mc" \
+          -o "$b/Contents/MacOS/MeetingRecorder" "$src/main.swift" >"$tmp/build.log" 2>&1 \
+       && /usr/bin/codesign -s - --force --identifier com.local.meetings.recorder "$b" >>"$tmp/build.log" 2>&1; then
+      /bin/rm -rf "$MEETINGS_APP"
+      /bin/mv "$b" "$MEETINGS_APP"
+      /usr/sbin/chown -R root:wheel "$MEETINGS_APP"
+      rebuilt=1
+      ok "built $MEETINGS_APP"
+      warn "MeetingRecorder.app was (re)built — macOS asks for microphone access again: click Allow on the Mac screen (VNC)"
+    else
+      warn "building MeetingRecorder.app failed: $(/usr/bin/tail -3 "$tmp/build.log")"
+      /bin/rm -rf "$tmp"
+      return 1
+    fi
+    /bin/rm -rf "$tmp"
+  else
+    ok "MeetingRecorder.app up to date (no rebuild = microphone permission kept)"
+  fi
+
+  local changed=0
+  if render_template "$REPO_DIR/agents/$MEETINGS_AGENT_LABEL.plist" "$plist" 644 "$user:staff"; then
+    changed=1; ok "agent plist updated: $plist"
+  fi
+  # bash reads the capture script once at start — a changed script needs a restart.
+  local stamp=/var/macstudio/meetings-capture.sha256 sh_now sh_old
+  /bin/mkdir -p /var/macstudio
+  sh_now=$(hash_file "$LIBEXEC_DIR/start-meetings-capture.sh")
+  sh_old=$(/bin/cat "$stamp" 2>/dev/null || true)
+  echo "$sh_now" >"$stamp"
+
+  if ! /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then
+    warn "no GUI session for '$user' (auto-login off, or nobody logged in since boot) — $MEETINGS_AGENT_LABEL starts at its next login"
+    return 0
+  fi
+  if /bin/launchctl print "gui/$uid/$MEETINGS_AGENT_LABEL" >/dev/null 2>&1; then
+    if [ "$changed" = 1 ]; then
+      /bin/launchctl bootout "gui/$uid/$MEETINGS_AGENT_LABEL" 2>/dev/null || true
+      /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
+        && ok "reloaded $MEETINGS_AGENT_LABEL" || warn "re-bootstrap of $MEETINGS_AGENT_LABEL into gui/$uid failed"
+    elif [ "$rebuilt" = 1 ] || [ "$sh_now" != "$sh_old" ]; then
+      /bin/launchctl kickstart -k "gui/$uid/$MEETINGS_AGENT_LABEL" >/dev/null 2>&1 \
+        && ok "restarted $MEETINGS_AGENT_LABEL with updated code"
+    fi
+  else
+    /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
+      && ok "bootstrapped $MEETINGS_AGENT_LABEL (gui/$uid)" \
+      || warn "bootstrap of $MEETINGS_AGENT_LABEL into gui/$uid failed"
+  fi
+}
+
+# Speaker labels (MEETINGS_SPEAKERS): FluidAudio's own CLI (`fluidaudiocli process
+# --mode offline`, VBx diarization on the Neural Engine — no GPU, so no main-model
+# slowdown, same reasoning as the stt choice). Built from the SAME FluidAudio commit
+# the stt server resolved in its SwiftPM checkout, so a VOICE_REPO_REF bump carries
+# it along and there is no second pin to maintain. Rebuilt only when that commit moves.
+meetings_diarizer_dir() { echo "${TARGET_HOME:-/Users/mac}/projects/fluidaudio-cli"; }
+
+ensure_meetings_diarizer() {
+  { [ "${INSTALL_MEETINGS:-0}" = 1 ] && [ "${MEETINGS_SPEAKERS:-1}" = 1 ]; } || return 0
+  local src="${VOICE_PROJECT_DIR:-${TARGET_HOME:-/Users/mac}/projects/macos-speech-server}/.build/checkouts/FluidAudio"
+  local dir; dir=$(meetings_diarizer_dir)
+  local bin="$dir/.build/release/fluidaudiocli" stamp="$dir/.fluidaudiocli.ref" ref u="${TARGET_USER:-mac}"
+  if ! ref=$(/usr/bin/git -C "$src" rev-parse HEAD 2>/dev/null); then
+    warn "FluidAudio checkout missing ($src) — the stt server (INSTALL_VOICE=1) must be built first; no speaker labels until then"
+    return 1
+  fi
+  if [ -x "$bin" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" = "$ref" ]; then
+    ok "fluidaudiocli up to date (FluidAudio ${ref:0:8})"
+    return 0
+  fi
+  if [ ! -d "$dir/.git" ]; then
+    /usr/bin/sudo -u "$u" -H /usr/bin/git clone -q "$src" "$dir" || { warn "git clone of FluidAudio into $dir failed"; return 1; }
+  fi
+  /usr/bin/sudo -u "$u" -H /usr/bin/git -C "$dir" fetch -q origin 2>/dev/null || true
+  /usr/bin/sudo -u "$u" -H /usr/bin/git -C "$dir" checkout -q "$ref" || { warn "FluidAudio checkout of ${ref:0:8} failed"; return 1; }
+  log "building fluidaudiocli @ ${ref:0:8} for speaker labels (one-time, a few minutes; log: $LOG_DIR/fluidaudiocli-build.log)…"
+  if /usr/bin/sudo -u "$u" -H /bin/bash -c "cd '$dir' && /usr/bin/xcrun swift build -c release --product fluidaudiocli" \
+       >"$LOG_DIR/fluidaudiocli-build.log" 2>&1 && [ -x "$bin" ]; then
+    echo "$ref" | /usr/bin/sudo -u "$u" -H /usr/bin/tee "$stamp" >/dev/null
+    ok "built $bin"
+    # meetings-server checks for the binary at start — pick it up now.
+    daemon_loaded com.local.meetings && /bin/launchctl kickstart -k system/com.local.meetings >/dev/null 2>&1 || true
+  else
+    warn "fluidaudiocli build failed — see $LOG_DIR/fluidaudiocli-build.log; meetings run without speaker labels"
+    return 1
+  fi
+}
+
+meetings_apply_warnings() {
+  [ "${INSTALL_MEETINGS:-0}" = 1 ] || return 0
+  if [ "${INSTALL_VOICE:-0}" != 1 ]; then
+    warn "INSTALL_MEETINGS=1 but INSTALL_VOICE=0 — the meeting recorder transcribes through the stt backend; set INSTALL_VOICE=1"
+  fi
+  local acc; acc=$(/bin/cat "${MEETINGS_DATA_DIR:-/Users/Shared/meetings}/run/mic_access" 2>/dev/null || echo unknown)
+  if [ "$acc" != granted ]; then
+    warn "meeting recorder: microphone permission is '$acc' — click Allow on the Mac screen (VNC),"
+    warn "  or System Settings → Privacy & Security → Microphone → MeetingRecorder"
+  fi
+}
+
 beszel_apply_warnings() {
   [ "${INSTALL_BESZEL:-0}" = 1 ] || return 0
   if [ -z "${BESZEL_HUB_URL:-}" ] || [ -z "${BESZEL_KEY:-}" ] || [ -z "${BESZEL_TOKEN:-}" ]; then
@@ -3236,18 +3450,22 @@ apply_everything() {
   dbg "step: ensure_python_venvs";     ensure_python_venvs || true
   dbg "step: ensure_mflux_model";      ensure_mflux_model || true
   dbg "step: ensure_voice_project";    ensure_voice_project || true
+  dbg "step: ensure_meetings_diarizer"; ensure_meetings_diarizer || true
   dbg "step: ensure_model_catalog";    ensure_model_catalog
   dbg "step: ensure_omlx_model_dir";   ensure_omlx_model_dir || true
   dbg "step: ensure_omlx_settings";    ensure_omlx_settings || true
   dbg "step: ensure_omlx_api_key";     ensure_omlx_api_key || true
+  dbg "step: ensure_meetings_dirs";    ensure_meetings_dirs || true
   dbg "step: render_wrappers";        render_wrappers
   dbg "step: render_services";        render_services
   dbg "step: render_bin";             render_bin
   dbg "step: render_litellm_config";   render_litellm_config
   dbg "step: ensure_dashboard_token";  ensure_dashboard_token
   dbg "step: render_all_plists";      render_all_plists
+  dbg "step: ensure_meetings_capture"; ensure_meetings_capture || true
   dbg "step: mqtt_apply_warnings";    mqtt_apply_warnings
   dbg "step: beszel_apply_warnings";  beszel_apply_warnings
+  dbg "step: meetings_apply_warnings"; meetings_apply_warnings
   dbg "step: render_motd";            render_motd
   dbg "step: apply_iogpu_wired_limit"; apply_iogpu_wired_limit
   dbg "step: apply_pmset";            apply_pmset
@@ -3331,6 +3549,16 @@ verify_and_summary() {
       "$(/bin/hostname 2>/dev/null || echo localhost)" "${DASHBOARD_PORT:-8090}" "$CONF_FILE"
   fi
 
+  if [ "${INSTALL_MEETINGS:-0}" = 1 ]; then
+    local _muid _mstate
+    _muid=$(/usr/bin/id -u "${MEETINGS_SESSION_USER:-colima-svc}" 2>/dev/null || echo 0)
+    _mstate=$(/bin/launchctl print "gui/$_muid/$MEETINGS_AGENT_LABEL" 2>/dev/null \
+      | awk '/^[[:space:]]*state[[:space:]]*=/{print $3; exit}')
+    printf "Meeting recorder: http://%s:%s/  (capture agent gui/%s: %s, microphone: %s)\n" \
+      "$(/bin/hostname 2>/dev/null || echo localhost)" "${MEETINGS_PORT:-8765}" "$_muid" "${_mstate:-not loaded}" \
+      "$(/bin/cat "${MEETINGS_DATA_DIR:-/Users/Shared/meetings}/run/mic_access" 2>/dev/null || echo unknown)"
+  fi
+
   if [ "${INSTALL_REMOTE:-1}" = 1 ]; then
     local _host; _host=$(/bin/hostname 2>/dev/null || echo localhost)
     printf "Remote desktop (VNC client): %s:%s  (password: VNC_PASSWORD in %s; NOT :5900 — that offers macOS account login first)\n" \
@@ -3401,9 +3629,11 @@ menu_select_services() {
       INSTALL_NOVNC     "$(onoff_label "${INSTALL_NOVNC:-1}")" "${NOVNC_PORT:-6080}"
     printf " 10) %-18s [%s]   Beszel monitoring agent -> hub %s\n" \
       INSTALL_BESZEL    "$(onoff_label "${INSTALL_BESZEL:-0}")" "${BESZEL_HUB_URL:-<unset>}"
+    printf " 11) %-18s [%s]   Meeting recorder: USB mic -> live transcripts :%s (needs voice/stt)\n" \
+      INSTALL_MEETINGS  "$(onoff_label "${INSTALL_MEETINGS:-0}")" "${MEETINGS_PORT:-8765}"
     echo
     echo "   a) Apply these choices now     q) Back (don't apply)"
-    read -r -p "Toggle which? [1-10 / a / q]: " c
+    read -r -p "Toggle which? [1-11 / a / q]: " c
     case "$c" in
       1) toggle_install_flag INSTALL_MLX       ;;
       2) toggle_install_flag INSTALL_IMMICH    ;;
@@ -3415,6 +3645,7 @@ menu_select_services() {
       8) toggle_install_flag INSTALL_REMOTE    ;;
       9) toggle_install_flag INSTALL_NOVNC    ;;
       10) toggle_install_flag INSTALL_BESZEL  ;;
+      11) toggle_install_flag INSTALL_MEETINGS ;;
       a|A) apply_everything; pause_enter; return 0 ;;
       q|Q|"") return 0 ;;
       *) warn "unknown: $c"; sleep 1 ;;
@@ -4290,6 +4521,8 @@ menu_uninstall() {
     bootout_plist "$label"
     /bin/rm -f "$PLIST_DIR/$label.plist"
   done
+  remove_meetings_capture
+  /bin/rm -rf "$LIBEXEC_DIR"/meetings-server.py
   /bin/rm -rf "$LIBEXEC_DIR"/start-*.sh "$LIBEXEC_DIR"/ondemand-proxy.py \
               "$LIBEXEC_DIR"/silicon-exporter.py \
               "$LIBEXEC_DIR"/ondemand-exporter.py "$LIBEXEC_DIR"/llm-watchdog.sh \
@@ -4309,6 +4542,7 @@ menu_uninstall() {
   /bin/rm -f /etc/sudoers.d/macstudio-tui /etc/sudoers.d/macstudio-ondemand \
              /etc/sudoers.d/99-macstudio-bootstrap
   /bin/rm -rf /usr/local/share/novnc
+  warn "Kept: meeting transcripts/audio in ${MEETINGS_DATA_DIR:-/Users/Shared/meetings}"
   warn "Kept: Python venvs ($VENV_DIR) and the HuggingFace model cache"
   warn "      (${HF_CACHE_DIR:-~/.cache/huggingface}). Delete those by hand to reclaim disk."
   warn "Left ON (system settings, one-way like install): Screen Sharing/VNC, the SMB share,"
