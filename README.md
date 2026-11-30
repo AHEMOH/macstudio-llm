@@ -96,9 +96,12 @@ raise a couple of config keys.
 - **Meeting recorder** is **opt-in** (`INSTALL_MEETINGS=1`, off by default, needs
   the voice service): plug a USB microphone (ReSpeaker) into the Mac and every
   meeting is recorded and transcribed **live** on `http://mac.home.arpa:8765` — a
-  quick draft every 10 s, refined every minute, a final pass at the end, speaker
-  labels (who speaks when), downloads as text/SRT/audio. Everything stays on the
-  Mac (Parakeet + FluidAudio on the Neural Engine).
+  quick draft every 10 s, refined about every minute, speaker labels (nameable,
+  recognised again), AI corrections and topics, a live summary that checks your own
+  goals/questions, translation on request, listen-back, manual edits, search across
+  meetings, upload of existing recordings, downloads as text/SRT/summary/audio.
+  Everything stays on the Mac (Parakeet + FluidAudio on the Neural Engine, the
+  local LLM through the gateway).
   See [INTEGRATIONS.md](INTEGRATIONS.md#meeting-recorder-install_meetings).
 - **Web dashboard** (on by default, `INSTALL_DASHBOARD=1`): browser control of
   the whole box on `http://mac.home.arpa:8090` — models (download with live

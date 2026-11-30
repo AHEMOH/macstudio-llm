@@ -334,10 +334,17 @@ Left the transcript, right the meeting's options, your goals/notes and the AI su
   hover shows what was heard. The AI first works out the current **topic** (shown as
   dividers) and judges terms by it and by your notes.
 - **Listen back:** click a line's time to hear exactly that passage.
+- **Edit by hand:** the ✎ button next to a line opens an editor; your changes are shown in
+  green (hover = previous text) and win over the AI correction (also in the downloads).
+- **Search** all meetings from the box above the meeting list (text and translations);
+  a hit opens the meeting at that line.
+- **Jump:** click a topic or a goal's time in the summary to scroll the transcript there.
 - **Speakers:** "Speaker 1, 2, …" — FluidAudio's diarization over the whole meeting,
   re-run every minute and once more at the end (separates voices, not seats, so the
   loudspeaker's remote participants are separated too). A voice keeps its number for
-  the whole meeting. **Click a speaker label to name it** — the name applies to the
+  the whole meeting. A line two people spoke is split at the sentence where the speaker
+  changes (word timestamps from the stt); very short pieces the diarizer skips get the
+  nearest speaker. **Click a speaker label to name it** — the name applies to the
   whole meeting and its downloads, and the voice goes into a small local library
   (`voices.json`): in later meetings a matching voice is named automatically, shown
   with a `?` (click to confirm or correct).
@@ -410,7 +417,9 @@ the recording half (`com.local.meetings.capture`) runs in the auto-login session
 |---|---|
 | `GET /api/status` | recording state, current meeting, language, backlog |
 | `GET /api/sessions` | meetings, newest first |
-| `GET /api/session/<id>` | one meeting: `segments` = `{i, wall, start, end, text, parts, tr, topic, draft, label, speaker, auto}` (`parts` = AI changes with the original, `label` = "Speaker N", `speaker` = its name if set), plus `summary`, `memo`, `agenda` |
+| `GET /api/session/<id>` | one meeting: `segments` = `{i, k, wall, start, end, text, parts, edited, tr, topic, draft, label, speaker, auto}` (`parts` = changes with the original — AI's, or the user's when `edited`; `k` = key for edits; `label` = "Speaker N", `speaker` = its name if set), plus `summary`, `memo`, `agenda` |
+| `GET /api/search?q=…` | hits in all meetings: `{session, started, wall, speaker, text, tr}` |
+| `POST /api/session/<id>/edit` `{"k":"…","text":"…"}` | your own text for a line (empty = undo) |
 | `GET /api/session/<id>/clip?start=&end=` | WAV of that stretch (audio seconds) |
 | `POST /api/session/<id>/speaker` `{"label":"Speaker 2","name":"…"}` | name a speaker (empty name = reset) |
 | `POST /api/session/<id>/notes` `{"memo":"…","agenda":"…"}` · `/api/next` (same body) | notes and goals of a meeting / of the next one |

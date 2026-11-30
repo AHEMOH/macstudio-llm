@@ -743,16 +743,20 @@ def diarize_live(sid):
         DIAR_LOCK.release()
 
 
-def speaker_for(turns, a, b):
-    """Speaker with the largest overlap with [a, b]; turns sorted by start."""
+def speaker_for(turns, a, b, near=2.0):
+    """Speaker with the largest overlap with [a, b]; turns sorted by start. Without any
+    overlap (the diarizer drops very short pieces) the nearest turn within `near` s."""
     best, best_ov = None, 0.0
+    near_lbl, near_d = None, near
     for s0, s1, name in turns:
-        if s0 >= b:
+        if s0 >= b + near:
             break
         ov = min(b, s1) - max(a, s0)
         if ov > best_ov:
             best, best_ov = name, ov
-    return best
+        elif ov <= 0 and -ov < near_d:
+            near_lbl, near_d = name, -ov
+    return best or near_lbl
 
 
 def read_names(d):
@@ -963,7 +967,41 @@ def translate_system_prompt():
 
 
 def tr_map(d):
-    return {r["i"]: r.get("tr") for r in read_jsonl(os.path.join(d, "tr.jsonl")) if "i" in r and r.get("tr")}
+    """Line index → its translation; the last record wins and "" means "no (longer a)
+    translation" (written when the user edits a line)."""
+    return {r["i"]: r.get("tr") or "" for r in read_jsonl(os.path.join(d, "tr.jsonl")) if "i" in r}
+
+
+def translation_of(i, trs, ai):
+    t = trs[i] if i in trs else (ai.get(i) or {}).get("tr")
+    return t or None
+
+
+EDIT_KEY_RE = re.compile(r"^\d{1,9}@\d{1,7}\.\d{2}$")
+
+
+def edit_key(i, start):
+    """A line piece's identity for user edits: live index + audio start (pieces of a split
+    line share the index)."""
+    return "%d@%.2f" % (i, start)
+
+
+def edit_map(d):
+    m = {}
+    for r in read_jsonl(os.path.join(d, "edits.jsonl")):
+        if "k" in r:
+            m[r["k"]] = r.get("text") or ""
+    return {k: v for k, v in m.items() if v}
+
+
+def set_edit(sid, key, text):
+    d = sdir(sid)
+    with LOCK:
+        append_jsonl(os.path.join(d, "edits.jsonl"), [{"k": key, "text": text or None, "ts": round(time.time())}])
+        append_jsonl(os.path.join(d, "tr.jsonl"), [{"i": int(key.split("@")[0]), "tr": ""}])   # stale now
+    meta = load_meta(sid)
+    if meta and meta.get("status") == "done":
+        write_transcripts(d, meta)
 
 
 # Translation is on request only, and runs outside the AI queue: each request starts
@@ -974,9 +1012,10 @@ TR_PARALLEL = 3
 TR_SEM = threading.Semaphore(TR_PARALLEL)
 
 
-def translate_group(sid, group, ai):
-    user = "Lines:\n" + "\n".join("%d. %s" % (n, (ai.get(e["i"]) or {}).get("fixed") or e["text"])
-                                  for n, e in enumerate(group, 1))
+def translate_group(sid, group, ai, edits=None):
+    def src(e):   # the user's edit of the whole line wins, then the AI correction
+        return (edits or {}).get(edit_key(e["i"], e["start"])) or (ai.get(e["i"]) or {}).get("fixed") or e["text"]
+    user = "Lines:\n" + "\n".join("%d. %s" % (n, src(e)) for n, e in enumerate(group, 1))
     with TR_SEM:
         res, _raw = llm([{"role": "system", "content": translate_system_prompt()}, {"role": "user", "content": user}],
                         max_tokens=300 + 200 * len(group), temperature=0.1, tag="AI translate %s" % sid)
@@ -999,16 +1038,16 @@ def ai_translate(sid, rng):
     if not meta:
         return
     d = sdir(sid)
-    ai, have = ai_map(d), tr_map(d)
+    ai, trs, edits = ai_map(d), tr_map(d), edit_map(d)
     ents = [e for e in merged_entries(meta) if not e["draft"]]
-    todo = [e for e in ents if a <= e["i"] <= b and e["i"] not in have and not (ai.get(e["i"]) or {}).get("tr")]
+    todo = [e for e in ents if a <= e["i"] <= b and not translation_of(e["i"], trs, ai)]
     groups = [todo[k:k + TR_GROUP] for k in range(0, len(todo), TR_GROUP)]
     results, errors = [], []
 
     def run(g):
         for attempt in range(3):
             try:
-                recs = translate_group(sid, g, ai)
+                recs = translate_group(sid, g, ai, edits)
                 with LOCK:
                     if os.path.isdir(d):
                         append_jsonl(os.path.join(d, "tr.jsonl"), [r for r in recs if r["tr"]])
@@ -1359,25 +1398,31 @@ def session_segments(meta):
     names = read_names(d)
     ai = ai_map(d)
     trs = tr_map(d)
+    edits = edit_map(d)
     out = []
 
     def add(e, start, end, orig, text, tr, topic, lbl):
+        key = edit_key(e["i"], start)
+        edited = key in edits and not e["draft"]
+        if edited:
+            text = edits[key]   # the user's own correction wins over the AI's
         parts = None
         if text != orig:
             parts = diff_parts(orig, text)
             if all(p[1] is None for p in parts):
                 parts = None
-        out.append({"i": e["i"], "wall": round(audio_to_wall(meta, start), 2) if start != e["start"] else e["wall"],
-                    "start": start, "end": end, "text": text, "parts": parts, "tr": tr, "topic": topic,
-                    "draft": e["draft"], "label": lbl, "speaker": display_name(names, lbl),
+        out.append({"i": e["i"], "k": key, "wall": round(audio_to_wall(meta, start), 2) if start != e["start"] else e["wall"],
+                    "start": start, "end": end, "text": text, "parts": parts, "edited": edited, "tr": tr,
+                    "topic": topic, "draft": e["draft"], "label": lbl, "speaker": display_name(names, lbl),
                     "speaker_plain": display_name(names, lbl, False),
                     "auto": bool(lbl and names.get(lbl, {}).get("auto"))})
 
     for e in merged_entries(meta):
         a = None if e["draft"] else ai.get(e["i"])
         tr, topic, fixed = None, None, None
+        if a or e["i"] in trs:
+            tr = translation_of(e["i"], trs, ai)
         if a:
-            tr = trs.get(e["i"]) or a.get("tr")
             topic = a.get("topic") or None
             if a.get("fixed") and not a.get("rejected"):
                 fixed = a["fixed"]
@@ -1693,6 +1738,25 @@ def import_upload(sid):
                     os.remove(p)
 
 
+def search(q, limit=200):
+    """Case-insensitive search in the (corrected/edited) text and translations of all
+    meetings, newest first."""
+    ql, hits = q.lower(), []
+    for m in list_sessions():
+        meta = load_meta(m["id"])
+        if not meta:
+            continue
+        for s in session_segments(meta):
+            if ql in s["text"].lower() or (s["tr"] and ql in s["tr"].lower()):
+                hits.append({"session": m["id"], "started": meta["started"], "wall": s["wall"],
+                             "speaker": s["speaker_plain"], "text": s["text"][:400],
+                             "tr": s["tr"][:400] if s["tr"] and ql in s["tr"].lower() else None,
+                             "title": meta.get("filename") or meta.get("first_words") or ""})
+                if len(hits) >= limit:
+                    return hits
+    return hits
+
+
 def list_sessions():
     out = []
     try:
@@ -1867,6 +1931,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, list_sessions())
             if p == "/api/next":
                 return self.send(200, read_json(NEXT, {}) or {"memo": "", "agenda": ""})
+            if p == "/api/search":
+                q = " ".join((q.get("q") or [""])[0].split())[:100]
+                return self.send(200, search(q) if len(q) >= 2 else [])
             if p == "/api/live":
                 try:
                     since = int((q.get("since") or ["0"])[0])
@@ -1980,6 +2047,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(400, {"error": "label must be 'Speaker N'"})
             set_speaker_name(sid, label, name)
             return self.send(200, {"label": label, "name": name})
+        if action == "edit":
+            key = str(body.get("k", ""))
+            text = " ".join(str(body.get("text") or "").split())[:4000]
+            if not EDIT_KEY_RE.match(key):
+                return self.send(400, {"error": "k must be '<line>@<start>'"})
+            set_edit(sid, key, text)
+            return self.send(200, {"k": key, "text": text})
         if action == "summarize":
             if not AI_ON:
                 return self.send(409, {"error": "AI is off (MEETINGS_AI=0)"})

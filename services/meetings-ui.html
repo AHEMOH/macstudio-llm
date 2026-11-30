@@ -4,8 +4,8 @@
 <!-- Page of com.local.meetings (services/meetings-server.py serves it from disk on every
      request — a change here needs no daemon restart). -->
 <style>
-:root{--bg:#f6f6f4;--panel:#fff;--text:#1c1c1a;--muted:#6d6d68;--line:#e2e2dd;--hover:#efefeb;--accent:#2b63d9;--rec:#d03b3b;--warn:#b7791f;--ok:#2e8b57;--mark:#fff0a8;--shadow:0 6px 24px rgba(0,0,0,.14)}
-@media (prefers-color-scheme:dark){:root{--bg:#151514;--panel:#1e1e1c;--text:#ebebe8;--muted:#9b9b95;--line:#32322e;--hover:#252523;--accent:#7ea6ff;--rec:#ff6b6b;--warn:#e0b04a;--ok:#5cc98b;--mark:#5c4b00;--shadow:0 6px 24px rgba(0,0,0,.5)}}
+:root{--bg:#f6f6f4;--panel:#fff;--text:#1c1c1a;--muted:#6d6d68;--line:#e2e2dd;--hover:#efefeb;--accent:#2b63d9;--rec:#d03b3b;--warn:#b7791f;--ok:#2e8b57;--mark:#fff0a8;--edit:#c9f0d3;--shadow:0 6px 24px rgba(0,0,0,.14)}
+@media (prefers-color-scheme:dark){:root{--bg:#151514;--panel:#1e1e1c;--text:#ebebe8;--muted:#9b9b95;--line:#32322e;--hover:#252523;--accent:#7ea6ff;--rec:#ff6b6b;--warn:#e0b04a;--ok:#5cc98b;--mark:#5c4b00;--edit:#1f5a33;--shadow:0 6px 24px rgba(0,0,0,.5)}}
 *{box-sizing:border-box}
 html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
@@ -25,6 +25,19 @@ a{color:var(--accent);text-decoration:none}
 #msg:empty{display:none}
 main{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr);min-height:0}
 nav{border-right:1px solid var(--line);overflow-y:auto}
+.srch{position:sticky;top:0;background:var(--bg);padding:10px 12px;border-bottom:1px solid var(--line);z-index:1}
+.srch input{width:100%;font:inherit;font-size:14px;padding:6px 10px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text)}
+nav a.hit .m{white-space:normal;color:var(--text);font-size:13px}
+nav a.hit mark{background:var(--mark);color:inherit;border-radius:2px}
+.ln{position:relative}
+.ln .eb{position:absolute;left:-19px;top:1px;border:0;background:none;padding:0 4px;color:var(--muted);font-size:13px;opacity:0}
+.ln:hover .eb,.ln .eb:focus{opacity:1}
+@media (hover:none){.ln .eb{opacity:.6}}
+mark.ed{background:var(--edit);color:inherit;border-radius:3px;padding:0 2px;cursor:help}
+del.ed{color:var(--muted);cursor:help}
+.editbox textarea{margin:2px 0 4px}
+.editbox .row{display:flex;gap:8px}
+.editbox button{font-size:12.5px;padding:2px 10px}
 nav a{display:block;padding:9px 16px;border-bottom:1px solid var(--line);color:inherit}
 nav a.on{background:var(--panel);box-shadow:inset 3px 0 0 var(--accent)}
 nav a.next .d{color:var(--accent)}
@@ -101,7 +114,7 @@ del.fx{color:var(--muted);cursor:help}
  <button id="end" hidden>End meeting</button>
  <div id="msg"></div>
 </header>
-<main><nav id="list"></nav><section id="view"></section></main>
+<main><nav id="nav"><div class="srch"><input id="q" type="search" placeholder="Search all meetings…" autocomplete="off"></div><div id="list"></div></nav><section id="view"></section></main>
 <input type="file" id="file" hidden accept="audio/*,video/*,.m4a,.mp3,.wav,.aac,.flac,.ogg,.opus,.caf,.mp4,.mov,.webm">
 <div class="toast" id="toast" hidden role="status" aria-live="polite">
  <div class="th"><span id="toastT"></span><button id="toastC">Copy</button><button id="toastX" aria-label="Close">×</button></div>
@@ -109,7 +122,7 @@ del.fx{color:var(--muted);cursor:help}
 </div>
 <script>
 const $=s=>document.querySelector(s);
-let st=null,cur=location.hash.slice(1)||null,built=null,keys={},dirty=false,sumLang='en',toast=null,lastD=null;
+let st=null,cur=location.hash.slice(1)||null,built=null,keys={},dirty=false,sumLang='en',toast=null,lastD=null,editing=null,pendingJump=null,searchQ='';
 try{sumLang=localStorage.getItem('sumLang')||'en'}catch(_){}
 const player=new Audio();
 const pad=n=>String(n).padStart(2,'0');
@@ -148,6 +161,7 @@ async function status(){
 async function list(){
   const ss=await api('/api/sessions');
   if(!cur&&ss.length)cur=ss[0].id;
+  if(searchQ)return;   // the list area shows search results
   const nav=$('#list');nav.textContent='';
   const nx=el('a','next'+(cur==='next'?' on':''));nx.href='#next';nx.append(el('div','d','＋ Next meeting'),el('div','m','prepare goals, questions, notes'));nav.append(nx);
   const up=el('a','next');up.href='#';up.append(el('div','d','⇪ Upload recording'),el('div','m','iPhone memo, m4a, mp3, wav, …'));
@@ -158,6 +172,33 @@ async function list(){
     const flag=s.status==='live'?'  ● live':s.status==='finalizing'?'  …':s.status==='processing'?'  ⟳ '+(s.progress||''):s.status==='failed'?'  ⚠ failed':'';
     a.append(el('div','d',day(s.started)+', '+hm(s.started)+flag));
     a.append(el('div','m',(s.source==='upload'?'⇪ ':'')+dur(s.audio_sec)+(s.first_words?' · '+s.first_words:(s.filename?' · '+s.filename:''))));
+    nav.append(a);
+  }
+}
+
+/* --- search across all meetings --- */
+function markText(parent,text,q){
+  const re=new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'ig');let last=0,m;
+  while((m=re.exec(text))){parent.append(document.createTextNode(text.slice(last,m.index)),el('mark',null,m[0]));last=m.index+m[0].length}
+  parent.append(document.createTextNode(text.slice(last)));
+}
+let searchT=null;
+$('#q').oninput=e=>{clearTimeout(searchT);const q=e.target.value.trim();searchT=setTimeout(()=>runSearch(q),300)};
+$('#q').onkeydown=e=>{if(e.key==='Escape'){e.target.value='';runSearch('')}};
+async function runSearch(q){
+  searchQ=q.length>=2?q:'';
+  if(!searchQ){list();return}
+  let hits=[];try{hits=await api('/api/search?q='+encodeURIComponent(searchQ))}catch(_){}
+  if(searchQ!==q)return;
+  const nav=$('#list');nav.textContent='';
+  nav.append(el('div','sub',' '+(hits.length?hits.length+(hits.length>=200?'+':'')+' hits':'No hits')+' for “'+q+'”'));
+  nav.lastChild.style.padding='8px 16px';
+  for(const h of hits){
+    const a=el('a','hit');a.href='#'+h.session;
+    a.append(el('div','d',day(h.started)+', '+hm(h.wall)+(h.speaker?' · '+h.speaker:'')));
+    const m=el('div','m');markText(m,h.tr&&!h.text.toLowerCase().includes(q.toLowerCase())?h.tr:h.text,q);a.append(m);
+    a.onclick=e=>{e.preventDefault();pendingJump={sid:h.session,t:h.wall};
+      if(cur===h.session&&built===cur){jumpToWall(h.wall);pendingJump=null}else location.hash=h.session};
     nav.append(a);
   }
 }
@@ -250,17 +291,37 @@ async function nameSpeaker(label,current){
   await api('/api/session/'+cur+'/speaker',{label:label,name:n});keys.l='';tick();
 }
 function lineText(s){
-  const x=el('span','x');
+  const x=el('span','x'),c=s.edited?'ed':'fx';
   if(s.parts){for(const [txt,orig] of s.parts){
     if(orig==null)x.append(document.createTextNode(txt+' '));
-    else if(txt===''){const dl=el('del','fx',orig);dl.title='removed by the AI correction';x.append(dl,document.createTextNode(' '))}
-    else{const mk=el('mark','fx',txt);mk.title='heard: '+(orig||'—');x.append(mk,document.createTextNode(' '))}
+    else if(txt===''){const dl=el('del',c,orig);dl.title=s.edited?'removed by you':'removed by the AI correction';x.append(dl,document.createTextNode(' '))}
+    else{const mk=el('mark',c,txt);mk.title=(s.edited?'edited by you — was: ':'heard: ')+(orig||'—');x.append(mk,document.createTextNode(' '))}
   }}else x.append(document.createTextNode(s.text));
   return x;
 }
+/* --- edit a line by hand (your text wins over the AI correction) --- */
+function startEdit(s,row){
+  if(editing)return;
+  editing=s.k;
+  const x=row.querySelector('.x'),box=el('div','editbox x');
+  const ta=el('textarea');ta.value=s.text;ta.rows=Math.max(2,Math.ceil(s.text.length/90));
+  const rowB=el('div','row'),save=el('button',null,'Save'),cancel=el('button',null,'Cancel');
+  rowB.append(save,cancel);
+  if(s.edited){const rv=el('button',null,'Undo my edit');rv.onclick=()=>finish('');rowB.append(rv)}
+  box.append(ta,rowB);x.replaceWith(box);ta.focus();ta.setSelectionRange(ta.value.length,ta.value.length);
+  async function finish(text){
+    save.disabled=cancel.disabled=true;
+    try{await api('/api/session/'+cur+'/edit',{k:s.k,text:text})}catch(e){alert('Not saved: '+e.message);save.disabled=cancel.disabled=false;return}
+    editing=null;keys.l='';tick();
+  }
+  save.onclick=()=>finish(ta.value);
+  cancel.onclick=()=>{editing=null;keys.l='';renderLines(lastD)};
+  ta.onkeydown=e=>{if(e.key==='Enter'&&(e.metaKey||e.ctrlKey)){e.preventDefault();finish(ta.value)}if(e.key==='Escape')cancel.onclick()};
+}
 function renderLines(d){
   const box=$('#lines'),v=window.innerWidth>860?$('#lp'):$('#view');
-  const k=JSON.stringify([d.meta.progress,d.segments.map(s=>[s.i,s.text,s.parts,s.draft,s.speaker,s.topic])]);if(keys.l===k)return;keys.l=k;
+  if(editing)return;   // never re-render under an open editor
+  const k=JSON.stringify([d.meta.progress,d.segments.map(s=>[s.k,s.text,s.parts,s.draft,s.speaker,s.topic,s.edited])]);if(keys.l===k)return;keys.l=k;
   const bottom=v.scrollHeight-v.scrollTop-v.clientHeight<120;
   box.textContent='';
   if(!d.segments.length){box.append(el('div','empty',d.meta.status==='processing'?'Importing the recording ('+(d.meta.progress||'')+') — this page fills in by itself.':'No text yet'));return}
@@ -280,7 +341,9 @@ function renderLines(d){
     for(const s of b.items){
       const r=el('div',s.draft?'ln draft':'ln');r.dataset.w=s.wall;
       const t=el('button','t',clock(s.wall));t.title='Listen to this passage';t.onclick=()=>play(s.start,s.end,t);
-      r.append(t,lineText(s));w.append(r);
+      r.append(t,lineText(s));
+      if(!s.draft){const eb=el('button','eb','✎');eb.title='Edit this line';eb.onclick=()=>startEdit(s,r);r.append(eb)}
+      w.append(r);
     }
     const fin=b.items.filter(s=>!s.draft);
     if(fin.length)w.dataset.a=Math.min(...fin.map(s=>s.i));
@@ -298,8 +361,11 @@ function jumpTo(hhmm){
   const m=/^(\d{1,2}):(\d{2})/.exec(hhmm||'');if(!m||!lastD)return;
   const d=new Date(lastD.meta.started*1000);d.setHours(+m[1],+m[2],0,0);
   let t=d.getTime()/1000;if(t<lastD.meta.started-43200)t+=86400;   // meeting across midnight
+  jumpToWall(t-30);
+}
+function jumpToWall(t){
   const rows=[...document.querySelectorAll('#lines .ln')];
-  const row=rows.find(r=>+r.dataset.w>=t-30)||rows[rows.length-1];if(!row)return;
+  const row=rows.find(r=>+r.dataset.w>=t-0.5)||rows[rows.length-1];if(!row)return;
   const blk=row.closest('.blk'),prev=blk&&blk.previousElementSibling;
   const head=blk&&blk.querySelector('.ln')===row&&prev&&prev.classList.contains('topic')?prev:null;
   (head||(blk&&blk.querySelector('.ln')===row?blk:row)).scrollIntoView({behavior:'smooth',block:'start'});
@@ -375,7 +441,7 @@ function renderOptions(d){
     const sel=el('select');for(const l of st.languages){const op=el('option',null,l==='auto'?'Auto':l.toUpperCase());op.value=l;sel.append(op)}
     sel.value=d.meta.language||st.language;
     const rb=el('button',null,'Re-transcribe');
-    rb.onclick=async()=>{if(!confirm('Transcribe this meeting again as '+sel.value.toUpperCase()+'?'))return;await api('/api/session/'+cur+'/retranscribe',{language:sel.value});keys={};tick()};
+    rb.onclick=async()=>{if(!confirm('Transcribe this meeting again as '+sel.value.toUpperCase()+'?\n\nThe text is replaced: AI corrections and topics are redone; your own line edits and translations are not carried over.'))return;await api('/api/session/'+cur+'/retranscribe',{language:sel.value});keys={};tick()};
     const del=el('button',null,'Delete meeting');del.onclick=async()=>{if(!confirm('Delete this meeting (text and audio)?'))return;await api('/api/session/'+cur+'/delete',{});cur=null;built=null;history.replaceState(null,'',location.pathname);tick()};
     re.append(sel,rb,del);o.append(re);
   }
@@ -426,11 +492,12 @@ async function view(){
   lastD=d;
   setNotes(d.memo,d.agenda);renderMeta(d);renderLines(d);renderOptions(d);renderSummary(d);
   if(toast)showToast();
+  if(pendingJump&&pendingJump.sid===cur){const t=pendingJump.t;pendingJump=null;setTimeout(()=>jumpToWall(t),50)}
 }
 async function tick(){if(await status()){await list();await view()}}
 $('#pause').onclick=async()=>{await api('/api/pause',{paused:!st.paused});tick()};
 $('#end').onclick=async()=>{if(confirm('End the current meeting now?')){await api('/api/end',{});tick()}};
 $('#lang').onchange=async e=>{await api('/api/language',{language:e.target.value});tick()};
-window.onhashchange=async()=>{if(dirty)await saveNotes();cur=location.hash.slice(1)||null;built=null;tick()};
+window.onhashchange=async()=>{if(dirty)await saveNotes();editing=null;cur=location.hash.slice(1)||null;built=null;tick()};
 tick();setInterval(tick,4000);
 </script></body></html>
