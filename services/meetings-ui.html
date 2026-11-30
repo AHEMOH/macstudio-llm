@@ -11,6 +11,13 @@ html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column}
 header{display:flex;flex-wrap:wrap;align-items:center;gap:10px 14px;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
 .st{display:flex;align-items:center;gap:8px;font-weight:600}
+#gear{padding:5px 9px}
+.gearp{position:fixed;top:52px;right:12px;z-index:50;width:min(440px,calc(100vw - 24px));max-height:calc(100vh - 70px);overflow-y:auto;background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);padding:12px 16px 14px;font-size:13.5px}
+.gearp h3{margin:12px 0 4px;font-size:14px}.gearp h3:first-child{margin-top:0}
+.gearp p{margin:4px 0}
+.gearp a.gi{display:flex;flex-direction:column;padding:7px 10px;margin:0 -10px;border-radius:7px;color:inherit;text-decoration:none}.gearp a.gi:hover{background:var(--hover)}
+.gearp hr{border:0;border-top:1px solid var(--line);margin:8px 0 10px}
+.gearp pre{margin:6px 0;white-space:pre-wrap;word-break:break-all;padding:7px 9px;border-radius:6px;background:var(--bg);border:1px solid var(--line);font-size:12.5px;user-select:all}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--muted);flex:none}
 .dot.rec{background:var(--rec);animation:blink 1.6s ease-in-out infinite}
 .dot.warn{background:var(--warn)}
@@ -156,6 +163,8 @@ del.fx{color:var(--muted);cursor:help}
  <select id="lang" title="Transcription language of the current meeting"></select>
  <button id="pause"></button>
  <button id="end" hidden>End meeting</button>
+ <button id="gear" title="Ask all meetings, upload a recording, recorder apps" aria-haspopup="dialog" aria-expanded="false">⚙</button>
+ <div class="gearp" id="gearp" hidden role="dialog" aria-label="Recorder apps"></div>
  <div id="msg"></div>
 </header>
 <main><nav id="nav"><div class="srch"><input id="q" type="search" placeholder="Search all meetings…" autocomplete="off"></div><div id="list"></div></nav><div class="gutter" id="ngut" title="Drag to resize the list (double-click: default)"></div><section id="view"></section></main>
@@ -219,10 +228,6 @@ async function list(){
   if(searchQ)return;   // the list area shows search results
   const nav=$('#list');nav.textContent='';
   const nx=el('a','next'+(cur==='next'?' on':''));nx.href='#next';nx.append(el('div','d','＋ Next meeting'),el('div','m','prepare goals, questions, notes'));nav.append(nx);
-  const up=el('a','next');up.href='#';up.append(el('div','d','⇪ Upload recording'),el('div','m','iPhone memo, m4a, mp3, wav, …'));
-  up.onclick=e=>{e.preventDefault();$('#file').click()};nav.append(up);
-  const ak=el('a','next'+(cur==='ask'?' on':''));ak.href='#ask';ak.append(el('div','d','✦ Ask all meetings'),el('div','m','questions across every meeting'));nav.append(ak);
-  const dl=el('a','next'+(cur==='apps'?' on':''));dl.href='#apps';dl.append(el('div','d','⬇ Recorder apps'),el('div','m','record Teams calls on a PC or Mac'));nav.append(dl);
   if(!ss.length)nav.append(el('div','empty','No meetings yet'));
   for(const s of ss){
     const a=el('a');a.href='#'+s.id;if(s.id===cur)a.className='on';
@@ -738,31 +743,42 @@ async function indexStatus(){
   m.append(b);
 }
 async function buildApps(){
-  const v=$('#view');keys={};hideToast();built='apps';
+  const P=$('#gearp');P.textContent='';P.append(el('div','sub','…'));
   let files=[];try{files=await api('/api/downloads')}catch(_){}
+  P.textContent='';
   const size=n=>(n/1048576).toFixed(1)+' MB',date=t=>day(t)+', '+hm(t);
   const win=files.find(f=>f.kind==='windows'),mac=files.find(f=>f.kind==='mac');
   const cmd='curl -fsSL '+location.origin+'/download/install-mac.sh | bash';
-  v.innerHTML='<div class="pane" style="padding:12px 22px 40px;max-width:760px"><h2>⬇ Recorder apps</h2>'+
-    '<div class="sub">Small tray / menu bar apps that record Teams calls on another computer — the call audio and your microphone — and send them here. Recording starts and stops with the call by itself.</div>'+
-    '<h3>Windows</h3><div id="dlwin"></div>'+
-    '<h3>Mac (macOS 14.4 or newer)</h3><div id="dlmac"></div></div>';
-  const w=$('#dlwin'),m=$('#dlmac');
-  if(win){const a=el('a',null,'Download '+win.name);a.href='/download/'+encodeURIComponent(win.name);
-    w.append(a,el('div','meta',size(win.size)+' · built '+date(win.mtime)),
-      el('p','sub','Run it, keep the server address, finish. If Windows SmartScreen warns: "More info" → "Run anyway" (the installer is not code-signed). The app sits in the tray next to the clock.'))}
-  else w.append(el('div','empty','Not built yet.'));
-  if(mac){const p=el('p','sub','Open Terminal on the Mac and paste this line (installs into ~/Applications and starts it):');
-    const c=el('pre',null,cmd);c.style.cssText='white-space:pre-wrap;padding:8px 10px;border-radius:6px;background:var(--bg2,#8881);user-select:all';
-    const b=el('button',null,'Copy');b.onclick=()=>{copyText(cmd);b.textContent='Copied'};
-    const a=el('a',null,'or download the app as zip');a.href='/download/'+encodeURIComponent(mac.name);
-    m.append(p,c,b,el('div','meta',size(mac.size)+' · built '+date(mac.mtime)),
-      el('p','sub','On the first call macOS asks twice: allow "Microphone" and "System Audio Recording". The app is the microphone icon in the menu bar; there you can switch on "Open at login". A downloaded zip is blocked by Gatekeeper (not notarized) — use the Terminal line, or right-click the app → Open.'),a)}
-  else m.append(el('div','empty','Not built yet.'));
+  const ak=el('a','gi');ak.href='#ask';ak.append(el('b',null,'✦ Ask all meetings'),el('span','sub','questions across every meeting'));
+  ak.onclick=()=>gear(false);
+  const up=el('a','gi');up.href='#';up.append(el('b',null,'⇪ Upload recording'),el('span','sub','iPhone memo, m4a, mp3, wav, …'));
+  up.onclick=e=>{e.preventDefault();gear(false);$('#file').click()};
+  P.append(ak,up,el('hr'));
+  P.append(el('h3',null,'⬇ Recorder apps'),
+    el('p','sub','Record Teams calls on a PC or Mac — call audio + your microphone — and send them here. Starts and stops with the call.'));
+  P.append(el('h3',null,'Windows'));
+  if(win){const a=el('a',null,win.name);a.href='/download/'+encodeURIComponent(win.name);
+    P.append(a,el('div','sub',size(win.size)+' · built '+date(win.mtime)),
+      el('p','sub','SmartScreen warning: "More info" → "Run anyway" (not code-signed). The app sits in the tray.'))}
+  else P.append(el('p','sub','Not built yet.'));
+  P.append(el('h3',null,'Mac (macOS 14.4+)'));
+  if(mac){const c=el('pre',null,cmd),b=el('button',null,'Copy');b.onclick=()=>{copyText(cmd);b.textContent='Copied'};
+    const a=el('a',null,'zip');a.href='/download/'+encodeURIComponent(mac.name);
+    const z=el('div','sub',size(mac.size)+' · built '+date(mac.mtime)+' · ');z.append(a);
+    P.append(el('p','sub','Paste into Terminal (installs into ~/Applications and starts it):'),c,b,z,
+      el('p','sub','Allow "Microphone" and "System Audio Recording" on the first call. Menu bar icon → "Open at login".'))}
+  else P.append(el('p','sub','Not built yet.'));
 }
+function gear(open){
+  const P=$('#gearp'),B=$('#gear');open=open==null?P.hidden:open;
+  P.hidden=!open;B.setAttribute('aria-expanded',open);if(open)buildApps();
+}
+$('#gear').onclick=e=>{e.stopPropagation();gear()};
+document.addEventListener('click',e=>{const P=$('#gearp');if(!P.hidden&&!P.contains(e.target))gear(false)});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#gearp').hidden)gear(false)});
 async function view(){
   const v=$('#view');
-  if(cur==='apps'){if(built!=='apps')await buildApps();return}
+  if(cur==='apps'){gear(true);history.replaceState(null,'',location.pathname);cur=null;built=null;return tick()}
   if(cur==='ask'){if(built!=='ask')buildAsk();indexStatus();return}
   if(cur==='next'){if(built!=='next'){build('next');const n=await api('/api/next');setNotes(n.memo,n.agenda)}return}
   if(!cur){built=null;v.innerHTML='<div class="pane"><div class="empty">Meetings appear here as soon as someone speaks.</div></div>';return}
