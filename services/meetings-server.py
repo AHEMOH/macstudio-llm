@@ -3126,15 +3126,33 @@ def list_downloads():
     return out
 
 
+def bonjour_name():
+    """This Mac's Bonjour host name (System Settings → Sharing → Local hostname), e.g. Macs-Mac-Studio."""
+    try:
+        out = subprocess.run(["/usr/sbin/scutil", "--get", "LocalHostName"], capture_output=True,
+                             text=True, timeout=5).stdout.strip()
+        return out if re.match(r"^[A-Za-z0-9-]{1,63}$", out) else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def mac_install_script(host):
     """One-line install for a Mac: curl … | bash. curl sets no quarantine flag, so the ad-hoc
-    signed app opens without the Gatekeeper 'unidentified developer' block."""
+    signed app opens without the Gatekeeper 'unidentified developer' block. The app gets the
+    address it was installed from plus fallbacks (home.arpa DNS name and Bonjour .local name)."""
     host = host if host and HOST_RE.match(host) else "mac.home.arpa:%d" % PORT
     server = "http://" + host
+    alts = ["http://mac.home.arpa:%d" % PORT]
+    bj = bonjour_name()
+    if bj:
+        alts.append("http://%s.local:%d" % (bj, PORT))
+    fallbacks = [u for u in alts if u.lower() != server.lower()]
+    fb_json = json.dumps(fallbacks)
     return ("""#!/bin/bash
 # Meeting Recorder for macOS — installs into ~/Applications and starts it.
 set -euo pipefail
 server="%s"
+fallbacks='%s'
 app="$HOME/Applications/Meeting Recorder.app"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 echo "downloading from $server ..."
@@ -3146,13 +3164,15 @@ ditto -x -k "$tmp/app.zip" "$HOME/Applications"
 xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
 cfg="$HOME/Library/Application Support/MeetingRecorder/config.json"
 mkdir -p "$(dirname "$cfg")"
-if ! { [ -f "$cfg" ] && plutil -replace server -string "$server" "$cfg" 2>/dev/null; }; then
-  printf '{\\n  "server" : "%%s"\\n}\\n' "$server" > "$cfg"
+if ! { [ -f "$cfg" ] && plutil -replace server -string "$server" "$cfg" 2>/dev/null \\
+       && plutil -replace fallbacks -json "$fallbacks" "$cfg" 2>/dev/null; }; then
+  printf '{\\n  "server" : "%%s",\\n  "fallbacks" : %%s\\n}\\n' "$server" "$fallbacks" > "$cfg"
 fi
 open "$app"
 echo "Meeting Recorder installed: look for the microphone icon in the menu bar."
-echo "Allow 'Microphone' and 'System Audio Recording' when macOS asks (first Teams call or 'Start recording now')."
-""" % server)
+echo "Server: $server (fallbacks: $fallbacks)"
+echo "Allow 'Microphone', 'System Audio Recording' and 'Local Network' when macOS asks."
+""" % (server, fb_json))
 
 
 def page():

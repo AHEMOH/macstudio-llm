@@ -21,6 +21,8 @@ let queueDir = supportDir.appendingPathComponent("queue")
 
 struct Config: Codable {
     var server = "http://mac.home.arpa:8765"
+    /// tried in order when `server` can't be reached (e.g. the Mac Studio's Bonjour name *.local)
+    var fallbacks: [String] = []
     var source = Config.defaultSource()
     var auto = true
     var callApps = ["com.microsoft.teams2", "com.microsoft.teams", "Microsoft Teams"]
@@ -30,6 +32,7 @@ struct Config: Codable {
     init(from d: Decoder) throws {   // missing keys keep their defaults
         let c = try d.container(keyedBy: CodingKeys.self)
         server = try c.decodeIfPresent(String.self, forKey: .server) ?? server
+        fallbacks = try c.decodeIfPresent([String].self, forKey: .fallbacks) ?? fallbacks
         source = try c.decodeIfPresent(String.self, forKey: .source) ?? source
         auto = try c.decodeIfPresent(Bool.self, forKey: .auto) ?? auto
         callApps = try c.decodeIfPresent([String].self, forKey: .callApps) ?? callApps
@@ -384,13 +387,54 @@ final class Uploader {
         }
     }
 
+    /// server + fallbacks, without trailing slashes and duplicates
+    var servers: [String] {
+        var out: [String] = []
+        for s in [config.server] + config.fallbacks {
+            let t = s.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+            if !t.isEmpty && !out.contains(t) { out.append(t) }
+        }
+        return out
+    }
+    private var activeIdx = 0
+    /// the address that answered last (shown in the menu, used for "Open meetings page")
+    var activeServer: String { let s = servers; return s.isEmpty ? config.server : s[min(activeIdx, s.count - 1)] }
+
     private func send(_ file: URL) -> Bool {
+        let list = servers
+        guard !list.isEmpty else { return false }
+        let first = min(activeIdx, list.count - 1)
+        var lastMsg = ""
+        for k in 0..<list.count {   // the last working address first, then the others
+            let i = (first + k) % list.count
+            switch post(file, to: list[i]) {
+            case .ok, .refused:
+                if i != activeIdx { note("server: using \(list[i])") }
+                activeIdx = i
+                lastError = ""
+                return true
+            case .httpError(let msg):   // the server answered — another address won't help
+                if lastError != msg { note("upload: \(msg)") }
+                lastError = msg
+                return false
+            case .unreachable(let msg):
+                lastMsg = "\(list[i]): \(msg)"
+            }
+        }
+        if lastError != lastMsg { note("upload: \(lastMsg)") }
+        lastError = lastMsg
+        return false
+    }
+
+    private enum Outcome { case ok, refused, httpError(String), unreachable(String) }
+
+    private func post(_ file: URL, to server: String) -> Outcome {
         let src = config.source.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? config.source
         let name = file.deletingPathExtension().lastPathComponent
         let isEnd = file.pathExtension == "end"
-        let urlStr = isEnd ? "\(config.server)/api/ingest/end?source=\(src)"
-                           : "\(config.server)/api/ingest?source=\(src)&start=\(Int64(name) ?? 0)"
-        guard let url = URL(string: urlStr) else { return true }
+        let urlStr = isEnd ? "\(server)/api/ingest/end?source=\(src)"
+                           : "\(server)/api/ingest?source=\(src)&start=\(Int64(name) ?? 0)"
+        guard let url = URL(string: urlStr) else { return .unreachable("bad address") }
         var req = URLRequest(url: url, timeoutInterval: 60)
         req.httpMethod = "POST"
         req.setValue("meetings", forHTTPHeaderField: "X-Requested-With")
@@ -398,22 +442,22 @@ final class Uploader {
             req.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
             req.httpBody = try? Data(contentsOf: file)
         }
-        var ok = false, drop = false
+        var result = Outcome.unreachable("no answer")
         let done = DispatchSemaphore(value: 0)
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
-            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code == 200 { ok = true }
-            else if code == 400 { drop = true; note("server refused \(file.lastPathComponent): \(String(data: data ?? Data(), encoding: .utf8) ?? "")") }
-            else {
-                let msg = err?.localizedDescription ?? "HTTP \(code)"
-                if self?.lastError != msg { note("upload: \(msg)") }
-                self?.lastError = msg
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            if let r = resp as? HTTPURLResponse {
+                if r.statusCode == 200 { result = .ok }
+                else if r.statusCode == 400 {
+                    note("server refused \(file.lastPathComponent): \(String(data: data ?? Data(), encoding: .utf8) ?? "")")
+                    result = .refused   // a broken chunk: drop it, don't block the queue
+                } else { result = .httpError("HTTP \(r.statusCode)") }
+            } else {
+                result = .unreachable(err?.localizedDescription ?? "no answer")
             }
             done.signal()
         }.resume()
         done.wait()
-        if ok { lastError = "" }
-        return ok || drop
+        return result
     }
 }
 
@@ -456,7 +500,7 @@ final class App: NSObject, NSApplicationDelegate {
         Uploader.shared.start(cfg)
         AVCaptureDevice.requestAccess(for: .audio) { ok in note("microphone permission: \(ok)") }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.tick() }
-        note("started — server \(cfg.server), source '\(cfg.source)', auto \(cfg.auto)")
+        note("started — server \(Uploader.shared.servers.joined(separator: " / ")), source '\(cfg.source)', auto \(cfg.auto)")
         refresh()
     }
 
@@ -542,7 +586,7 @@ final class App: NSObject, NSApplicationDelegate {
         refresh()
     }
 
-    @objc func openPage() { if let u = URL(string: cfg.server) { NSWorkspace.shared.open(u) } }
+    @objc func openPage() { if let u = URL(string: Uploader.shared.activeServer) { NSWorkspace.shared.open(u) } }
     @objc func openSettings() { NSWorkspace.shared.activateFileViewerSelecting([Config.file]) }
 
     @objc func quit() {

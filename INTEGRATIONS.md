@@ -463,7 +463,8 @@ The page's **⚙ button** (top right, next to "✦ Ask all" and "⇪ Upload") of
   the server address; settings in `%APPDATA%\MeetingRecorder\config.json`, log in
   `%LOCALAPPDATA%\MeetingRecorder\log.txt`.
 - **Mac:** in Terminal: `curl -fsSL http://mac.home.arpa:8765/download/install-mac.sh | bash`
-  (installs `~/Applications/Meeting Recorder.app` — curl sets no quarantine flag, so the
+  (installs `~/Applications/Meeting Recorder.app` and sets the address you used plus fallbacks —
+  `mac.home.arpa` and the Mac Studio's Bonjour name `<name>.local`; curl sets no quarantine flag, so the
   ad-hoc signed app opens without Gatekeeper's block). On the first recording macOS asks
   for **Microphone** and **System Audio Recording** — allow both. Settings in
   `~/Library/Application Support/MeetingRecorder/config.json`, log next to it. A new build
