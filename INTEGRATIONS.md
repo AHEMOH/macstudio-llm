@@ -334,8 +334,15 @@ Left the transcript, right the meeting's options, your goals/notes and the AI su
   hover shows what was heard. The AI first works out the current **topic** (shown as
   dividers) and judges terms by it and by your notes.
 - **Listen back:** click a line's time to hear exactly that passage.
-- **Edit by hand:** the ✎ button next to a line opens an editor; your changes are shown in
-  green (hover = previous text) and win over the AI correction (also in the downloads).
+- **Edit meeting** (side panel → "✎ Edit meeting"): ✎ at the end of a line edits it (your
+  changes in green, they win over the AI); per block **Delete / Restore**, **Cut from
+  here** (removes the rest, "Undo cut") and **Split from here** (the rest becomes a new
+  meeting with its audio, text, speakers and corrections — for two meetings recorded as
+  one). Deleted text is struck through in edit mode and left out of downloads, summary
+  and search; everything is reversible.
+- **Another language in the middle:** a block that comes back garbled (e.g. Russian under
+  `EN`) is automatically transcribed again with language detection. Per block, **⟳** (on
+  hover) transcribes it again in a language you pick.
 - **Search** all meetings from the box above the meeting list (text and translations);
   a hit opens the meeting at that line.
 - **Jump:** click a topic or a goal's time in the summary to scroll the transcript there.
@@ -354,7 +361,8 @@ Left the transcript, right the meeting's options, your goals/notes and the AI su
   lists the topics, decisions, open questions and action items.
 - **Translation only on request** (`MEETINGS_TRANSLATE`, e.g. `ru`): hover a speaker block
   and click its language button — the translation opens in a small window; "Translate
-  whole meeting" and the summary's language tab do the rest. Nothing is translated live.
+  whole meeting" does the rest. The summary's language tab translates just the English
+  summary (seconds), not the meeting. Nothing is translated live.
 - **End of a meeting:** after 10 min without speech, when the mic is unplugged, or with
   **End meeting**. Speakers are recomputed over the whole meeting, the summary is final,
   and **Text / SRT / Summary / Audio** downloads appear. Silence is never stored.
@@ -420,6 +428,8 @@ the recording half (`com.local.meetings.capture`) runs in the auto-login session
 | `GET /api/session/<id>` | one meeting: `segments` = `{i, k, wall, start, end, text, parts, edited, tr, topic, draft, label, speaker, auto}` (`parts` = changes with the original — AI's, or the user's when `edited`; `k` = key for edits; `label` = "Speaker N", `speaker` = its name if set), plus `summary`, `memo`, `agenda` |
 | `GET /api/search?q=…` | hits in all meetings: `{session, started, wall, speaker, text, tr}` |
 | `POST /api/session/<id>/edit` `{"k":"…","text":"…"}` | your own text for a line (empty = undo) |
+| `POST /api/session/<id>/lines` `{"keys":[…],"deleted":true}` · `/cut` `{"k":"…"}` or `{"undo":true}` · `/split` `{"k":"…"}` → `{"id"}` | delete/restore, cut, split (finished meetings) |
+| `POST /api/session/<id>/reblock` `{"from":i,"to":i,"language":"ru"}` | transcribe those lines again in another language |
 | `GET /api/session/<id>/clip?start=&end=` | WAV of that stretch (audio seconds) |
 | `POST /api/session/<id>/speaker` `{"label":"Speaker 2","name":"…"}` | name a speaker (empty name = reset) |
 | `POST /api/session/<id>/notes` `{"memo":"…","agenda":"…"}` · `/api/next` (same body) | notes and goals of a meeting / of the next one |
