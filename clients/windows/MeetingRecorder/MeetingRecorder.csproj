@@ -11,6 +11,9 @@
     <AssemblyName>MeetingRecorder</AssemblyName>
     <RootNamespace>MeetingRecorder</RootNamespace>
     <Version>1.0.0</Version>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <Product>Meeting Recorder</Product>
+    <Description>Records Teams calls and sends them to the Mac Studio meeting service</Description>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <!-- dotnet publish -c Release → one MeetingRecorder.exe (needs the .NET 9 desktop runtime) -->
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
