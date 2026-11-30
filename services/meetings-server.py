@@ -2413,11 +2413,24 @@ def session_segments(meta, include_deleted=False):
     dels = del_map(d)
     me = load_me(d)   # capture-app meetings: where the user's own microphone dominates → "Me"
     out = []
+    entries = merged_entries(meta)
+    # Someone else in the room may also reach the microphone: "Me" is only the voice that the
+    # diarization finds most often on the microphone; other voices there keep their own label.
+    me_spk = None
+    if me and turns:
+        from collections import Counter
+        on_mic = Counter()
+        for e in entries:
+            if not e["draft"] and is_me(me, e["start"], e["end"]):
+                on_mic[speaker_for(turns, e["start"], e["end"])] += e["end"] - e["start"]
+        on_mic.pop(None, None)
+        me_spk = on_mic.most_common(1)[0][0] if on_mic else None
 
     def label_of(a, b):
-        if me and is_me(me, a, b):
+        spk = speaker_for(turns, a, b) if turns else None
+        if me and is_me(me, a, b) and (spk is None or me_spk is None or spk == me_spk):
             return "Me"
-        return speaker_for(turns, a, b) if turns else None
+        return spk
 
     def add(e, start, end, orig, text, tr, topic, lbl):
         key = edit_key(e["i"], start)
@@ -2439,7 +2452,7 @@ def session_segments(meta, include_deleted=False):
                     "speaker_plain": display_name(names, lbl, False),
                     "auto": bool(lbl and names.get(lbl, {}).get("auto"))})
 
-    for e in merged_entries(meta):
+    for e in entries:
         a = None if e["draft"] else ai.get(e["i"])
         tr, topic, fixed = None, None, None
         if a or e["i"] in trs:

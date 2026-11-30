@@ -481,6 +481,9 @@ function renderLines(d){
       const busy=(d.ai.reblocking||[]).some(r=>r[0]<=z&&r[1]>=a);
       const rb=el('button',null,busy?'⟳ …':'⟳');rb.title='Transcribe this block again in another language (e.g. a passage in Russian)';rb.disabled=busy;
       if(busy)acts.classList.add('busy');
+      const cp=el('button',null,'Copy');cp.title='Copy the text of this block (without times)';
+      cp.onclick=async()=>{const ok=await copyText(b.items.map(s=>s.text).join(' '));cp.textContent=ok?'Copied':'Copy failed';setTimeout(()=>cp.textContent='Copy',1200)};
+      acts.append(cp);
       rb.onclick=()=>reblockAsk(a,z,rb);acts.append(rb);
       if(d.ai.translate){const tb=el('button',null,d.ai.translate.toUpperCase());tb.title='Translate this block to '+(LN[d.ai.translate]||d.ai.translate);
         tb.onclick=()=>translateBlock(fin,b.label?s0.speaker:'');acts.append(tb)}
@@ -625,7 +628,14 @@ function placeToast(){
 window.addEventListener('resize',placeToast);
 $('#toastX').onclick=hideToast;
 $('#file').onchange=e=>{uploadFile(e.target.files[0]);e.target.value=''};
-$('#toastC').onclick=async()=>{try{await navigator.clipboard.writeText($('#toastB').textContent);$('#toastC').textContent='Copied';setTimeout(()=>$('#toastC').textContent='Copy',1200)}catch(_){}};
+// navigator.clipboard needs HTTPS; this page runs on plain http in the LAN → fallback
+async function copyText(t){
+  try{if(navigator.clipboard&&window.isSecureContext){await navigator.clipboard.writeText(t);return true}}catch(_){}
+  const ta=el('textarea');ta.value=t;ta.style.cssText='position:fixed;top:0;left:0;opacity:0';document.body.append(ta);ta.focus();ta.select();
+  let ok=false;try{ok=document.execCommand('copy')}catch(_){}
+  ta.remove();return ok;
+}
+$('#toastC').onclick=async()=>{const ok=await copyText($('#toastB').textContent);$('#toastC').textContent=ok?'Copied':'Copy failed';setTimeout(()=>$('#toastC').textContent='Copy',1200)};
 document.addEventListener('keydown',e=>{if(e.key==='Escape'){hideToast();closePop()}});
 
 /* --- right: options + summary --- */
