@@ -23,7 +23,14 @@ button:disabled{opacity:.6;cursor:default}
 a{color:var(--accent);text-decoration:none}
 #msg{width:100%;font-size:13px;color:var(--warn)}
 #msg:empty{display:none}
-main{flex:1;display:grid;grid-template-columns:250px minmax(0,1fr);min-height:0}
+main{flex:1;display:grid;grid-template-columns:var(--nav,250px) 7px minmax(0,1fr);min-height:0}
+nav .grp{border-bottom:1px solid var(--line)}
+nav .grp>a.ghead{border-bottom:0;padding-bottom:4px}
+nav .grp a.hit{padding:4px 16px 6px 28px;border-bottom:0}
+nav .grp a.hit .d{font-size:12px;font-weight:600;color:var(--muted)}
+nav .grp a.hit.rel .d::before{content:'≈ ';color:var(--accent)}
+nav .grp a.hit:hover{background:var(--hover)}
+nav .gsub{padding:2px 16px 2px 28px;font-size:11.5px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
 nav{border-right:1px solid var(--line);overflow-y:auto}
 .srch{position:sticky;top:0;background:var(--bg);padding:10px 12px;border-bottom:1px solid var(--line);z-index:1}
 .srch input{width:100%;font:inherit;font-size:14px;padding:6px 10px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text)}
@@ -139,7 +146,7 @@ del.fx{color:var(--muted);cursor:help}
 .toast .tb{padding:0 14px 12px;overflow-y:auto;font-size:14.5px;white-space:pre-wrap}
 .toast .tb.wait{color:var(--muted);font-style:italic}
 @media (max-width:860px){section{display:block;overflow-y:auto}.split{display:flex;flex-direction:column}.pane{overflow:visible}.gutter{display:none}.side{border-top:1px solid var(--line)}#lp{padding:12px 16px 24px}}
-@media (max-width:720px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}nav{max-height:28vh;border-right:0;border-bottom:1px solid var(--line)}.ln{grid-template-columns:56px minmax(0,1fr)}.sprow{margin-left:64px}}
+@media (max-width:720px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}#ngut{display:none}nav{max-height:28vh;border-right:0;border-bottom:1px solid var(--line)}.ln{grid-template-columns:56px minmax(0,1fr)}.sprow{margin-left:64px}}
 </style></head><body>
 <header>
  <div class="st"><span id="dot" class="dot"></span><span id="stxt">…</span></div>
@@ -150,7 +157,7 @@ del.fx{color:var(--muted);cursor:help}
  <button id="end" hidden>End meeting</button>
  <div id="msg"></div>
 </header>
-<main><nav id="nav"><div class="srch"><input id="q" type="search" placeholder="Search all meetings…" autocomplete="off"></div><div id="list"></div></nav><section id="view"></section></main>
+<main><nav id="nav"><div class="srch"><input id="q" type="search" placeholder="Search all meetings…" autocomplete="off"></div><div id="list"></div></nav><div class="gutter" id="ngut" title="Drag to resize the list (double-click: default)"></div><section id="view"></section></main>
 <div class="pop" id="pop" hidden role="dialog" aria-label="Transcribe again">
  <div class="ph">Transcribe this block again</div><div class="pb" id="popb"></div>
  <div class="sub">Auto-detect finds the spoken language itself — best for mixed passages.</div>
@@ -232,21 +239,48 @@ async function runSearch(q){
   searchQ=q.length>=2?q:'';
   if(!searchQ){list();return}
   const nav=$('#list');nav.textContent='';
-  const head=t=>{const x=el('div','sub',t);x.style.padding='8px 16px';nav.append(x)};
+  const head=t=>{const x=el('div','sub',t);x.style.padding='8px 16px';nav.append(x);return x};
   head('Searching…');
   let r={exact:[],related:[]};try{r=await api('/api/search?q='+encodeURIComponent(searchQ))}catch(_){}
   if(searchQ!==q)return;
   nav.textContent='';
-  const hitLink=(h,text,mark)=>{
-    const a=el('a','hit');a.href='#'+h.session;
-    a.append(el('div','d',(h.title?h.title+' · ':'')+day(h.started)+', '+hm(h.wall)+(h.speaker?' · '+h.speaker:'')));
-    const m=el('div','m');if(mark)markText(m,text,q);else m.textContent=text.length>220?text.slice(0,220)+'…':text;a.append(m);
-    a.onclick=e=>{e.preventDefault();goTo(h.session,h.wall)};nav.append(a);
+  // the list becomes a filter: only meetings with hits, their hits grouped underneath
+  const groups=new Map();
+  const grp=h=>{if(!groups.has(h.session))groups.set(h.session,{sid:h.session,title:h.title,started:h.started,exact:[],related:[]});return groups.get(h.session)};
+  for(const h of r.exact)grp(h).exact.push(h);
+  for(const h of r.related)grp(h).related.push(h);
+  const order=[...groups.values()].sort((a,b)=>(b.started||0)-(a.started||0));
+  head(order.length?r.exact.length+(r.exact.length>=200?'+':'')+' exact'+(r.related.length?' + '+r.related.length+' by meaning':'')+' in '+order.length+' meeting'+(order.length>1?'s':''):'Nothing found for “'+q+'”');
+  const hitLink=(box,h,text,mark,rel)=>{
+    const a=el('a',rel?'hit rel':'hit');a.href='#'+h.session;
+    a.append(el('div','d',hm(h.wall)+(h.speaker?' · '+h.speaker:'')+(rel&&h.topic?' · '+h.topic:'')));
+    const m=el('div','m');if(mark)markText(m,text,q);else m.textContent=text.length>200?text.slice(0,200)+'…':text;a.append(m);
+    a.onclick=e=>{e.preventDefault();goTo(h.session,h.wall)};box.append(a);
   };
-  head((r.exact.length?r.exact.length+(r.exact.length>=200?'+':'')+' exact hits':'No exact hits')+' for “'+q+'”');
-  for(const h of r.exact)hitLink(h,h.tr&&!h.text.toLowerCase().includes(q.toLowerCase())?h.tr:h.text,true);
-  if(r.related.length){head('Related by meaning');for(const h of r.related)hitLink(h,h.text.replace(/\n/g,' · '),false)}
+  for(const g of order){
+    const box=el('div','grp'),hd=el('a','ghead'+(g.sid===cur?' on':''));hd.href='#'+g.sid;
+    hd.append(el('div','d',g.title||day(g.started)+', '+hm(g.started)),el('div','m',(g.title?day(g.started)+', '+hm(g.started)+' · ':'')+(g.exact.length?g.exact.length+' exact':'')+(g.exact.length&&g.related.length?' · ':'')+(g.related.length?g.related.length+' by meaning':'')));
+    box.append(hd);
+    for(const h of g.exact)hitLink(box,h,h.tr&&!h.text.toLowerCase().includes(q.toLowerCase())?h.tr:h.text,true,false);
+    if(g.related.length&&g.exact.length)box.append(el('div','gsub','related by meaning'));
+    for(const h of g.related)hitLink(box,h,h.text.replace(/\n/g,' · '),false,true);
+    nav.append(box);
+  }
 }
+/* --- draggable border of the meeting list (width remembered) --- */
+(function(){
+  const m=document.querySelector('main'),g=$('#ngut');
+  const clamp=x=>Math.max(180,Math.min(x,Math.max(240,window.innerWidth*0.6)));
+  let w=250;try{w=parseInt(localStorage.getItem('navW'))||250}catch(_){}
+  m.style.setProperty('--nav',clamp(w)+'px');
+  g.onpointerdown=e=>{
+    e.preventDefault();g.setPointerCapture(e.pointerId);g.classList.add('drag');document.body.classList.add('resizing');
+    g.onpointermove=ev=>{m.style.setProperty('--nav',clamp(ev.clientX-m.getBoundingClientRect().left)+'px');placeToast()};
+    g.onpointerup=()=>{g.onpointermove=null;g.classList.remove('drag');document.body.classList.remove('resizing');
+      try{localStorage.setItem('navW',parseInt(getComputedStyle(m).getPropertyValue('--nav')))}catch(_){}};
+  };
+  g.ondblclick=()=>{m.style.setProperty('--nav','250px');try{localStorage.setItem('navW','250')}catch(_){}};
+})();
 function goTo(sid,wall){
   if(cur===sid&&built===cur){jumpToWall(wall);return}
   pendingJump={sid,t:wall};location.hash=sid;
