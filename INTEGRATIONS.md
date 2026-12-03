@@ -464,6 +464,13 @@ mic channel — someone else in the room still gets their own speaker label.
   mic while the other side speaks — half-duplex, like a speakerphone: your own words *during*
   theirs are lost, everything else stays. With headphones no echo is found and the mic stays
   open. `llm-logs meetings` shows "loudspeaker echo … ms late" / "no echo … (headphones?)".
+- **Two tracks, transcribed apart.** A call is transcribed as two tracks — your microphone
+  (after the echo gate) and the call audio — like call-centre "dual-channel" recordings: when
+  both sides talk at once, both sentences stay complete, and every line knows its side
+  (mic → "Me", unless the diarization finds a second voice that lives only on the mic: someone
+  in the room keeps their own label; call → the other participants, never "Me"). Stored as
+  `tracks.flac` (left = mic after the gate, right = call) for re-transcribing; `audio.flac`
+  stays the mono mix for listening. Older meetings and the room microphone are unchanged.
 - **Device switches during a call** (AirPods/headset plugged in or out, default device changed):
   both apps (1.1.0+) start the microphone again on the current device; until then the wall clock
   fills the gap with silence, so the call audio keeps flowing (the mic is the apps' clock).

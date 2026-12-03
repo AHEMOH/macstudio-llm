@@ -497,8 +497,10 @@ def echo_state(st, est, now):
 
 
 def mix_chunk(frames, ch, rate, st=None, start=None):
-    """Capture-app chunk → (16 kHz mono s16 bytes, loudness profile or None, 16 kHz stereo
-    s16 bytes or None). Stereo = left: the user's microphone, right: the call audio.
+    """Capture-app chunk → (16 kHz mono mix, loudness profile or None, raw stereo or None,
+    tracks or None), all s16 bytes. Input stereo = left: the user's microphone, right: the
+    call audio. raw = both channels as received (KEEP_STEREO, for tuning); tracks = left:
+    the microphone after the echo gate, right: the call — transcribed separately.
     If the microphone carries the call again (loudspeakers), it is muted while the other side
     speaks (delay and level of the echo measured per chunk); with headphones it stays open."""
     a = array.array("h")
@@ -519,7 +521,7 @@ def mix_chunk(frames, ch, rate, st=None, start=None):
 
     mic, call = to16k(mic), to16k(call)
     if call is None:
-        return mic.tobytes(), None, None
+        return mic.tobytes(), None, None, None
     n = min(len(mic), len(call))
     mic, call = mic[:n], call[:n]
     md, cd = _frames_db(mic), _frames_db(call)
@@ -570,11 +572,13 @@ def mix_chunk(frames, ch, rate, st=None, start=None):
         sa = array.array("h", bytes(4 * n))
         sa[0::2], sa[1::2] = mic, call
         stereo = sa.tobytes()
+    ta = array.array("h", bytes(4 * n))
+    ta[0::2], ta[1::2] = gm, call
     prof = {"mic": pm, "call": pc, "frame": 0.1}
     if echo:
         prof["echo"] = {"lag_ms": echo["lag"] * 10, "gain": echo["gain"], "corr": echo["corr"],
                         "muted": round(target.count(0.0) / len(target), 2)}
-    return out.tobytes(), prof, stereo
+    return out.tobytes(), prof, stereo, ta.tobytes()
 
 
 def load_me(d):
@@ -812,6 +816,10 @@ def add_speech(epoch, name, path, secs, segs, lang, st):
                 os.replace(stp, os.path.join(d, "chunks", name + ".st.wav"))
             else:
                 os.remove(stp)
+        has_tracks = os.path.exists(path + ".tr.wav")   # capture apps: mic and call transcribed apart
+        if has_tracks:
+            os.replace(path + ".tr.wav", os.path.join(d, "chunks", name + ".tr.wav"))
+            sess["tracks"] = True
         prof = read_json(path + ".me.json", None)   # capture apps: mic vs. call loudness per 100 ms
         if prof:
             append_jsonl(os.path.join(d, "me.jsonl"), [dict(prof, off=round(off, 3))])
@@ -820,11 +828,16 @@ def add_speech(epoch, name, path, secs, segs, lang, st):
         tail = max(0.0, secs - max(s["end"] for s in segs))   # trailing silence → block border
         sess["chunks"].append({"file": name, "wall": epoch, "off": round(off, 3), "dur": round(secs, 3),
                                "tail": round(tail, 2)})
+        if has_tracks:
+            sess["chunks"][-1]["tr"] = True
         sess["audio_sec"] = off + secs
         sess["last_speech"] = epoch + secs
         entries = [{"session": sess["id"], "kind": "draft", "c": cidx, "wall": round(epoch + s["start"], 2),
                     "start": round(off + s["start"], 2), "end": round(off + s["end"], 2), "text": s["text"]}
                    for s in segs]
+        for e, s in zip(entries, segs):
+            if s.get("ch"):
+                e["ch"] = s["ch"]
         if not sess["first_words"]:
             sess["first_words"] = first_words(" ".join(e["text"] for e in entries))
         write_entries(sess["id"], entries)
@@ -832,7 +845,7 @@ def add_speech(epoch, name, path, secs, segs, lang, st):
 
 
 def drop_chunk(path):
-    for p in (path, path + ".me.json", path + ".st.wav"):
+    for p in (path, path + ".me.json", path + ".st.wav", path + ".tr.wav"):
         if os.path.exists(p):
             os.remove(p)
 
@@ -845,7 +858,8 @@ def process_chunk(epoch, name, path, st):
         return True
     lang = get_language()
     try:
-        segs = stt(path, lang, timeout=120)
+        trp = path + ".tr.wav"
+        segs = stt_tracks(trp, lang, timeout=120) if os.path.exists(trp) else stt(path, lang, timeout=120)
     except Transient as e:
         S.last_error, S.stt_retry_at = str(e), time.time() + 30
         log("%s — retrying in 30 s" % e)
@@ -876,24 +890,76 @@ def audio_to_wall(meta, t):
     return meta.get("started", 0) + t
 
 
-def stt_entries(meta, audio, off0, block, rev, lang, timeout):
-    """Transcribe audio that starts at audio-second off0 as refined lines (not yet numbered)."""
-    return [{"session": meta["id"], "kind": "refined", "block": block, "rev": rev,
+TRACKS = ("mic", "call")   # left / right of a capture app's tracks (mic after the echo gate | call)
+
+
+def split_tracks(stereo):
+    """Stereo tracks file (wav/flac) → {"mic": path, "call": path}, temporary mono WAVs."""
+    base = re.sub(r"\.(wav|flac)$", "", stereo)
+    paths = {ch: "%s.%s.tmp.wav" % (base, ch) for ch in TRACKS}
+    r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", stereo, "-filter_complex",
+                        "[0:a]channelsplit=channel_layout=stereo[L][R]", "-map", "[L]", "-ar", "16000",
+                        paths["mic"], "-map", "[R]", "-ar", "16000", paths["call"]],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        for q in paths.values():
+            if os.path.exists(q):
+                os.remove(q)
+        raise ValueError("splitting the tracks failed: %s" % r.stderr.strip()[-200:])
+    return paths
+
+
+def stt_tracks(stereo, lang, timeout, only=None):
+    """Transcribe the microphone and the call track of a capture app separately — overlapping
+    speech stays complete and every line knows its side. Segments carry "ch"."""
+    paths = split_tracks(stereo)
+    try:
+        segs = []
+        for ch in TRACKS:
+            if only and ch not in only:
+                continue
+            secs, dbfs = wav_info(paths[ch])
+            if secs < 0.3 or dbfs < MIN_DBFS:
+                continue   # nobody spoke on this side (the gated mic is silence while the call speaks)
+            for sg in stt(paths[ch], lang, timeout):
+                sg["ch"] = ch
+                segs.append(sg)
+        segs.sort(key=lambda sg: sg["start"])
+        return segs
+    finally:
+        for q in paths.values():
+            if os.path.exists(q):
+                os.remove(q)
+
+
+def stt_entries(meta, audio, off0, block, rev, lang, timeout, tracks=False, only=None):
+    """Transcribe audio that starts at audio-second off0 as refined lines (not yet numbered).
+    tracks=True: audio is a capture app's tracks file (mic | call), each side on its own."""
+    segs = stt_tracks(audio, lang, timeout, only) if tracks else stt(audio, lang, timeout)
+    out = []
+    for s in segs:
+        e = {"session": meta["id"], "kind": "refined", "block": block, "rev": rev,
              "wall": round(audio_to_wall(meta, off0 + s["start"]), 2),
              "start": round(off0 + s["start"], 2), "end": round(off0 + s["end"], 2), "text": s["text"],
              "w": [[round(off0 + a, 2), round(off0 + b, 2), t] for a, b, t in s["words"]]}
-            for s in stt(audio, lang, timeout)]
+        if s.get("ch"):
+            e["ch"] = s["ch"]
+        out.append(e)
+    return out
 
 
 def refine_range(meta, first, last):
     """Chunks [first, last) as one block. Raises Transient; [] if the STT refused it."""
     files = [os.path.join(sdir(meta["id"]), "chunks", c["file"]) for c in meta["chunks"][first:last]]
+    tracks = all(c.get("tr") and os.path.exists(f + ".tr.wav") for c, f in zip(meta["chunks"][first:last], files))
+    if tracks:
+        files = [f + ".tr.wav" for f in files]
     tmp = os.path.join(sdir(meta["id"]), "block-%d.wav" % first)
     try:
         if not concat_wav(files, tmp):
             return []
         return stt_entries(meta, tmp, meta["chunks"][first]["off"], [first, last], meta.get("text_rev", 0),
-                           meta.get("language") or DEFAULT_LANG, timeout=300)
+                           meta.get("language") or DEFAULT_LANG, timeout=300, tracks=tracks)
     except ValueError as e:
         log("refine failed, keeping the drafts: %s" % e)
         return []
@@ -949,18 +1015,24 @@ def merged_entries(meta):
                 return k
         return -1
 
-    covered, replaced = set(), set()
+    # a refined block covers the drafts of its chunks — per track (mic / call / mix)
+    covered, replaced, blocks = set(), set(), set()
     for e in entries:
         if e.get("kind") == "refined" and e.get("rev", 0) == rev:
             if e.get("block"):
-                covered.update(range(e["block"][0], e["block"][1]))
+                blocks.add((e["block"][0], e["block"][1]))
+                covered.update((k, e.get("ch")) for k in range(e["block"][0], e["block"][1]))
             replaced.update(e.get("replaces") or [])   # lines re-transcribed on request
+    tracked = any(c.get("tr") for c in chunks)
+    if tracked:   # a refined block where one side was silent still covers that side's drafts
+        for b0, b1 in blocks:
+            covered.update((k, ch) for k in range(b0, b1) for ch in TRACKS)
     out = []
     for e in entries:
         if e.get("kind") == "refined":
             if e.get("rev", 0) == rev and e["i"] not in replaced:
                 out.append(dict(e, draft=False))
-        elif chunk_of(e) not in covered:
+        elif (chunk_of(e), e.get("ch")) not in covered:
             out.append(dict(e, draft=True))
     out.sort(key=lambda e: (e.get("start", 0), e.get("i", 0)))
     return out
@@ -2564,6 +2636,44 @@ def session_segments(meta, include_deleted=False):
             return "Me"
         return spk
 
+    # Calls transcribed per track: the side is known. Call-track lines are never "Me"; mic-track
+    # lines are "Me" — unless the diarization finds a voice there that lives (almost) only on the
+    # microphone track and is not the main one: someone else in the room keeps their own label.
+    tracked = any(e.get("ch") for e in entries)
+    mic_t, call_t = {}, {}
+    if tracked and turns:
+        for e in entries:
+            spk = speaker_for(turns, e["start"], e["end"]) if not e["draft"] and e.get("ch") else None
+            if spk:
+                tgt = mic_t if e["ch"] == "mic" else call_t
+                tgt[spk] = tgt.get(spk, 0.0) + e["end"] - e["start"]
+        if mic_t:
+            me_spk = max(mic_t, key=mic_t.get)
+    call_turns = [t for t in turns if t[2] != me_spk] if tracked else turns
+
+    def label_mic(a, b):
+        spk = speaker_for(turns, a, b) if turns else None
+        if spk and spk != me_spk and mic_t.get(spk, 0.0) >= 5 and mic_t.get(spk, 0.0) > 2 * call_t.get(spk, 0.0):
+            return spk
+        return "Me"
+
+    remote = [k for k in sorted(call_t, key=call_t.get, reverse=True) if k != me_spk]
+
+    def label_call(a, b):
+        # both talking at once: the diarization (on the mix) may give the overlap to "Me" —
+        # the call track is never "Me", so take the nearest other voice, else the main remote one
+        if not call_turns:
+            return None
+        return speaker_for(call_turns, a, b) or speaker_for(call_turns, a, b, near=60.0) or (remote[0] if remote else None)
+
+    def labeler(e):
+        ch = e.get("ch")
+        if ch == "mic":
+            return label_mic
+        if ch == "call":
+            return label_call
+        return label_of if (turns or me) else None
+
     def add(e, start, end, orig, text, tr, topic, lbl):
         key = edit_key(e["i"], start)
         why = dels.get(key) if not e["draft"] else None
@@ -2593,12 +2703,14 @@ def session_segments(meta, include_deleted=False):
             topic = a.get("topic") or None
             if a.get("fixed") and not a.get("rejected"):
                 fixed = a["fixed"]
-        pieces = None if e["draft"] else split_entry(e, label_of if (turns or me) else None, fixed, tr)
+        lf = labeler(e)
+        pieces = None if e["draft"] else split_entry(e, lf, fixed, tr)
         if pieces:
             for p in pieces:
                 add(e, p["start"], p["end"], p["orig"], p["text"], p["tr"], topic, p["label"])
         else:
-            add(e, e["start"], e["end"], e["text"], fixed or e["text"], tr, topic, label_of(e["start"], e["end"]))
+            add(e, e["start"], e["end"], e["text"], fixed or e["text"], tr, topic,
+                lf(e["start"], e["end"]) if lf else None)
     return out
 
 
@@ -2668,15 +2780,16 @@ def write_summary_md(d, meta, summ, notes):
     write_text(os.path.join(d, "summary.md"), "\n".join(md))
 
 
-def clip_wav(sid, start, end, pad=0.5, max_len=180):
-    """WAV bytes of audio-seconds [start, end] (+pad on both sides, at most max_len s)."""
+def clip_wav(sid, start, end, pad=0.5, max_len=180, suffix="", whole="audio.flac"):
+    """WAV bytes of audio-seconds [start, end] (+pad on both sides, at most max_len s).
+    suffix/whole: another file of the same timeline (".tr.wav" / "tracks.flac")."""
     meta = load_meta(sid)
     if not meta:
         return None
     d = sdir(sid)
     start, end = max(0.0, start - pad), end + pad
     end = min(end, start + max_len)
-    files = [(c, os.path.join(d, "chunks", c["file"])) for c in meta.get("chunks") or []
+    files = [(c, os.path.join(d, "chunks", c["file"] + suffix)) for c in meta.get("chunks") or []
              if c.get("file") and c["off"] < end and c["off"] + c["dur"] > start]
     if files and all(os.path.exists(p) for _c, p in files):
         out, w_out = io.BytesIO(), None
@@ -2693,7 +2806,7 @@ def clip_wav(sid, start, end, pad=0.5, max_len=180):
         if w_out is not None:
             w_out.close()
             return out.getvalue()
-    flac = os.path.join(d, "audio.flac")
+    flac = os.path.join(d, whole)
     if os.path.exists(flac):
         r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-ss", "%.2f" % start,
                             "-t", "%.2f" % (end - start), "-i", flac, "-f", "wav", "-"],
@@ -2755,6 +2868,11 @@ def _finalize(sid):
     flac = os.path.join(d, "audio.flac")
     if files and not os.path.exists(flac):
         concat_flac(files, flac, d, sid)
+    # 2a. capture apps: the transcribed tracks (mic after the echo gate | call), for re-transcribing
+    tracks = os.path.join(d, "tracks.flac")
+    tfiles = [p + ".tr.wav" for p in files]
+    if tfiles and not os.path.exists(tracks) and all(os.path.exists(p) for p in tfiles):
+        concat_flac(tfiles, tracks, d, sid)
     # 2b. capture apps: both channels on the same timeline (only if every chunk has its copy)
     stereo = os.path.join(d, "stereo.flac")
     sfiles = [p + ".st.wav" for p in files]
@@ -2764,8 +2882,9 @@ def _finalize(sid):
     if (FINAL_PASS or REFINE_SEC <= 0) and os.path.exists(flac):
         try:
             rev = meta.get("text_rev", 0) + 1
-            ents = stt_entries(meta, flac, 0.0, [0, len(meta.get("chunks", []))], rev, lang,
-                               timeout=max(900, int(meta.get("audio_sec", 0))))
+            src, tr = (tracks, True) if os.path.exists(tracks) else (flac, False)
+            ents = stt_entries(meta, src, 0.0, [0, len(meta.get("chunks", []))], rev, lang,
+                               timeout=max(900, int(meta.get("audio_sec", 0))), tracks=tr)
             with LOCK:
                 write_entries(sid, ents)
             meta["text_rev"] = rev
@@ -2804,8 +2923,10 @@ def retranscribe(sid, lang):
         save_meta(meta)
         try:
             rev = meta.get("text_rev", 0) + 1
-            ents = stt_entries(meta, flac, 0.0, [0, len(meta.get("chunks", []))], rev, lang,
-                               timeout=max(900, int(meta.get("audio_sec", 0))))
+            tracks = os.path.join(d, "tracks.flac")
+            src, tr = (tracks, True) if os.path.exists(tracks) else (flac, False)
+            ents = stt_entries(meta, src, 0.0, [0, len(meta.get("chunks", []))], rev, lang,
+                               timeout=max(900, int(meta.get("audio_sec", 0))), tracks=tr)
             with LOCK:
                 write_entries(sid, ents)
             meta["text_rev"], meta["language"] = rev, lang
@@ -2983,12 +3104,13 @@ def split_meeting(sid, key):
         if r.returncode != 0:
             shutil.rmtree(nd, ignore_errors=True)
             raise ValueError("ffmpeg: " + r.stderr.strip()[-200:])
-        if os.path.exists(os.path.join(d, "stereo.flac")):
-            r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", "%.3f" % t0,
-                                "-i", os.path.join(d, "stereo.flac"), "-c:a", "flac",
-                                os.path.join(nd, "stereo.flac")], capture_output=True, text=True)
-            if r.returncode != 0:
-                log("split %s: stereo copy failed: %s" % (sid, r.stderr.strip()[-200:]))
+        for fn in ("stereo.flac", "tracks.flac"):
+            if os.path.exists(os.path.join(d, fn)):
+                r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", "%.3f" % t0,
+                                    "-i", os.path.join(d, fn), "-c:a", "flac", os.path.join(nd, fn)],
+                                   capture_output=True, text=True)
+                if r.returncode != 0:
+                    log("split %s: %s copy failed: %s" % (sid, fn, r.stderr.strip()[-200:]))
         me = []
         for rec in read_jsonl(os.path.join(d, "me.jsonl")):   # 'Me' loudness profile, shifted
             off, k = rec.get("off", 0.0), 0
@@ -3089,7 +3211,13 @@ def reblock(sid, a, b, lang):
         if not ents:
             return
         start, end = min(e["start"] for e in ents), max(e["end"] for e in ents)
-        data = clip_wav(sid, start, end, pad=0.15, max_len=1800)
+        chs = {e.get("ch") for e in ents}
+        tracks = None not in chs   # lines of a capture-app call: transcribe their side(s) only
+        data = (clip_wav(sid, start, end, pad=0.15, max_len=1800, suffix=".tr.wav", whole="tracks.flac")
+                if tracks else None)
+        if not data:
+            tracks = False
+            data = clip_wav(sid, start, end, pad=0.15, max_len=1800)
         if not data:
             log("reblock %s: no audio for %.1f–%.1f" % (sid, start, end))
             return
@@ -3098,7 +3226,8 @@ def reblock(sid, a, b, lang):
             f.write(data)
         try:
             new = stt_entries(meta, tmp, max(0.0, start - 0.15), None, meta.get("text_rev", 0), lang,
-                              timeout=max(300, int(end - start) * 2))
+                              timeout=max(300, int(end - start) * 2), tracks=tracks,
+                              only=chs if tracks else None)
         finally:
             os.remove(tmp)
         for n in new:
@@ -3205,7 +3334,7 @@ def housekeeping_loop():
                 for m in list_sessions():
                     if m["status"] != "done" or (m["ended"] or m["started"] or 0) >= cutoff:
                         continue
-                    for fn in ("audio.flac", "stereo.flac"):
+                    for fn in ("audio.flac", "stereo.flac", "tracks.flac"):
                         flac = os.path.join(sdir(m["id"]), fn)
                         if os.path.exists(flac):
                             os.remove(flac)
@@ -3537,7 +3666,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": "not a WAV: %s" % e})
         if width != 2 or ch not in (1, 2) or not 8000 <= rate <= 96000:
             return self.send(400, {"error": "need 16-bit PCM, 1 or 2 channels"})
-        mono, prof, stereo = mix_chunk(frames, ch, rate, st, start)
+        mono, prof, stereo, tracks = mix_chunk(frames, ch, rate, st, start)
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(start))
         path = os.path.join(st.spool, stamp + ".wav")
         k = 0
@@ -3547,13 +3676,14 @@ class Handler(BaseHTTPRequestHandler):
             path = os.path.join(st.spool, stamp + ".wav")
         if prof:
             write_json(path + ".me.json", prof)
-        if stereo:
-            with wave.open(path + ".st.part", "wb") as w:
-                w.setnchannels(2)
-                w.setsampwidth(2)
-                w.setframerate(16000)
-                w.writeframes(stereo)
-            os.replace(path + ".st.part", path + ".st.wav")
+        for suffix, data in ((".st.wav", stereo), (".tr.wav", tracks)):
+            if data:
+                with wave.open(path + ".part2", "wb") as w:
+                    w.setnchannels(2)
+                    w.setsampwidth(2)
+                    w.setframerate(16000)
+                    w.writeframes(data)
+                os.replace(path + ".part2", path + suffix)
         tmp = path + ".part"
         with wave.open(tmp, "wb") as w:
             w.setnchannels(1)
