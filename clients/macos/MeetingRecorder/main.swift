@@ -142,10 +142,14 @@ final class RawBuffer {
     private var s: [Float] = []
     private let lock = NSLock()
     var rate: Double = 48000
+    private(set) var lastAppend = Date()   // the microphone's watchdog
+
+    func touch() { lock.lock(); lastAppend = Date(); lock.unlock() }
 
     func append(_ p: UnsafePointer<Float>, frames: Int, channels: Int, interleaved: Bool, stride: Int = 1) {
         lock.lock()
         defer { lock.unlock() }
+        lastAppend = Date()
         if channels <= 1 {
             s.append(contentsOf: UnsafeBufferPointer(start: p, count: frames))
         } else if interleaved {
@@ -157,7 +161,7 @@ final class RawBuffer {
         }
     }
 
-    func appendMono(_ x: [Float]) { lock.lock(); s.append(contentsOf: x); lock.unlock() }
+    func appendMono(_ x: [Float]) { lock.lock(); lastAppend = Date(); s.append(contentsOf: x); lock.unlock() }
 
     func take() -> [Float] {
         lock.lock()
@@ -209,7 +213,7 @@ final class Resampler {
 final class CallRecorder {
     let started = Date()
     private(set) var chunks = 0
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let mic = RawBuffer(), call = RawBuffer()
     private var micRS: Resampler!, callRS: Resampler!
     private var m16: [Float] = [], c16: [Float] = []
@@ -220,10 +224,37 @@ final class CallRecorder {
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggID = AudioObjectID(kAudioObjectUnknown)
     private var procID: AudioDeviceIOProcID?
+    private var stopped = false
+    private var micObserver: NSObjectProtocol?
+    private var outputListener: AudioObjectPropertyListenerBlock?
+    private var lastMicRestart = Date.distantPast
     private(set) var micName = "default microphone"
 
     init() throws {
-        // microphone
+        try startMic()
+        // call audio: tap on everything the Mac plays (Teams' output included)
+        try startTap()
+        // device changes: AVAudioEngine stops itself when the input device changes (AirPods,
+        // headset) — start it again on the new device; the output change rebuilds the tap
+        micObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,
+                                                             object: nil, queue: nil) { [weak self] n in
+            guard let self = self, (n.object as AnyObject?) === self.engine else { return }
+            self.q.async { self.restartMic("audio device changed") }
+        }
+        var addr = address(kAudioHardwarePropertyDefaultOutputDevice)
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.rebuildTap("output device changed") }
+        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, q, block) == noErr {
+            outputListener = block
+        }
+        let t = DispatchSource.makeTimerSource(queue: q)
+        t.schedule(deadline: .now() + 0.2, repeating: 0.2)
+        t.setEventHandler { [weak self] in self?.pump(final: false) }
+        t.resume()
+        timer = t
+        note("recording: mic '\(micName)' \(Int(mic.rate)) Hz, call audio \(Int(call.rate)) Hz")
+    }
+
+    private func startMic() throws {
         let input = engine.inputNode
         let fmt = input.inputFormat(forBus: 0)
         guard fmt.sampleRate > 0 else { throw NSError(domain: "MeetingRecorder", code: 1, userInfo: [NSLocalizedDescriptionKey: "no microphone"]) }
@@ -242,15 +273,37 @@ final class CallRecorder {
             }
         }
         try engine.start()
+        mic.touch()
+        micName = defaultDeviceName(kAudioHardwarePropertyDefaultInputDevice) ?? "default microphone"
+    }
 
-        // call audio: tap on everything the Mac plays (Teams' output included)
-        try startTap()
-        let t = DispatchSource.makeTimerSource(queue: q)
-        t.schedule(deadline: .now() + 0.2, repeating: 0.2)
-        t.setEventHandler { [weak self] in self?.pump(final: false) }
-        t.resume()
-        timer = t
-        note("recording: mic \(Int(fmt.sampleRate)) Hz, call audio \(Int(call.rate)) Hz")
+    /// On q. Flush what the old device delivered, start again on the current default input.
+    private func restartMic(_ why: String) {
+        guard !stopped else { return }
+        lastMicRestart = Date()
+        m16 += micRS.process(mic.take())
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        engine = AVAudioEngine()   // a fresh engine picks up the new default input reliably
+        do {
+            try startMic()
+            note("microphone restarted (\(why)): '\(micName)' \(Int(mic.rate)) Hz")
+        } catch {
+            note("microphone restart failed (\(why)): \(error.localizedDescription) — retrying")
+        }
+    }
+
+    /// On q. Tear the tap down and build it again (after an output device change).
+    private func rebuildTap(_ why: String) {
+        guard !stopped else { return }
+        c16 += callRS.process(call.take())
+        stopTap()
+        do {
+            try startTap()
+            note("call audio tap rebuilt (\(why)), \(Int(call.rate)) Hz")
+        } catch {
+            note("call audio tap rebuild failed (\(why)): \(error.localizedDescription)")
+        }
     }
 
     private func startTap() throws {
@@ -300,9 +353,29 @@ final class CallRecorder {
         guard err == noErr else { throw NSError(domain: "MeetingRecorder", code: Int(err), userInfo: [NSLocalizedDescriptionKey: "tap start failed (\(err))"]) }
     }
 
+    private func stopTap() {
+        if let p = procID { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p) }
+        procID = nil
+        if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID) }
+        aggID = AudioObjectID(kAudioObjectUnknown)
+        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
+        tapID = AudioObjectID(kAudioObjectUnknown)
+    }
+
     private func pump(final: Bool) {
         m16 += micRS.process(mic.take())
         c16 += callRS.process(call.take())
+        if !final && !stopped {
+            // the microphone is the clock; if it delivers nothing (device gone, engine stopped),
+            // the wall clock takes over with silence so the call audio keeps flowing …
+            let silent = Date().timeIntervalSince(mic.lastAppend)
+            if silent > 1.5 {
+                let due = Int64((Date().timeIntervalSince(started) - 0.3) * 16000) - written - Int64(m16.count)
+                if due > 0 { m16 += [Float](repeating: 0, count: Int(due)) }
+            }
+            // … and the microphone is started again
+            if silent > 3, Date().timeIntervalSince(lastMicRestart) > 5 { restartMic("no microphone data") }
+        }
         while m16.count >= 160_000 { cut(160_000) }
         if final && m16.count > 8000 { cut(m16.count) }
     }
@@ -336,15 +409,35 @@ final class CallRecorder {
     }
 
     func stop() {
+        q.sync { stopped = true }
         timer?.cancel()
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        if let p = procID { AudioDeviceStop(aggID, p); AudioDeviceDestroyIOProcID(aggID, p) }
-        if aggID != kAudioObjectUnknown { AudioHardwareDestroyAggregateDevice(aggID) }
-        if tapID != kAudioObjectUnknown { AudioHardwareDestroyProcessTap(tapID) }
-        q.sync { pump(final: true) }
+        if let o = micObserver { NotificationCenter.default.removeObserver(o) }
+        if let b = outputListener {
+            var addr = address(kAudioHardwarePropertyDefaultOutputDevice)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, q, b)
+        }
+        q.sync {
+            engine.inputNode.removeTap(onBus: 0)
+            engine.stop()
+            stopTap()
+            pump(final: true)
+        }
         note("recording stopped after \(chunks) chunks")
     }
+}
+
+/// Name of the current default input/output device (for the log).
+func defaultDeviceName(_ sel: AudioObjectPropertySelector) -> String? {
+    var addr = address(sel)
+    var dev = AudioObjectID(0)
+    var size = UInt32(MemoryLayout<AudioObjectID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &dev) == noErr else { return nil }
+    var naddr = address(kAudioObjectPropertyName)
+    var name: Unmanaged<CFString>?
+    var nsize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    let err = withUnsafeMutablePointer(to: &name) { AudioObjectGetPropertyData(dev, &naddr, 0, nil, &nsize, $0) }
+    guard err == noErr, let n = name else { return nil }
+    return n.takeRetainedValue() as String
 }
 
 // MARK: - upload queue

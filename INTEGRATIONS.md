@@ -464,6 +464,10 @@ mic channel — someone else in the room still gets their own speaker label.
   mic while the other side speaks — half-duplex, like a speakerphone: your own words *during*
   theirs are lost, everything else stays. With headphones no echo is found and the mic stays
   open. `llm-logs meetings` shows "loudspeaker echo … ms late" / "no echo … (headphones?)".
+- **Device switches during a call** (AirPods/headset plugged in or out, default device changed):
+  both apps (1.1.0+) start the microphone again on the current device; until then the wall clock
+  fills the gap with silence, so the call audio keeps flowing (the mic is the apps' clock).
+  The Mac app also rebuilds its system-audio tap when the output device changes.
 - **Call end with a grace period.** Teams opens the microphone already before/while joining, so
   the app may report a call end and a new call seconds later. The end takes effect after 90 s;
   a call that starts within them continues the same meeting. "End meeting" on the page is

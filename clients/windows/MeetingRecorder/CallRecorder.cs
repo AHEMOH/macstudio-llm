@@ -23,11 +23,21 @@ public sealed class CallRecorder : IDisposable
     readonly long _startMs;
     long _written;   // samples (per channel) already written to chunks
     bool _stopped;
+    volatile bool _micFailed;
+    DateTime _lastMicData = DateTime.Now;
 
     public string MicName { get; }
     public string SpeakerName { get; }
+    public string MicId { get; }
+    public string SpeakerId { get; }
+    /// <summary>Started without explicit devices (manual start): follows the default devices.</summary>
+    public bool FollowsDefaults { get; }
     public DateTime Started { get; } = DateTime.Now;
     public int Chunks { get; private set; }
+
+    /// <summary>The microphone stopped (device removed/invalidated) or has delivered nothing
+    /// for 3 s — the caller should start a new recorder on the current devices.</summary>
+    public bool Broken => _micFailed || (DateTime.Now - _lastMicData).TotalSeconds > 3;
 
     public CallRecorder(string? micId, string? speakerId)
     {
@@ -36,13 +46,20 @@ public sealed class CallRecorder : IDisposable
         var spkDev = speakerId != null ? en.GetDevice(speakerId) : en.GetDefaultAudioEndpoint(DataFlow.Render, Role.Communications);
         MicName = micDev.FriendlyName;
         SpeakerName = spkDev.FriendlyName;
+        MicId = micDev.ID;
+        SpeakerId = spkDev.ID;
+        FollowsDefaults = micId == null;
         _mic = new WasapiCapture(micDev, true, 50);
         _loop = new WasapiLoopbackCapture(spkDev);
         _micSrc = new Source(_mic.WaveFormat);
         _loopSrc = new Source(_loop.WaveFormat);
-        _mic.DataAvailable += (_, e) => _micSrc.Add(e.Buffer, e.BytesRecorded);
+        _mic.DataAvailable += (_, e) => { if (e.BytesRecorded > 0) _lastMicData = DateTime.Now; _micSrc.Add(e.Buffer, e.BytesRecorded); };
         _loop.DataAvailable += (_, e) => _loopSrc.Add(e.Buffer, e.BytesRecorded);
-        _mic.RecordingStopped += (_, e) => { if (e.Exception != null) Log.Write("mic stopped: " + e.Exception.Message); };
+        _mic.RecordingStopped += (_, e) =>
+        {
+            if (e.Exception != null) Log.Write("mic stopped: " + e.Exception.Message);
+            if (!_stopped) _micFailed = true;   // not by us: device removed or invalidated
+        };
         _loop.RecordingStopped += (_, e) => { if (e.Exception != null) Log.Write("loopback stopped: " + e.Exception.Message); };
         _startMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         _mic.StartRecording();
@@ -58,6 +75,13 @@ public sealed class CallRecorder : IDisposable
             if (_stopped && !final) return;
             _micSrc.ReadInto(_m);
             _loopSrc.ReadInto(_c);
+            // the microphone is the clock; while it delivers nothing (device gone), the wall
+            // clock takes over with silence so the call audio keeps flowing until the restart
+            if (!final && (DateTime.Now - _lastMicData).TotalSeconds > 1.5)
+            {
+                long due = (long)(((DateTime.Now - Started).TotalSeconds - 0.3) * Rate) - _written - _m.Count;
+                if (due > 0) _m.AddRange(new float[due]);
+            }
             while (_m.Count >= ChunkSamples) Cut(ChunkSamples);
             if (final && _m.Count > Rate / 2) Cut(_m.Count);   // the last bit (>0.5 s)
         }

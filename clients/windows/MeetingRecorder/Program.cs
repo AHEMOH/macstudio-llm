@@ -32,6 +32,7 @@ sealed class TrayApp : ApplicationContext
     CallRecorder? _recorder;
     bool _manualRun;
     DateTime _lastCall = DateTime.MinValue;
+    DateTime _retryAt = DateTime.MinValue;
     string? _callDevKey;
 
     public TrayApp()
@@ -64,6 +65,21 @@ sealed class TrayApp : ApplicationContext
     {
         try
         {
+            if (_recorder != null && _recorder.Broken)   // microphone gone (unplugged, switched off)
+            {
+                var c = _manualRun ? null : _detector.Find();
+                Restart(c?.MicId, c?.SpeakerId, "microphone stopped — restarting on the current devices");
+                _callDevKey = c == null ? null : c.MicId + "|" + c.SpeakerId;
+            }
+            else if (_recorder != null && _recorder.FollowsDefaults && DefaultsChanged(_recorder))
+            {
+                Restart(null, null, "default audio device changed — restarting capture");
+            }
+            if (_manualRun && _recorder == null && DateTime.Now >= _retryAt)   // restart failed: try again
+            {
+                _retryAt = DateTime.Now.AddSeconds(10);
+                Start(null, null, "retrying the recording by hand", quiet: true);
+            }
             if (_manualRun) { Refresh(); return; }
             var call = _cfg.Auto ? _detector.Find() : null;
             if (call != null)
@@ -89,13 +105,34 @@ sealed class TrayApp : ApplicationContext
         Refresh();
     }
 
-    void Start(string? mic, string? speaker, string why)
+    void Restart(string? mic, string? speaker, string why)
+    {
+        Log.Write(why);
+        _recorder?.Dispose();
+        _recorder = null;
+        Start(mic, speaker, why, quiet: true);
+    }
+
+    /// <summary>A recorder on the default devices whose defaults are no longer the default.</summary>
+    static bool DefaultsChanged(CallRecorder r)
+    {
+        try
+        {
+            using var en = new NAudio.CoreAudioApi.MMDeviceEnumerator();
+            var mic = en.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Capture, NAudio.CoreAudioApi.Role.Communications).ID;
+            var spk = en.GetDefaultAudioEndpoint(NAudio.CoreAudioApi.DataFlow.Render, NAudio.CoreAudioApi.Role.Communications).ID;
+            return mic != r.MicId || spk != r.SpeakerId;
+        }
+        catch { return false; }   // no device at all right now — Broken handles a dead mic
+    }
+
+    void Start(string? mic, string? speaker, string why, bool quiet = false)
     {
         try
         {
             _recorder = new CallRecorder(mic, speaker);
             Log.Write("start: " + why);
-            _icon.ShowBalloonTip(2500, "Meeting recorder", $"Recording ({why}) → {_cfg.Server}", ToolTipIcon.Info);
+            if (!quiet) _icon.ShowBalloonTip(2500, "Meeting recorder", $"Recording ({why}) → {_cfg.Server}", ToolTipIcon.Info);
         }
         catch (Exception e)
         {
