@@ -508,6 +508,7 @@ use the menu) to change a live box.
 | `MEETINGS_FINAL_PASS` / `MEETINGS_SPEAKERS` | `0` / `1` | Whole-meeting pass at the end; speaker labels |
 | `MEETINGS_AI` / `MEETINGS_MCP` | `1` / `0` | AI corrections, summary, chat; MCP endpoint for LAN agents (token `MEETINGS_MCP_TOKEN`, generated) |
 | `MEETINGS_AUDIO_RETENTION_DAYS` | `30` | Delete meeting audio after N days (transcripts stay; 0 = keep) |
+| `MEETINGS_KEEP_STEREO` | `1` | Calls: keep mic + call channels separately (`stereo.flac`) to tune the echo gate |
 | `MEETINGS_DATA_DIR` / `MEETINGS_SESSION_USER` | `/Users/Shared/meetings` / `colima-svc` | Data folder; auto-login account that holds the mic permission |
 | `WATCHDOG_PRESSURE_THRESHOLD` | `warn` | `warn` or `critical` |
 | `AUTO_ACCEPT` | `0` | `1` = skip "press Enter" prompts in the TUI |

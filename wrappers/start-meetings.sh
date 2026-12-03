@@ -16,6 +16,7 @@ export MEETINGS_GAP_MIN="${MEETINGS_GAP_MIN:-10}"
 export MEETINGS_REFINE_SEC="${MEETINGS_REFINE_SEC:-60}"
 export MEETINGS_AUDIO_RETENTION_DAYS="${MEETINGS_AUDIO_RETENTION_DAYS:-30}"
 export MEETINGS_FINAL_PASS="${MEETINGS_FINAL_PASS:-0}"
+export MEETINGS_KEEP_STEREO="${MEETINGS_KEEP_STEREO:-1}"
 # AI layer (corrections, translation, summary) through the local gateway — needs the MLX stack.
 if [ "${INSTALL_MLX:-1}" = 1 ]; then export MEETINGS_AI="${MEETINGS_AI:-1}"; else export MEETINGS_AI=0; fi
 export MEETINGS_AI_URL="http://127.0.0.1:${LITELLM_PORT:-11434}/v1/chat/completions"

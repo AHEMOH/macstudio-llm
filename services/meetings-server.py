@@ -95,6 +95,22 @@ PAUSE_SEC = 0.6
 # Re-transcribe the whole meeting in one piece at the end. Off by default: the refined
 # blocks already end in pauses, and a new text would discard corrections/translations.
 FINAL_PASS = os.environ.get("MEETINGS_FINAL_PASS", "0") == "1"
+# Capture apps: also keep both channels (stereo.flac, left = mic, right = call) for tuning the
+# echo gate and re-mixing later. Deleted with the meeting / by the audio retention.
+KEEP_STEREO = os.environ.get("MEETINGS_KEEP_STEREO", "1") == "1"
+# Echo gate for calls played on loudspeakers (the mic hears the call again): measured on a real
+# MacBook Air call — echo ~100 ms late and 2-4 dB LOUDER than the call channel, louder than the
+# user's own voice, so the gate is half-duplex: mic muted while the other side speaks.
+ECHO_FRAME = 160          # 10 ms at 16 kHz
+ECHO_MAX_LAG = 100        # frames searched for the echo delay (1 s; also covers app clock offsets)
+ECHO_ACTIVE_DB = -45.0    # call frames that count as "the other side speaks"
+ECHO_MIN_CORR = 0.5       # mic level must follow the (shifted) call level this well
+ECHO_SPREAD = 3           # +- frames around the delay
+ECHO_HOLD = 20            # frames of reverb after the call audio (200 ms)
+ECHO_MARGIN_DB = 6.0      # mic must exceed the expected echo by this much to stay open
+ECHO_RAMP = 80            # samples (5 ms) gain ramp, no clicks
+ECHO_KEEP_SEC = 60        # a chunk with too little call audio keeps the last estimate this long
+INGEST_END_GRACE = 90     # a call's end waits this long: a new call in between continues the meeting
 # Speaker labels: FluidAudio's offline diarization (VBx, Neural Engine), re-run over the
 # meeting so far after every refine and once more at the end.
 DIARIZE_BIN = os.environ.get("MEETINGS_DIARIZE_BIN", "")
@@ -172,6 +188,10 @@ class Stream:
         self.end_reason = ""
         self.capture_prev = ""    # room: last capture-agent state
         self.last_seen = 0.0      # capture apps: last chunk received
+        self.end_at = None        # capture apps: epoch when a reported call end takes effect
+        self.echo = None          # capture apps: {"lag", "gain", "corr", "at"} of the loudspeaker echo
+        self.call_hist = []       # call dB per 10 ms at the end of the previous chunk
+        self.hist_end = 0.0       # epoch where that previous chunk ended
         self.last_summary_enq = 0.0
         self.summary_mark = 0
 
@@ -413,10 +433,74 @@ def _dbfs(x, step=4):
     return 20 * math.log10(rms / 32768.0) if rms > 0 else -120.0
 
 
-def mix_chunk(frames, ch, rate):
-    """Capture-app chunk → (16 kHz mono s16 bytes, loudness profile or None). Stereo =
-    left: the user's microphone, right: the call audio. Per 100 ms the microphone is ducked
-    while the call audio dominates (the mic then mostly carries the loudspeaker's echo)."""
+def _frames_db(x, F=ECHO_FRAME):
+    return [_dbfs(x[i:i + F], 2) for i in range(0, len(x) - F + 1, F)]
+
+
+def _pearson(xs, ys):
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxy = sxx = syy = 0.0
+    for x, y in zip(xs, ys):
+        dx, dy = x - mx, y - my
+        sxy += dx * dy
+        sxx += dx * dx
+        syy += dy * dy
+    return sxy / math.sqrt(sxx * syy) if sxx > 0 and syy > 0 else 0.0
+
+
+def estimate_echo(md, full, h):
+    """Loudspeaker echo of the call audio in the microphone. md = mic dB per 10 ms of this
+    chunk, full = call dB per 10 ms with h frames of the previous chunk in front.
+    Returns (lag frames, gain dB, correlation) or None if the call was too quiet to tell."""
+    best = None
+    for lag in range(0, ECHO_MAX_LAG + 1):
+        xs, ys = [], []
+        for f in range(len(md)):
+            j = h + f - lag
+            if j >= 0 and full[j] > ECHO_ACTIVE_DB:
+                xs.append(md[f])
+                ys.append(full[j])
+        if len(xs) < 100:
+            continue
+        c = _pearson(xs, ys)
+        if best is None or c > best[2]:
+            best = (lag, sorted(x - y for x, y in zip(xs, ys))[len(xs) // 2], c)
+    return best
+
+
+def echo_state(st, est, now):
+    """Pick the echo path for this chunk and remember it (caller holds LOCK)."""
+    prev = st.echo
+    if est and est[2] >= ECHO_MIN_CORR and est[1] > -30:
+        cur = {"lag": est[0], "gain": round(est[1], 1), "corr": round(est[2], 2), "at": now}
+        if (prev and now - prev["at"] < ECHO_KEEP_SEC and abs(est[0] - prev["lag"]) >= 3
+                and est[2] < prev["corr"] - 0.15):
+            # a clearly weaker estimate that disagrees (both sides talking): keep the known delay,
+            # but let its confidence fade so a real change wins after a chunk or two
+            cur = dict(prev, corr=round(prev["corr"] - 0.1, 2), at=now)
+    elif est is None and prev and now - prev["at"] < ECHO_KEEP_SEC:
+        cur = prev                              # hardly any call audio: keep what we knew
+    elif est and est[2] >= 0.3 and prev and now - prev["at"] < 30:
+        cur = dict(prev)                        # weak (e.g. both talk a lot): trust the recent one
+    else:
+        cur = None
+    if (prev is None) != (cur is None) or (cur and prev and abs(cur["lag"] - prev["lag"]) >= 3):
+        if cur:
+            log("%s: loudspeaker echo %d ms late, %+.1f dB (corr %.2f) — microphone muted while the call speaks"
+                % (st.name, cur["lag"] * 10, cur["gain"], cur["corr"]))
+        else:
+            log("%s: no echo of the call in the microphone (headphones?) — microphone open"
+                % st.name + ("" if est is None else " (corr %.2f)" % est[2]))
+    st.echo = cur
+    return cur
+
+
+def mix_chunk(frames, ch, rate, st=None, start=None):
+    """Capture-app chunk → (16 kHz mono s16 bytes, loudness profile or None, 16 kHz stereo
+    s16 bytes or None). Stereo = left: the user's microphone, right: the call audio.
+    If the microphone carries the call again (loudspeakers), it is muted while the other side
+    speaks (delay and level of the echo measured per chunk); with headphones it stays open."""
     a = array.array("h")
     a.frombytes(frames[: len(frames) - len(frames) % (2 * ch)])
     mic, call = (a[0::2], a[1::2]) if ch == 2 else (a, None)
@@ -435,20 +519,62 @@ def mix_chunk(frames, ch, rate):
 
     mic, call = to16k(mic), to16k(call)
     if call is None:
-        return mic.tobytes(), None
+        return mic.tobytes(), None, None
     n = min(len(mic), len(call))
+    mic, call = mic[:n], call[:n]
+    md, cd = _frames_db(mic), _frames_db(call)
+    now = time.time()
+    with LOCK:
+        cont = st is not None and start is not None and abs(start - st.hist_end) < 1.0
+        hist = list(st.call_hist) if cont else []
+    full, h = hist + cd, len(hist)
+    est = estimate_echo(md, full, h) if md else None
+    echo = None
+    if st is not None:
+        with LOCK:
+            echo = echo_state(st, est, now)
+            st.call_hist = cd[-(ECHO_MAX_LAG + ECHO_HOLD + ECHO_SPREAD):]
+            st.hist_end = (start or now) + n / 16000.0
+    # per 10 ms: 1 = microphone open, 0 = muted (only echo expected there)
+    target = [1.0] * max(1, len(md))
+    if echo:
+        lag, gain = echo["lag"], echo["gain"]
+        for f in range(len(md)):
+            j = h + f - lag
+            lo, hi = max(0, j - ECHO_HOLD), min(len(full), j + ECHO_SPREAD + 1)
+            if hi <= lo:
+                continue
+            e = max(full[lo:hi]) + gain
+            if e > -60 and md[f] < e + ECHO_MARGIN_DB:
+                target[f] = 0.0
     out = array.array("h", bytes(2 * n))
-    pm, pc, F = [], [], 1600
+    gm = array.array("h", bytes(2 * n))
+    cg, step, F = target[0], 1.0 / ECHO_RAMP, ECHO_FRAME
     for f0 in range(0, n, F):
-        m, c = mic[f0:min(f0 + F, n)], call[f0:min(f0 + F, n)]
-        md, cd = _dbfs(m), _dbfs(c)
-        pm.append(round(md, 1))
-        pc.append(round(cd, 1))
-        g = 0.2 if (cd > -50 and cd >= md - 3) else 1.0
-        for i in range(len(m)):
-            v = c[i] + int(m[i] * g)
-            out[f0 + i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
-    return out.tobytes(), {"mic": pm, "call": pc, "frame": 0.1}
+        t = target[min(f0 // F, len(target) - 1)]
+        for i in range(f0, min(f0 + F, n)):
+            if cg < t:
+                cg = min(t, cg + step)
+            elif cg > t:
+                cg = max(t, cg - step)
+            m = int(mic[i] * cg)
+            gm[i] = m
+            v = call[i] + m
+            out[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
+    pm, pc = [], []
+    for f0 in range(0, n, 1600):
+        pm.append(round(_dbfs(gm[f0:f0 + 1600]), 1))
+        pc.append(round(_dbfs(call[f0:f0 + 1600]), 1))
+    stereo = None
+    if KEEP_STEREO:
+        sa = array.array("h", bytes(4 * n))
+        sa[0::2], sa[1::2] = mic, call
+        stereo = sa.tobytes()
+    prof = {"mic": pm, "call": pc, "frame": 0.1}
+    if echo:
+        prof["echo"] = {"lag_ms": echo["lag"] * 10, "gain": echo["gain"], "corr": echo["corr"],
+                        "muted": round(target.count(0.0) / len(target), 2)}
+    return out.tobytes(), prof, stereo
 
 
 def load_me(d):
@@ -680,6 +806,12 @@ def add_speech(epoch, name, path, secs, segs, lang, st):
         d = sdir(sess["id"])
         os.replace(path, os.path.join(d, "chunks", name))
         off = sess["audio_sec"]
+        stp = path + ".st.wav"   # capture apps: both channels, kept for tuning (KEEP_STEREO)
+        if os.path.exists(stp):
+            if KEEP_STEREO:
+                os.replace(stp, os.path.join(d, "chunks", name + ".st.wav"))
+            else:
+                os.remove(stp)
         prof = read_json(path + ".me.json", None)   # capture apps: mic vs. call loudness per 100 ms
         if prof:
             append_jsonl(os.path.join(d, "me.jsonl"), [dict(prof, off=round(off, 3))])
@@ -700,7 +832,7 @@ def add_speech(epoch, name, path, secs, segs, lang, st):
 
 
 def drop_chunk(path):
-    for p in (path, path + ".me.json"):
+    for p in (path, path + ".me.json", path + ".st.wav"):
         if os.path.exists(p):
             os.remove(p)
 
@@ -2573,6 +2705,21 @@ def clip_wav(sid, start, end, pad=0.5, max_len=180):
 
 # --- finishing / re-transcribing ----------------------------------------------------
 
+def concat_flac(files, out, d, sid):
+    lst = os.path.join(d, "concat.txt")
+    with open(lst, "w") as f:
+        for p in files:
+            f.write("file '%s'\n" % p.replace("'", "'\\''"))
+    tmp = out[:-5] + ".tmp.flac"
+    r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
+                        "-i", lst, "-c:a", "flac", tmp], capture_output=True, text=True)
+    if r.returncode == 0:
+        os.replace(tmp, out)
+    else:
+        log("ffmpeg concat failed for %s (%s): %s" % (sid, os.path.basename(out), r.stderr.strip()[-300:]))
+    os.remove(lst)
+
+
 def finalize(sid):
     with FINAL_SEM:
         try:
@@ -2607,18 +2754,12 @@ def _finalize(sid):
              if os.path.exists(os.path.join(cdir, c["file"]))]
     flac = os.path.join(d, "audio.flac")
     if files and not os.path.exists(flac):
-        lst = os.path.join(d, "concat.txt")
-        with open(lst, "w") as f:
-            for p in files:
-                f.write("file '%s'\n" % p.replace("'", "'\\''"))
-        tmp = os.path.join(d, "audio.tmp.flac")
-        r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0",
-                            "-i", lst, "-c:a", "flac", tmp], capture_output=True, text=True)
-        if r.returncode == 0:
-            os.replace(tmp, flac)
-        else:
-            log("ffmpeg concat failed for %s: %s" % (sid, r.stderr.strip()[-300:]))
-        os.remove(lst)
+        concat_flac(files, flac, d, sid)
+    # 2b. capture apps: both channels on the same timeline (only if every chunk has its copy)
+    stereo = os.path.join(d, "stereo.flac")
+    sfiles = [p + ".st.wav" for p in files]
+    if KEEP_STEREO and sfiles and not os.path.exists(stereo) and all(os.path.exists(p) for p in sfiles):
+        concat_flac(sfiles, stereo, d, sid)
     # 3. optional: the whole meeting once more in one piece (always when there are no blocks)
     if (FINAL_PASS or REFINE_SEC <= 0) and os.path.exists(flac):
         try:
@@ -2842,6 +2983,23 @@ def split_meeting(sid, key):
         if r.returncode != 0:
             shutil.rmtree(nd, ignore_errors=True)
             raise ValueError("ffmpeg: " + r.stderr.strip()[-200:])
+        if os.path.exists(os.path.join(d, "stereo.flac")):
+            r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-ss", "%.3f" % t0,
+                                "-i", os.path.join(d, "stereo.flac"), "-c:a", "flac",
+                                os.path.join(nd, "stereo.flac")], capture_output=True, text=True)
+            if r.returncode != 0:
+                log("split %s: stereo copy failed: %s" % (sid, r.stderr.strip()[-200:]))
+        me = []
+        for rec in read_jsonl(os.path.join(d, "me.jsonl")):   # 'Me' loudness profile, shifted
+            off, k = rec.get("off", 0.0), 0
+            if off + len(rec.get("mic") or []) * 0.1 <= t0:
+                continue
+            if off < t0:
+                k = int((t0 - off) / 0.1)
+            me.append(dict(rec, mic=rec["mic"][k:], call=(rec.get("call") or [])[k:],
+                           off=round(max(0.0, off + k * 0.1 - t0), 3)))
+        if me:
+            append_jsonl(os.path.join(nd, "me.jsonl"), me)
         chunks = []
         for c in meta.get("chunks") or []:
             if c["off"] + c["dur"] <= t0:
@@ -3006,6 +3164,9 @@ def worker_tick():
     now = time.time()
     with LOCK:
         for st in streams:
+            if st.end_at is not None and now >= st.end_at:
+                st.end_at = None
+                request_end("call ended", st)
             sess = st.session
             if st.end_cutoff is not None:
                 if not any(ep < st.end_cutoff for ep, _n, _p in spool_chunks(st)):
@@ -3042,10 +3203,13 @@ def housekeeping_loop():
             if RETENTION_DAYS > 0:
                 cutoff = time.time() - RETENTION_DAYS * 86400
                 for m in list_sessions():
-                    flac = os.path.join(sdir(m["id"]), "audio.flac")
-                    if m["status"] == "done" and (m["ended"] or m["started"] or 0) < cutoff and os.path.exists(flac):
-                        os.remove(flac)
-                        log("audio of %s removed (older than %d days)" % (m["id"], RETENTION_DAYS))
+                    if m["status"] != "done" or (m["ended"] or m["started"] or 0) >= cutoff:
+                        continue
+                    for fn in ("audio.flac", "stereo.flac"):
+                        flac = os.path.join(sdir(m["id"]), fn)
+                        if os.path.exists(flac):
+                            os.remove(flac)
+                            log("%s of %s removed (older than %d days)" % (fn, m["id"], RETENTION_DAYS))
             for p in [os.path.join(FAILED, n) for n in (os.listdir(FAILED) if os.path.isdir(FAILED) else [])]:
                 if time.time() - os.path.getmtime(p) > 7 * 86400:
                     os.remove(p)
@@ -3335,10 +3499,12 @@ class Handler(BaseHTTPRequestHandler):
     def ingest(self, end=False):
         """Capture apps (Teams calls on a PC/Mac): POST /api/ingest?source=<name>&start=<epoch ms>
         with a WAV chunk — 16-bit, 2 channels (left = the user's microphone, right = the call
-        audio), any rate. Stored as a mono mix (call audio + microphone, the microphone ducked
-        while the call is loud so a loudspeaker's echo does not double voices) at 16 kHz, plus
-        a loudness profile per 100 ms of both channels for the 'Me' labels.
-        POST /api/ingest/end?source=<name>: the call ended (sent after the last chunk)."""
+        audio), any rate. Stored as a mono mix at 16 kHz (call audio + microphone; when the
+        microphone carries the call again — loudspeakers — it is muted while the other side
+        speaks, see mix_chunk), a loudness profile per 100 ms for the 'Me' labels and, with
+        KEEP_STEREO, both channels (→ stereo.flac).
+        POST /api/ingest/end?source=<name>: the call ended (sent after the last chunk); takes
+        effect after INGEST_END_GRACE unless new chunks arrive."""
         q = parse_qs(urlparse(self.path).query)
         name = (q.get("source") or [""])[0]
         if self.headers.get("X-Requested-With") != "meetings":
@@ -3347,8 +3513,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": "source = letters, digits, _ . - (not 'room')"})
         st = get_stream(name)
         if end:
+            # not at once: Teams opens the microphone before/while joining, so a "call" can end
+            # and start again within seconds — a new chunk within the grace continues the meeting
             st.last_seen = time.time()
-            return self.send(200, {"ending": request_end("call ended", st)})
+            with LOCK:
+                open_ = bool(st.session or spool_chunks(st))
+                if open_:
+                    st.end_at = time.time() + INGEST_END_GRACE
+            return self.send(200, {"ending": open_, "after_sec": INGEST_END_GRACE if open_ else 0})
         try:
             start = float((q.get("start") or ["0"])[0]) / 1000.0
             n = int(self.headers.get("Content-Length") or 0)
@@ -3365,7 +3537,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {"error": "not a WAV: %s" % e})
         if width != 2 or ch not in (1, 2) or not 8000 <= rate <= 96000:
             return self.send(400, {"error": "need 16-bit PCM, 1 or 2 channels"})
-        mono, prof = mix_chunk(frames, ch, rate)
+        mono, prof, stereo = mix_chunk(frames, ch, rate, st, start)
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(start))
         path = os.path.join(st.spool, stamp + ".wav")
         k = 0
@@ -3375,6 +3547,13 @@ class Handler(BaseHTTPRequestHandler):
             path = os.path.join(st.spool, stamp + ".wav")
         if prof:
             write_json(path + ".me.json", prof)
+        if stereo:
+            with wave.open(path + ".st.part", "wb") as w:
+                w.setnchannels(2)
+                w.setsampwidth(2)
+                w.setframerate(16000)
+                w.writeframes(stereo)
+            os.replace(path + ".st.part", path + ".st.wav")
         tmp = path + ".part"
         with wave.open(tmp, "wb") as w:
             w.setnchannels(1)
@@ -3382,6 +3561,8 @@ class Handler(BaseHTTPRequestHandler):
             w.setframerate(16000)
             w.writeframes(mono)
         os.replace(tmp, path)
+        with LOCK:
+            st.end_at = None   # the call goes on (or a new one started within the grace)
         st.last_seen = time.time()
         return self.send(200, {"stored": stamp})
 

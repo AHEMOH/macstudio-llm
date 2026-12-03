@@ -422,6 +422,7 @@ the recording half (`com.local.meetings.capture`) runs in the auto-login session
 | `MEETINGS_TRANSLATE` | _(empty)_ | Language for on-request translation (e.g. `ru`); empty = none |
 | `MEETINGS_SUMMARY_MIN` | `5` | Minutes between live summary updates |
 | `MEETINGS_AUDIO_RETENTION_DAYS` | `30` | Delete meeting audio after N days; transcripts stay (0 = keep) |
+| `MEETINGS_KEEP_STEREO` | `1` | Calls from the capture apps also keep both channels (`stereo.flac`) for tuning the echo gate; set `0` once it is reliable |
 | `MEETINGS_DATA_DIR` | `/Users/Shared/meetings` | `sessions/<date_time>/` = one meeting: `transcript.txt/.srt`, `audio.flac` |
 | `MEETINGS_SESSION_USER` | `colima-svc` | Auto-login account whose session holds the mic permission |
 
@@ -456,6 +457,20 @@ microphone** while Teams is in a call — it starts when Teams opens the microph
 is unreachable). No USB mic needed. Each computer is its own source (its host name), so a
 call and a room meeting can run at the same time. "Me" = the speaker who is loudest on the
 mic channel — someone else in the room still gets their own speaker label.
+
+- **Loudspeakers → echo gate.** If the call plays on loudspeakers, the mic hears the other side
+  again (measured on a MacBook Air: ~100 ms late and *louder* than the call channel). The server
+  measures that echo per 10-s chunk from the two channels (delay up to 1 s, level) and mutes the
+  mic while the other side speaks — half-duplex, like a speakerphone: your own words *during*
+  theirs are lost, everything else stays. With headphones no echo is found and the mic stays
+  open. `llm-logs meetings` shows "loudspeaker echo … ms late" / "no echo … (headphones?)".
+- **Call end with a grace period.** Teams opens the microphone already before/while joining, so
+  the app may report a call end and a new call seconds later. The end takes effect after 90 s;
+  a call that starts within them continues the same meeting. "End meeting" on the page is
+  immediate.
+- **Both channels kept** (`MEETINGS_KEEP_STEREO=1`, for now): `stereo.flac` (left = mic, right
+  = call) next to `audio.flac`, to tune the echo gate and re-mix later. Not downloadable;
+  removed with the meeting and by the audio retention.
 
 The page's **⚙ button** (top right, next to "✦ Ask all" and "⇪ Upload") offers both:
 

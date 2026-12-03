@@ -247,6 +247,7 @@ CONFIG_KEYS=(
   MEETINGS_MCP_TOKEN
   MEETINGS_MCP_REDACT
   MEETINGS_AUDIO_RETENTION_DAYS
+  MEETINGS_KEEP_STEREO
   AUTO_ACCEPT
 )
 # Bash-3.2 safe (macOS ships /bin/bash 3.2): lookup functions instead of
@@ -426,6 +427,7 @@ config_default() {
     MEETINGS_MCP_TOKEN)          echo "" ;;
     MEETINGS_MCP_REDACT)         echo "" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo 30 ;;
+    MEETINGS_KEEP_STEREO)        echo 1 ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
   esac
@@ -587,6 +589,7 @@ config_hint() {
     MEETINGS_SUMMARY_MIN)        echo "Minutes between live summary updates while a meeting runs (default 5); a final one is written at the end" ;;
     MEETINGS_SPEAKERS)           echo "1 = label who speaks (Speaker 1, 2, …) with FluidAudio's offline diarization on the Neural Engine — re-run over the whole meeting after every refine and at the end (measured ~90x real time). Builds the fluidaudiocli once from the FluidAudio version the stt server uses. 0 = no labels (default 1)" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo "Delete a meeting's audio.flac after this many days (default 30; 0 = keep forever). Transcripts are kept" ;;
+    MEETINGS_KEEP_STEREO)        echo "1 = calls from the capture apps also keep both channels separately (stereo.flac in the meeting folder: left = microphone, right = call audio) — to tune the echo suppression and re-mix later. Deleted with the meeting and after MEETINGS_AUDIO_RETENTION_DAYS like audio.flac; not downloadable. Set 0 once the echo handling is reliable (default 1)" ;;
     *)                           echo "" ;;
   esac
 }
