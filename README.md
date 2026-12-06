@@ -13,7 +13,7 @@ Designed for a 32 GB M1 Max but scales unchanged to bigger Apple Silicon — jus
 raise a couple of config keys.
 
 > **Text engine — oMLX.** The always-on backend is **oMLX**
-> (pinned `OMLX_REPO_REF=v0.8.4`), serving **one unified multimodal
+> (pinned `OMLX_REPO_REF=v0.8.5`), serving **one unified multimodal
 > model** that handles **text *and* images in the same chat** plus tool calling —
 > AND, in the SAME process, the BGE embed/rerank pair — with an SSD
 > paged-prefix-cache and continuous batching. The default main is `gemma4-26b-qat`
@@ -31,8 +31,8 @@ raise a couple of config keys.
   model's chat template. For Gemma 4, `setup.sh` overlays Google's canonical
   2026-07-09 chat template (better multi-turn tool calling) into the model-dir
   farm, because the mlx-community repos still ship the older June revision.
-  Version pinned via `OMLX_REPO_REF` (v0.8.4, stable, 2026-11-26 — same speed as
-  v0.8.2 for gemma4 in bf16). On M1/M2, `main` runs its language model in **fp16**
+  Version pinned via `OMLX_REPO_REF` (v0.8.5, stable, 2026-12-04 — same speed as
+  v0.8.4 for gemma4, measured production against production). On M1/M2, `main` runs its language model in **fp16**
   (`OMLX_ACTIVATION_FP16=1`): long-document extraction 23–25% faster, prefill about
   30% faster. A small local patch keeps the vision part in bf16 — without it every
   image request returned nothing.
@@ -363,7 +363,7 @@ sudo bash ~/macstudio-llm/setup.sh --apply      # builds the kernels, restarts o
 After a reboot or a macOS update, Xcode's own `metal` command can report "missing Metal
 Toolchain" although the toolchain is still installed (seen on macOS 27.2). `setup.sh`
 detects this and points the build at the installed toolchain itself — nothing to do by hand.
-| **litellm venv** | `pip install 'litellm[proxy]==1.108.21'` (pinned, upstream's LTS line) in `$VENV_DIR/litellm` | if `INSTALL_MLX=1` |
+| **litellm venv** | `pip install 'litellm[proxy]==1.108.26'` (pinned, upstream's LTS line) in `$VENV_DIR/litellm` | if `INSTALL_MLX=1` |
 | **node_exporter** | `brew install node_exporter` | if `INSTALL_EXPORTERS=1` (off by default) |
 | **mactop + macmon** | `brew install mactop macmon` | if `INSTALL_TUI=1` |
 | **docling-serve venv** | `pip install 'docling[…]' 'docling-serve[ui]'` | if `INSTALL_DOCLING=1` |
@@ -455,7 +455,7 @@ use the menu) to change a live box.
 | `MAIN_BACKEND_PORT` | `18000` | Internal port `oMLX` binds (serves main + embed + rerank) |
 | `LLM_REQUEST_TIMEOUT` | `3600` | Per-request timeout (s) for the text engine **and** LiteLLM; long docs/OCR |
 | `TEXT_ENGINE` | `omlx` | The engine (`oMLX`) — one unified process for main (text+images+tools) + embed + rerank |
-| `OMLX_REPO` / `OMLX_REPO_REF` | `github.com/jundot/omlx` / `v0.8.4` | Git source + pinned tag for the `omlx` venv (alpha-stage, not on PyPI) |
+| `OMLX_REPO` / `OMLX_REPO_REF` | `github.com/jundot/omlx` / `v0.8.5` | Git source + pinned tag for the `omlx` venv (alpha-stage, not on PyPI) |
 | `OMLX_PROJECT_DIR` | `/Users/mac/projects/omlx` | Where the oMLX git checkout lives |
 | `OMLX_MODEL_DIR` | `/Users/mac/.cache/omlx-models` | `--model-dir` symlink farm making every downloaded model discoverable |
 | `OMLX_MEMORY_GUARD_GB` | `30` | Soft RAM ceiling for the one oMLX process (`--memory-guard-gb`) |
