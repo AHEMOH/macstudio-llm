@@ -245,7 +245,7 @@ config_default() {
     LLM_REQUEST_TIMEOUT)         echo 3600 ;;
     TEXT_ENGINE)                 echo omlx ;;
     OMLX_REPO)                   echo https://github.com/jundot/omlx ;;
-    OMLX_REPO_REF)               echo v0.8.4 ;;
+    OMLX_REPO_REF)               echo v0.8.5 ;;
     OMLX_PROJECT_DIR)            echo /Users/mac/projects/omlx ;;
     OMLX_MODEL_DIR)              echo /Users/mac/.cache/omlx-models ;;
     OMLX_MEMORY_GUARD_GB)        echo 30 ;;
@@ -398,7 +398,7 @@ config_hint() {
     LLM_REQUEST_TIMEOUT)         echo "Per-request timeout in seconds for the text engine + LiteLLM (default 3600 = 60 min; long docs/OCR)" ;;
     TEXT_ENGINE)                 echo "Engine serving 'main'/'embed'/'rerank': omlx (UNIFIED text+images+embed+rerank in ONE process, SSD paged-prefix-cache, continuous batching). The only supported engine" ;;
     OMLX_REPO)                   echo "Git URL of oMLX (jundot/omlx), cloned+editable-installed into OMLX_PROJECT_DIR" ;;
-    OMLX_REPO_REF)               echo "Pinned oMLX tag (default v0.8.4, stable 2026-11-26 — MLX 0.32.5 + mlx-vlm 0.8.1, NaN vision features are no longer cached (#5597), vision-cache and KV-cache keys carry the numerics revision; the rest of 0.8.3/0.8.4 is Inkling/Hy4/DeepSeek work. Sandbox on the M1 Max with gemma4-26b-qat, bf16: decode 60/45 tok/s short/17K, prefill 479 tok/s at 17K, extraction 11.8/32.7/68.3 s at 5K/15K/30K — same as v0.8.2. Native kernels must be rebuilt (make kernels, automatic). Before that v0.8.2, stable 2026-11-21 — speed-neutral on the M1 Max against v0.7.3 with gemma4-26b-qat, production against production: decode +2-4%, prefill 0-3% slower, long-document extraction within 3% at unchanged accuracy; a sandbox run without the SSD cache had suggested +5-8% prefill, which production did not confirm. New in the 0.8 line: tool-call parsing fixes, compiled-grammar cache capped at 1 GiB, reasoning_effort none/off = thinking off, five native kernel groups instead of four; a version-1 model_settings.json only logs a warning. The new scheduler default Concurrent Request Priority 'Balanced' changes nothing measurable for gemma4 here: a short request arriving 5 s into a 28K-token prefill still waits about 58 s for its first token, same as on v0.7.3. Before that v0.7.3, stable 2026-10-31 — back to stable-tag discipline after the v0.7.3rc1 RC exception of 2026-10-30 (after the v0.7.3.dev1 DEV-tag exception of 2026-10-24: +6-12% decode/prefill for gemma4 on M1 Max): Metal relaxed context-store timeout on pre-M5 Macs against 0000000e errors in long prefills, memory guard re-reads iogpu.wired_limit_mb, incomplete_tool_call error instead of raw text, per-model activation_fp16_enabled (M1/M2 "Float16 Activations", seeded via OMLX_ACTIVATION_FP16=1); v0.7.3 final adds the stuck-prefill-memory-guard fix and in-place batch KV cache updates) — bump deliberately + --apply, prefer STABLE tags (v0.6.0 made 'omlx serve' a pure multi-model --model-dir server — its serve subcommand DROPPED --model, which our wrapper never passed anyway — and added --memory-guard presets, our explicit --memory-guard-gb still wins; v0.6.3rc2 was the ONE deliberate RC exception 2026-08-21: oQ-quant support + Qwen ANE/CPU prefill groundwork for the planned Ornith-1.5 main switch; v0.6.4 pinned 2026-09-06 returns to stable-tag discipline — Qwen3.8-Flash-Next support + model-loading/continuous-batching fixes, tool_choice patch verified to still apply cleanly; v0.7.0 pinned 2026-10-10 — rebuilt memory guard (--memory-guard-gb unchanged), M1 Max native-decode threadgroup fix, mlx 0.32.2 + custom kernels built at pip install; expect one SSD-prefix-cache cold start per model after a bump)" ;;
+    OMLX_REPO_REF)               echo "Pinned oMLX tag (default v0.8.5, stable 2026-12-04 — Qwen4 support, long-prompt admission and decode-headroom fixes, a slow SSD-cache read no longer freezes running requests, idle models stay wired, transformers 5.25; same mlx/mlx-vlm as v0.8.4; model_settings.json version 3 upstream, our version-1 file only logs a warning. Production against production on the M1 Max with gemma4-26b-qat + fp16: extraction 10.1/25.0/54.2 s vs 9.4/26.3/53.7 s on v0.8.4 at 5K/15K/30K, decode 63.5 vs 62.8 tok/s, 17K prefill 583 vs 557 tok/s, tool calls 18/18 — speed-neutral. Both local patches apply unchanged. Before that v0.8.4, stable 2026-11-26 — MLX 0.32.5 + mlx-vlm 0.8.1, NaN vision features are no longer cached (#5597), vision-cache and KV-cache keys carry the numerics revision; the rest of 0.8.3/0.8.4 is Inkling/Hy4/DeepSeek work. Sandbox on the M1 Max with gemma4-26b-qat, bf16: decode 60/45 tok/s short/17K, prefill 479 tok/s at 17K, extraction 11.8/32.7/68.3 s at 5K/15K/30K — same as v0.8.2. Native kernels must be rebuilt (make kernels, automatic). Before that v0.8.2, stable 2026-11-21 — speed-neutral on the M1 Max against v0.7.3 with gemma4-26b-qat, production against production: decode +2-4%, prefill 0-3% slower, long-document extraction within 3% at unchanged accuracy; a sandbox run without the SSD cache had suggested +5-8% prefill, which production did not confirm. New in the 0.8 line: tool-call parsing fixes, compiled-grammar cache capped at 1 GiB, reasoning_effort none/off = thinking off, five native kernel groups instead of four; a version-1 model_settings.json only logs a warning. The new scheduler default Concurrent Request Priority 'Balanced' changes nothing measurable for gemma4 here: a short request arriving 5 s into a 28K-token prefill still waits about 58 s for its first token, same as on v0.7.3. Before that v0.7.3, stable 2026-10-31 — back to stable-tag discipline after the v0.7.3rc1 RC exception of 2026-10-30 (after the v0.7.3.dev1 DEV-tag exception of 2026-10-24: +6-12% decode/prefill for gemma4 on M1 Max): Metal relaxed context-store timeout on pre-M5 Macs against 0000000e errors in long prefills, memory guard re-reads iogpu.wired_limit_mb, incomplete_tool_call error instead of raw text, per-model activation_fp16_enabled (M1/M2 "Float16 Activations", seeded via OMLX_ACTIVATION_FP16=1); v0.7.3 final adds the stuck-prefill-memory-guard fix and in-place batch KV cache updates) — bump deliberately + --apply, prefer STABLE tags (v0.6.0 made 'omlx serve' a pure multi-model --model-dir server — its serve subcommand DROPPED --model, which our wrapper never passed anyway — and added --memory-guard presets, our explicit --memory-guard-gb still wins; v0.6.3rc2 was the ONE deliberate RC exception 2026-08-21: oQ-quant support + Qwen ANE/CPU prefill groundwork for the planned Ornith-1.5 main switch; v0.6.4 pinned 2026-09-06 returns to stable-tag discipline — Qwen3.8-Flash-Next support + model-loading/continuous-batching fixes, tool_choice patch verified to still apply cleanly; v0.7.0 pinned 2026-10-10 — rebuilt memory guard (--memory-guard-gb unchanged), M1 Max native-decode threadgroup fix, mlx 0.32.2 + custom kernels built at pip install; expect one SSD-prefix-cache cold start per model after a bump)" ;;
     OMLX_PROJECT_DIR)            echo "Where ensure_omlx_project() clones+builds oMLX (git clone + pip install -e, one-time + on ref bump during --apply)" ;;
     OMLX_MODEL_DIR)              echo "--model-dir symlink farm (one <org>--<name> HF-repo entry per downloaded row) that makes every model — main AND embed/rerank — discoverable by the one resident oMLX process under its real HF repo name" ;;
     OMLX_MEMORY_GUARD_GB)        echo "oMLX's soft RAM ceiling (--memory-guard-gb) — matches the project's 30GB wired-memory hard rule. oMLX has no hard --max-kv-size-equivalent flag" ;;
@@ -2027,13 +2027,13 @@ ensure_omlx_project() {
   # $VENV_DIR/omlx (matches litellm/mflux — every wrapper execs
   # "$VENV_DIR/<name>/bin/...", zero special-casing needed).
   #
-  # OMLX_REPO_REF is a PINNED TAG (v0.8.4), not a floating branch: we
+  # OMLX_REPO_REF is a PINNED TAG (v0.8.5), not a floating branch: we
   # `fetch` + explicit `checkout "$ref"` every run — a no-op when already on
   # that tag.
   [ "${INSTALL_MLX:-1}" = 1 ] || return 0
   local dir="${OMLX_PROJECT_DIR:-$TARGET_HOME/projects/omlx}"
   local repo="${OMLX_REPO:-https://github.com/jundot/omlx}"
-  local ref="${OMLX_REPO_REF:-v0.8.4}"
+  local ref="${OMLX_REPO_REF:-v0.8.5}"
   local vdir="${VENV_DIR:-/Users/mac/.macstudio-venvs}/omlx"
   local changed=0
 
@@ -2340,6 +2340,12 @@ ensure_python_venvs() {
   # non-string tool_call_id on /v1/messages — a regression of .19 — plus /audit
   # and Responses-stream billing fixes; .21 stops failed requests being logged
   # as zero-cost spend rows). Second-venv test on :11435: gw.py + gw2.py all pass.
+  # 2026-12-06: 1.108.21 -> 1.108.26 (LTS patches .22-.26: Bedrock/Vertex/Gemini/
+  # Copilot/Anthropic-provider fixes, streamed /v1/messages first byte no longer
+  # delayed, "bearer" scheme case-insensitive; nothing in our openai/infinity
+  # routes). Second-venv test on :11435: gw.py + gw2.py all pass. Check the port
+  # is FREE before such a test (lsof -ti tcp:11435): a forgotten test proxy from
+  # the previous round answered the first run instead of the new version.
   # The proxy daemon loads litellm at start, so a pin bump must restart it —
   # but NOT here: a new LiteLLM can need a config key the file on disk does not
   # carry yet, and restarting now would crash-loop the gateway until
@@ -2348,7 +2354,7 @@ ensure_python_venvs() {
   local _litellm_before=""
   [ -x "$vdir/litellm/bin/pip" ] && _litellm_before=$(/usr/bin/sudo -u "$TARGET_USER" -H \
       "$vdir/litellm/bin/pip" show litellm 2>/dev/null | /usr/bin/awk '/^Version:/{print $2; exit}')
-  _ensure_venv litellm bin:litellm       'litellm[proxy]==1.108.21'
+  _ensure_venv litellm bin:litellm       'litellm[proxy]==1.108.26'
   local _litellm_after=""
   [ -x "$vdir/litellm/bin/pip" ] && _litellm_after=$(/usr/bin/sudo -u "$TARGET_USER" -H \
       "$vdir/litellm/bin/pip" show litellm 2>/dev/null | /usr/bin/awk '/^Version:/{print $2; exit}')
@@ -4100,7 +4106,7 @@ menu_models() {
 menu_updates() {
   load_config
   printf "\n${C_BOLD}── Check for updates (read-only) ──────────────${C_RST}\n"
-  printf "oMLX pin: OMLX_REPO_REF=%s   (engine — frozen unless you bump it)\n\n" "${OMLX_REPO_REF:-v0.8.4}"
+  printf "oMLX pin: OMLX_REPO_REF=%s   (engine — frozen unless you bump it)\n\n" "${OMLX_REPO_REF:-v0.8.5}"
   local odir="${OMLX_PROJECT_DIR:-/Users/mac/projects/omlx}"
   if [ -d "$odir/.git" ]; then
     local installed latest
