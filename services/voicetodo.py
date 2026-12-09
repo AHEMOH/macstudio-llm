@@ -5,7 +5,9 @@ Keeps ONE shared Apple Reminders list (VOICETODO_LIST, default "Дела") sorte
 urgency and effort:
 
 - Spoken/typed commands arrive over a small LAN API (Home Assistant scripts, the
-  living-room listener): add tasks, "what first?", mark done, undo.
+  living-room listener): add tasks, "what first?", mark done, delete (always asked back),
+  bring back, undo. Each place (source) has a conversation of the last 5 minutes, so
+  follow-ups like "нет, лучше в три часа" refer to what was just said or done.
 - Entries made directly in Reminders (Siri on the Watch/iPhone, typing, other family
   members of the shared list) are picked up and assessed afterwards ("post-processing"):
   every open entry the service has not seen yet gets a clean title, a priority, a "⚡"
@@ -44,22 +46,24 @@ QUICK_MIN = int(os.environ.get("VOICETODO_QUICK_MIN") or 15)
 # Calendars read for "what is planned": comma list of names; empty = all except subscribed
 # ones (holiday calendars). "-" = no calendar at all.
 CALENDARS = (os.environ.get("VOICETODO_CALENDARS") or "").strip()
-# Document questions: paperless-ngx full-text search (read only), URL/token from the wrapper.
-PAPERLESS_URL = (os.environ.get("VOICETODO_PAPERLESS_URL") or "").rstrip("/")
-PAPERLESS_TOKEN = os.environ.get("VOICETODO_PAPERLESS_TOKEN") or ""
-# The own document index (com.local.docsearch, INSTALL_DOCSEARCH): searched first; the
-# paperless full-text search stays the fallback when it is off, unreachable or finds nothing.
+# Document questions are answered from the own document index (com.local.docsearch,
+# INSTALL_DOCSEARCH) only; VOICETODO_PAPERLESS=0 switches them off.
+DOCS_ON = os.environ.get("VOICETODO_PAPERLESS", "1") == "1"
 DOCSEARCH = os.environ.get("VOICETODO_DOCSEARCH", "0") == "1"
 DOCSEARCH_URL = "http://127.0.0.1:%s" % (os.environ.get("VOICETODO_DOCSEARCH_PORT") or "8767")
 DOCSEARCH_TOKEN = os.environ.get("VOICETODO_DOCSEARCH_TOKEN") or ""
 DOC_MAX = 6          # documents per answer
-DOC_CHARS = 2500     # characters per document into the prompt (excerpts around the hits)
 SCAN_SEC = 60          # full scan at least this often, besides the bridge's change counter
 UNDO_MIN = 15          # "undo" only reaches entries added within this many minutes
+CONV_SEC = 300         # conversation memory per place: follow-ups within 5 minutes
+CONFIRM_SEC = 120      # a "delete …?" question must be answered within this time
+TRASH_DAYS = 7         # what was deleted or marked done by voice can be brought back this long
 
 STATE_FILE = os.path.join(DATA, "state.json")
 LOCK = threading.Lock()          # guards STATE and create/record sequences
-STATE = {"processed": {}, "recent": []}
+STATE = {"processed": {}, "recent": [], "trash": []}
+CONV = {}                        # source -> {"turns": [...], "pending": {...} | None}
+CMD_LOCK = threading.Lock()      # one command at a time (conversation state, list changes)
 
 # EventKit priorities: 1 = high, 5 = medium, 9 = low, 0 = none
 PRIO = {1: 1, 2: 5, 3: 9}
@@ -83,7 +87,8 @@ def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             s = json.load(f)
-        STATE = {"processed": s.get("processed") or {}, "recent": s.get("recent") or []}
+        STATE = {"processed": s.get("processed") or {}, "recent": s.get("recent") or [],
+                 "trash": s.get("trash") or []}
     except FileNotFoundError:
         pass
     except Exception as e:
@@ -149,17 +154,22 @@ def events(day_from, day_to):
 SYSTEM = """You keep a family's shared to-do list (Apple Reminders). People speak Russian, German or both mixed in one sentence. Speech recognition often writes German words in Cyrillic letters ("рейфенвексель" = "Reifenwechsel", "термин" = "Termin", "штойерэрклерунг" = "Steuererklärung") and sometimes mishears words.
 
 Reply with ONE JSON object only:
-{"intent": "add|update|next|agenda|docs|list|done|undo|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "from": null, "to": null, "queries": [], "question": null}
+{"intent": "add|update|next|agenda|docs|list|done|delete|undo|restore|yes|no|ask|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "delete": [], "restore": [], "from": null, "to": null, "keywords": [], "question": null, "reply": null}
 
 intent:
 - add: the input names one or more things to do, remember or buy. Every separate task is one entry in "tasks".
 - next: asks what to do first / next / what is most important / what to do now or today, without naming another period.
 - agenda: asks what is planned or what is going on for a day or period ("что у нас на выходных", "что на следующей неделе", "какие планы на завтра", "was steht am Wochenende an", "was haben wir nächste Woche"). "from" and "to" = first and last day, "YYYY-MM-DD"; use the Weekend / This week / Next week lines below.
-- docs: a question whose answer is in the family's own papers — invoices, receipts, contracts, insurance, letters, warranties, manuals ("сколько стоил матрас", "когда мы покупали колёса для машины", "wann läuft der Handyvertrag aus", "какой номер договора страховки"). "question" = the question in full words; "queries" = one to three full-text searches for the document archive. The documents are mostly German, some Russian: write German keywords (also when asked in Russian), synonyms joined with OR, no dates. German packs words into compounds ("Luftmatratze", "Winterreifen"), so put * on both sides of a key word ("*matratz*", "*reifen*"); add likely shops or brands ("ikea", "jysk") when obvious.
+- docs: a question whose answer is in the family's own papers — invoices, receipts, contracts, insurance, letters, warranties, manuals ("сколько стоил матрас", "когда мы покупали колёса для машины", "wann läuft der Handyvertrag aus", "какой номер договора страховки"). "question" = the question in full words (with what the conversation says it is about); "keywords" = three to eight search words for the archive. The documents are mostly German: German words also when asked in Russian — the thing itself, synonyms, the generic term, likely shops or brands ("Matratze", "Bett", "Lattenrost", "IKEA"), no dates.
 - list: asks what is on the list or how many tasks there are.
-- update: changes or adds a detail of a task that is ALREADY on the open list (a time, a day, the urgency, the wording, who does it) — "задача … будет в два часа", "перенеси … на завтра", "das mit dem Arzt ist dringend". "update" = [{"n": number of that open task, "title": null, "due": null, "time": null, "urgency": null, "assignee": null}] with only the changed fields filled. A time without a day: due stays null (the task keeps its day). Never use add for a task that is already on the list.
+- update: changes or adds a detail of a task that is ALREADY on the open list (a time, a day, the urgency, the wording, who does it) — "задача … будет в два часа", "перенеси … на завтра", "das mit dem Arzt ist dringend".
+  Also a correction of what the assistant just did ("нет, всё-таки попозже, на три часа" right after a task was added = update that task). "update" = [{"n": number of that open task, "title": null, "due": null, "time": null, "urgency": null, "assignee": null}] with only the changed fields filled. A time without a day: due stays null (the task keeps its day). Never use add for a task that is already on the list.
 - done: says a task is finished. "done" = the numbers of the matching open tasks.
-- undo: asks to cancel or delete what was just added ("отмени", "удали последнее", "rückgängig", "lösch das wieder").
+- delete: asks to delete or remove a task from the list without it being done ("удали напоминание про молоко", "убери хлеб из списка", "lösch den Arzttermin"). "delete" = the numbers of the matching open tasks; the app asks for confirmation itself.
+- undo: asks to take back what the assistant just did ("отмени", "отмени это", "удали последнее", "rückgängig", "das war falsch") without naming a task.
+- restore: asks to bring back a task that was deleted or marked done by mistake ("верни напоминание про молоко", "молоко ещё не куплено", "hol das zurück"). "restore" = numbers of the "Recently deleted or marked done" list.
+- yes / no: the answer to the assistant's open question ("да", "давай", "нет", "не надо", "ja", "nein"), also when it repeats the request ("да, удали его" = yes).
+- ask: the input is about the list, but which task or what is meant stays unclear also with the conversation (e.g. "удали напоминание" and several fit). "reply" = one short question back in the input's language.
 - none: anything else — TV or background talk, unclear fragments, questions that are not about the list. Never invent a task.
 Speech recognition sometimes puts a stray English word in front ("Oh", "The", "So") — ignore it.
 
@@ -187,10 +197,16 @@ Input (open tasks: 1. Купить молоко 2. Забрать посылку
 {"intent": "done", "lang": "ru", "tasks": [], "update": [], "done": [1]}
 Input (open tasks: 1. Купить молоко 2. Забрать посылку (due 2026-03-06)): "посылку забрать в пятницу в три часа, это срочно"
 {"intent": "update", "lang": "ru", "tasks": [], "update": [{"n": 2, "title": null, "due": "2026-03-06", "time": "15:00", "urgency": 1, "assignee": null}], "done": []}
+Input (open tasks: 1. Купить молоко 2. Забрать посылку): "удали напоминание про молоко"
+{"intent": "delete", "lang": "ru", "tasks": [], "done": [], "delete": [1]}
+Input (conversation: the assistant just added "Купить молоко"; open tasks: 1. Купить молоко): "нет, всё-таки попозже, на три часа дня"
+{"intent": "update", "lang": "ru", "tasks": [], "update": [{"n": 1, "title": null, "due": null, "time": "15:00", "urgency": null, "assignee": null}], "done": []}
+Input (recently deleted: 1. Купить молоко): "верни молоко обратно"
+{"intent": "restore", "lang": "ru", "tasks": [], "done": [], "restore": [1]}
 Input: "сколько стоил матрас?"
-{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Сколько стоил матрас?", "queries": ["*matratz*", "*bett* OR lattenrost* OR ikea OR jysk"]}
+{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Сколько стоил матрас?", "keywords": ["Matratze", "Luftmatratze", "Bett", "Lattenrost", "IKEA"]}
 Input: "когда мы покупали колёса для машины и за сколько?"
-{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Когда мы покупали колёса для машины и сколько они стоили?", "queries": ["*reifen* OR kompletträder OR *felge*", "reifenwechsel OR radwechsel OR reifenhotel"]}
+{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Когда мы покупали колёса для машины и сколько они стоили?", "keywords": ["Reifen", "Winterreifen", "Kompletträder", "Felgen", "Reifenwechsel"]}
 Input: "…и тогда он сказал, что всё будет хорошо"
 {"intent": "none", "lang": "ru", "tasks": [], "done": []}"""
 
@@ -264,9 +280,10 @@ def now_line():
                mon, mon + datetime.timedelta(days=6)))
 
 
-def ask(text, items, mode):
+def ask(text, items, mode, context=None):
     """mode 'command' (anything spoken) | 'add' (caller says: this is a task) |
-    'assess' (an entry typed or dictated straight into Reminders)."""
+    'assess' (an entry typed or dictated straight into Reminders). context = lines about
+    the conversation so far (context_lines)."""
     lines = [now_line(), "", "Open tasks:"]
     lines += ["%d. %s%s" % (i + 1, base_title(it["title"]), due_hint(it)) for i, it in enumerate(items)] or ["(none)"]
     if mode == "assess":
@@ -274,6 +291,7 @@ def ask(text, items, mode):
                       "keep its meaning (only clean up wording and spelling)."]
     elif mode == "add":
         lines += ["", "The caller already knows this is something to put on the list: intent is add."]
+    lines += context or []
     lines += ["", "Input: " + text.strip()]
     r = llm("\n".join(lines))
     if not isinstance(r, dict):
@@ -402,6 +420,7 @@ def add_tasks(tasks, source):
             STATE["recent"].append({"id": it["id"], "ts": int(time.time()), "title": task["title"]})
             STATE["recent"] = STATE["recent"][-20:]
             save_state()
+        task["id"] = it["id"]
         created.append(task)
         log("added (%s): %s [urgency %d, %d min%s]" % (source, it["title"], task["urgency"], task["minutes"],
                                                        ", due " + task["due"] if task["due"] else ""))
@@ -791,8 +810,9 @@ def say_list(items, lang):
     return head + " " + say_next(items, lang, 5)
 
 
-def do_command(text, source, mode="command"):
-    r = _do_command(text, source, mode)
+def do_command(text, source, mode="command", forced=None):
+    with CMD_LOCK:
+        r = _do_command(text, source, mode, forced)
     r.setdefault("lang", LAST_LANG[0])
     return r
 
@@ -800,16 +820,55 @@ def do_command(text, source, mode="command"):
 LAST_LANG = ["ru"]
 
 
-def _do_command(text, source, mode):
+def _do_command(text, source, mode, forced):
+    c = conv(source)
     items = sorted_items(open_items())
-    r = ask(text, items, mode)
+    trash = trash_list()
+    pend = c["pending"]
+    yn = yes_no(text) if pend and mode == "command" and not forced else None
+    if forced:
+        r = dict(forced, lang=LAST_LANG[0])
+    elif yn:                       # a plain "да" / "нет" needs no LLM
+        r = {"intent": yn, "lang": pend["lang"]}
+    else:
+        r = ask(text, items, mode, context_lines(c, trash) if mode == "command" else None)
     intent, lang = r.get("intent"), r["lang"]
     LAST_LANG[0] = lang
+    if pend and intent == "delete":
+        ids = [it["id"] for it in (pick(items, n) for n in r.get("delete") or []) if it]
+        if ids and sorted(ids) == sorted(pend["ids"]):
+            intent = r["intent"] = "yes"   # the same delete again ("да, удали его") = confirmed
+    if intent not in ("yes", "no"):
+        c["pending"] = None        # something new: an unanswered question is dropped
+    acts = []
+    out = run_intent(r, text, items, trash, c, lang, source, acts)
+    out["expect_reply"] = bool(c["pending"]) or out.get("intent") == "ask"
+    if intent != "none":
+        c["turns"].append({"ts": time.time(), "user": text, "said": out.get("speech") or "", "acts": acts})
+    return out
+
+
+def pick(items, n):
+    try:
+        i = int(n)
+    except (TypeError, ValueError):
+        return None
+    return items[i - 1] if 1 <= i <= len(items) else None
+
+
+def not_found(intent, lang):
+    return {"intent": intent, "speech": "Не нашла такую задачу." if lang == "ru" else "Diese Aufgabe habe ich nicht gefunden."}
+
+
+def run_intent(r, text, items, trash, c, lang, source, acts):
+    intent = r.get("intent")
+    ru = lang == "ru"
     if intent == "add":
         tasks = add_tasks(r["tasks"], source)
+        acts += [{"op": "added", "id": t["id"], "title": t["title"]} for t in tasks]
         return {"intent": "add", "speech": say_added(tasks, lang), "tasks": tasks}
     if intent == "update":
-        return update_tasks(r["update"], items, lang, source)
+        return update_tasks(r["update"], items, lang, source, acts)
     if intent == "next":
         today = datetime.date.today().isoformat()
         evs = [e for e in (events(today, today) or [])
@@ -820,35 +879,237 @@ def _do_command(text, source, mode):
     if intent == "agenda":
         return say_agenda(r.get("from"), r.get("to"), items, lang)
     if intent == "docs":
-        return answer_from_documents(r.get("question") or text, r.get("queries") or [], lang)
+        kws = r.get("keywords") or r.get("queries") or []
+        return answer_from_documents(r.get("question") or text, kws if isinstance(kws, list) else [], lang)
     if intent == "list":
         return {"intent": "list", "speech": say_list(items, lang), "items": public(items)}
     if intent == "done":
         hit = []
         for n in r.get("done") or []:
-            try:
-                it = items[int(n) - 1]
-            except (ValueError, TypeError, IndexError):
+            it = pick(items, n)
+            if not it or any(a["id"] == it["id"] for a in acts):
                 continue
             bridge("/reminders/update", {"id": it["id"], "completed": True})
+            to_trash(it, "done")
+            acts.append({"op": "marked done", "id": it["id"], "title": base_title(it["title"])})
             hit.append(base_title(it["title"]))
             log("done (%s): %s" % (source, it["title"]))
         if not hit:
-            return {"intent": "done", "speech": "Не нашла такую задачу." if lang == "ru" else "Diese Aufgabe habe ich nicht gefunden."}
+            return not_found("done", lang)
         renumber()
-        return {"intent": "done", "speech": ("Отметила как сделано: " if lang == "ru" else "Erledigt: ") + ", ".join(hit) + "."}
+        return {"intent": "done", "speech": ("Отметила как сделано: " if ru else "Erledigt: ") + ", ".join(hit) + "."}
+    if intent == "delete":
+        sel = []
+        for n in r.get("delete") or []:
+            it = pick(items, n)
+            if it and it not in sel:
+                sel.append(it)
+        return ask_delete(sel, c, lang)
+    if intent == "yes":
+        return confirm(c, lang, source, acts)
+    if intent == "no":
+        if c["pending"]:
+            log("not confirmed: %s" % c["pending"]["question"])
+            c["pending"] = None
+            return {"intent": "no", "speech": "Хорошо, оставляю." if ru else "Gut, es bleibt."}
+        return {"intent": "no", "speech": "Хорошо." if ru else "Gut."}
     if intent == "undo":
-        return do_undo(lang)
+        return undo(c, items, trash, lang, source, acts)
+    if intent == "restore":
+        sel = []
+        for n in r.get("restore") or []:
+            t = pick(trash, n)
+            if t and t not in sel:
+                sel.append(t)
+        return restore(sel, lang, source, acts)
+    if intent == "ask":
+        q = r.get("reply").strip() if isinstance(r.get("reply"), str) else ""
+        return {"intent": "ask", "speech": q or ("Что именно ты имеешь в виду?" if ru else "Was genau meinst du?")}
     return {"intent": "none", "speech": ""}
 
 
-def update_tasks(updates, items, lang, source):
+# --- conversation: follow-ups, confirmations, bring back -------------------------------------
+
+YES = {"да", "ага", "угу", "конечно", "давай", "верно", "точно", "удали", "удаляй", "удалить", "можно",
+       "пожалуйста", "ok", "okay", "ок", "окей", "ja", "jawohl", "genau", "klar", "bitte", "lösch",
+       "löschen", "mach", "yes"}
+NO = {"нет", "не", "неа", "отмена", "отмени", "стоп", "оставь", "оставить", "nein", "nee", "nicht",
+      "stopp", "abbrechen", "lass", "behalten", "no"}
+FILLER = {"надо", "это", "ну", "так", "его", "её", "ее", "их", "всё", "все", "das", "es", "so", "nun",
+          "doch", "sie", "ihn", "alles"}
+
+
+def yes_no(text):
+    """A plain yes or no (to the open question) without the LLM; None = anything else."""
+    words = re.findall(r"\w+", (text or "").lower())
+    if not words or len(words) > 5 or any(w not in YES | NO | FILLER for w in words):
+        return None
+    if any(w in NO for w in words):
+        return "no"
+    return "yes" if any(w in YES for w in words) else None
+
+
+def conv(source):
+    """The conversation of one place (living room, Home Assistant): turns of the last
+    CONV_SEC and an open question (pending) of at most CONFIRM_SEC."""
+    now = time.time()
+    c = CONV.setdefault(source, {"turns": [], "pending": None})
+    c["turns"] = [t for t in c["turns"] if now - t["ts"] < CONV_SEC][-10:]
+    if c["pending"] and now - c["pending"]["ts"] > CONFIRM_SEC:
+        c["pending"] = None
+    return c
+
+
+def trash_list():
+    """Deleted / marked done by voice within TRASH_DAYS, most recent first (= prompt numbering)."""
+    cutoff = time.time() - TRASH_DAYS * 86400
+    with LOCK:
+        return [t for t in reversed(STATE["trash"]) if t["ts"] > cutoff][:10]
+
+
+def to_trash(it, op):
+    entry = {"id": it["id"], "title": it.get("title") or "", "notes": it.get("notes") or "",
+             "priority": it.get("priority") or 0, "due": it.get("due") or None, "op": op, "ts": int(time.time())}
+    with LOCK:
+        STATE["trash"] = [t for t in STATE["trash"] if t["id"] != it["id"]][-29:] + [entry]
+        save_state()
+
+
+def context_lines(c, trash):
+    out = []
+    if c["turns"]:
+        out += ["", "Conversation of the last minutes, oldest first. Use it to resolve references (\"это\", "
+                "\"нет, лучше в три\", \"да\", \"das\"); the new input may also be about something else entirely:"]
+        for t in c["turns"]:
+            hm = time.strftime("%H:%M", time.localtime(t["ts"]))
+            did = "; ".join("%s: %s" % (a["op"], a["title"]) for a in t["acts"])
+            out.append("[%s] Person: %s" % (hm, t["user"]))
+            out.append("[%s] Assistant: %s%s" % (hm, t["said"] or "(no answer)", " [%s]" % did if did else ""))
+    if c["pending"]:
+        out += ["", "The assistant's question is still open: \"%s\" — an answer to it is intent yes or no."
+                % c["pending"]["question"]]
+    if trash:
+        out += ["", "Recently deleted or marked done (bring back with intent restore, by number):"]
+        for i, t in enumerate(trash):
+            out.append("%d. %s (%s %s)" % (i + 1, base_title(t["title"]),
+                                           "deleted" if t["op"] == "deleted" else "marked done",
+                                           time.strftime("%d.%m. %H:%M", time.localtime(t["ts"]))))
+    return out
+
+
+def ask_delete(sel, c, lang):
+    """Deleting is always asked back first; the answer comes as the next command."""
+    if not sel:
+        return not_found("delete", lang)
+    titles = [base_title(it["title"]) for it in sel]
+    if lang == "de":
+        q = ("„%s“ löschen?" % titles[0]) if len(titles) == 1 else "%s löschen: %s?" % (
+            count_words(len(titles), "de", None, ("Aufgabe", "Aufgaben")), ", ".join(titles))
+    else:
+        q = ("Удалить «%s»?" % titles[0]) if len(titles) == 1 else "Удалить %s: %s?" % (
+            count_words(len(titles), "ru", ("задачу", "задачи", "задач"), None, acc=True), ", ".join(titles))
+    c["pending"] = {"op": "delete", "ids": [it["id"] for it in sel], "question": q, "lang": lang, "ts": time.time()}
+    log("asking: %s" % q)
+    return {"intent": "delete", "speech": q}
+
+
+def confirm(c, lang, source, acts):
+    p, c["pending"] = c["pending"], None
+    ru = lang == "ru"
+    if not p:
+        return {"intent": "yes", "speech": "Сейчас нечего подтверждать." if ru else "Es gibt gerade nichts zu bestätigen."}
+    current = {it["id"]: it for it in open_items()}
+    gone = []
+    for i in p["ids"]:
+        it = current.get(i)
+        if not it:
+            continue
+        bridge("/reminders/delete", {"id": i})
+        to_trash(it, "deleted")
+        with LOCK:
+            STATE["recent"] = [x for x in STATE["recent"] if x["id"] != i]
+            save_state()
+        acts.append({"op": "deleted", "id": i, "title": base_title(it["title"])})
+        gone.append(base_title(it["title"]))
+        log("deleted (%s): %s" % (source, it["title"]))
+    if not gone:
+        return {"intent": "yes", "speech": "Этой задачи уже нет в списке." if ru else "Die Aufgabe steht nicht mehr auf der Liste."}
+    renumber()
+    return {"intent": "yes", "speech": ("Удалила: " if ru else "Gelöscht: ") + ", ".join(gone) + "."}
+
+
+def restore(sel, lang, source, acts):
+    """Bring back what was deleted (created anew with title, notes, priority, due) or
+    marked done (opened again)."""
+    ru = lang == "ru"
+    back = []
+    for t in sel:
+        it = None
+        if t["op"] == "done":
+            try:
+                it = bridge("/reminders/update", {"id": t["id"], "completed": False})
+            except RuntimeError:
+                it = None              # deleted meanwhile: create it again
+        if it is None:
+            body = {"list": LIST, "title": t["title"], "notes": t.get("notes") or "", "priority": t.get("priority") or 0}
+            if t.get("due"):
+                body["due"] = t["due"]
+            it = bridge("/reminders/create", body)
+        with LOCK:
+            mark_processed(it["id"], it["title"], "restored via " + source)
+            STATE["trash"] = [x for x in STATE["trash"] if not (x["id"] == t["id"] and x["ts"] == t["ts"])]
+            save_state()
+        acts.append({"op": "restored", "id": it["id"], "title": base_title(t["title"])})
+        back.append(base_title(t["title"]))
+        log("restored (%s): %s" % (source, t["title"]))
+    if not back:
+        return {"intent": "restore", "speech": "Не нашла, что вернуть." if ru else "Ich habe nichts zum Zurückholen gefunden."}
+    renumber()
+    return {"intent": "restore", "speech": ("Вернула: " if ru else "Wieder da: ") + ", ".join(back) + "."}
+
+
+def undo(c, items, trash, lang, source, acts):
+    """Take back the last thing done in this conversation: added → asked back, then deleted;
+    deleted / marked done → brought back; changed → old values."""
+    ru = lang == "ru"
+    nothing = {"intent": "undo", "speech": "Нечего отменять." if ru else "Es gibt nichts rückgängig zu machen."}
+    last = next((t for t in reversed(c["turns"]) if t["acts"]), None)
+    by_id = {it["id"]: it for it in items}
+    if last is None:
+        # no conversation: what was added last (within UNDO_MIN), e.g. through Home Assistant
+        with LOCK:
+            recent = [x for x in STATE["recent"] if time.time() - x["ts"] < UNDO_MIN * 60]
+        sel = [by_id[x["id"]] for x in recent[-1:] if x["id"] in by_id]
+        return ask_delete(sel, c, lang) if sel else nothing
+    parts = []
+    gone = {a["id"] for a in last["acts"] if a["op"] in ("deleted", "marked done")}
+    if gone:
+        parts.append(restore([t for t in trash if t["id"] in gone], lang, source, acts)["speech"])
+    reverted = []
+    for a in last["acts"]:
+        if a["op"] == "updated" and a["id"] in by_id:
+            b = a["before"]
+            bridge("/reminders/update", {"id": a["id"], "title": b["title"], "notes": b["notes"],
+                                         "priority": b["priority"], "due": b["due"]})
+            acts.append({"op": "updated back", "id": a["id"], "title": base_title(b["title"])})
+            reverted.append(base_title(b["title"]))
+            log("undo (%s): %s back to %s" % (source, a["title"], b))
+    if reverted:
+        parts.append(("Вернула как было: " if ru else "Wieder wie vorher: ") + ", ".join(reverted) + ".")
+    sel = [by_id[a["id"]] for a in last["acts"] if a["op"] in ("added", "restored") and a["id"] in by_id]
+    if sel:
+        parts.append(ask_delete(sel, c, lang)["speech"])
+    if not parts:
+        return nothing
+    return {"intent": "undo", "speech": " ".join(parts)}
+
+
+def update_tasks(updates, items, lang, source, acts=None):
     """Change existing entries: day/time (moves the alert), urgency, wording, assignee."""
     said = []
     for u in updates:
-        try:
-            it = items[int(u.get("n")) - 1]
-        except (ValueError, TypeError, IndexError):
+        it = pick(items, u.get("n"))
+        if not it:
             continue
         old = it.get("title") or ""
         m = re.search(r"\s+→\s+([^→]+)$", old)
@@ -887,6 +1148,10 @@ def update_tasks(updates, items, lang, source):
             bridge("/reminders/update", body)
             mark_processed(it["id"], body.get("title", old), "updated via " + source)
         log("updated (%s): %s %s" % (source, old, {k: v for k, v in body.items() if k != "id"}))
+        if acts is not None:
+            acts.append({"op": "updated", "id": it["id"], "title": title,
+                         "before": {"title": old, "notes": it.get("notes") or "", "priority": it.get("priority") or 0,
+                                    "due": it.get("due") or None}})
         parts = [title + "."]
         if "due" in body:
             parts.append(cap1(when_words(body["due"]["date"], body["due"].get("time"), lang)) + ".")
@@ -915,96 +1180,15 @@ Write EVERY number, amount, date, unit and abbreviation out in full words with c
 No digits, no symbols, no lists.
 Name the shop or sender and the date when it helps. If several documents fit, answer from the most likely one and say briefly that there are more. If the documents answer only part of it (an offer or a credit note instead of an invoice, a price without a date), still give what they say and name the kind of document ("по предложению автосервиса … стоили бы …"). Ignore documents that only match a word by accident (general terms and conditions, manuals) unless they are the answer. If nothing answers the question: found false and say in one sentence that you did not find it in the documents."""
 
-_names = {"ts": 0.0, "correspondents": {}, "document_types": {}}
-
-
-def paperless(path, timeout=30):
-    req = Request(PAPERLESS_URL + path, headers={"Authorization": "Token " + PAPERLESS_TOKEN,
-                                                 "Accept": "application/json; version=9"})
-    try:
-        with urlopen(req, timeout=timeout) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except HTTPError as e:
-        raise RuntimeError("paperless %s: HTTP %s" % (path.split("?")[0], e.code))
-    except (URLError, socket.timeout, ConnectionError) as e:
-        raise Transient("paperless not reachable (%s)" % getattr(e, "reason", e))
-
-
-def paperless_names():
-    """id → name of correspondents and document types, cached for an hour."""
-    if time.time() - _names["ts"] > 3600:
-        for kind in ("correspondents", "document_types"):
-            d = paperless("/api/%s/?page_size=100000&fields=id,name" % kind)
-            _names[kind] = {x["id"]: x["name"] for x in d.get("results") or []}
-        _names["ts"] = time.time()
-    return _names
-
-
-def query_terms(queries):
-    """Plain search words (lower case, without operators; a trailing * = prefix)."""
-    out = []
-    for q in queries:
-        for w in re.findall(r"[\w*]+", q.lower()):
-            if w in ("or", "and", "not") or len(w.strip("*")) < 3:
-                continue
-            out.append(w)
-    return out
-
-
-def excerpt(content, terms, limit=DOC_CHARS):
-    """The document's head plus windows around the search hits — whole when short."""
-    content = re.sub(r"[ \t]+", " ", content or "")
-    if len(content) <= limit:
-        return content
-    low = content.lower()
-    spans = [(0, 600)]
-    for w in terms:
-        pat = re.escape(w.rstrip("*")) + (r"\w*" if w.endswith("*") else r"\b")
-        for m in list(re.finditer(r"\b" + pat, low))[:6]:
-            spans.append((max(0, m.start() - 450), m.end() + 450))
-    spans.sort()
-    merged = []
-    for a, b in spans:
-        if merged and a <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-        else:
-            merged.append((a, b))
-    out, used = [], 0
-    for a, b in merged:
-        piece = content[a:b]
-        if used + len(piece) > limit:
-            piece = piece[:max(0, limit - used)]
-        if piece:
-            out.append(piece)
-            used += len(piece)
-        if used >= limit:
-            break
-    return " … ".join(out)
-
-
-def search_documents(queries):
-    found = {}
-    for q in queries[:3]:
-        q = (q or "").strip()
-        if not q:
-            continue
-        d = paperless("/api/documents/?" + urlencode({"query": q, "page_size": DOC_MAX,
-                                                       "fields": "id,title,created,correspondent,document_type,content"}))
-        for x in d.get("results") or []:
-            score = (x.get("__search_hit__") or {}).get("score") or 0
-            if x["id"] not in found or score > found[x["id"]][0]:
-                found[x["id"]] = (score, x)
-    return [x for _s, x in sorted(found.values(), key=lambda v: -v[0])][:DOC_MAX]
-
-
-def index_documents(question, queries):
+def index_documents(question, keywords):
     """The own document index (docsearch: meaning + keywords, reranked). Returns
     [{id, title, url, block}], or None when the index is not reachable."""
     kws = []
-    for w in query_terms(queries):
-        w = w.strip("*")
-        if len(w) >= 3 and w not in kws:
-            kws.append(w)
+    for k in keywords:
+        for w in re.split(r"\s+OR\s+|,", str(k)):
+            w = " ".join(re.sub(r"[*()\"]", " ", w).split())
+            if len(w) >= 3 and w.lower() not in ("and", "not") and w not in kws:
+                kws.append(w)
     body = json.dumps({"query": question, "keywords": kws[:12], "limit": DOC_MAX}).encode("utf-8")
     req = Request(DOCSEARCH_URL + "/api/search", data=body, headers={
         "Content-Type": "application/json", "Authorization": "Bearer " + DOCSEARCH_TOKEN})
@@ -1012,7 +1196,7 @@ def index_documents(question, queries):
         with urlopen(req, timeout=30) as r:
             d = json.loads(r.read().decode("utf-8"))
     except (URLError, socket.timeout, ConnectionError, ValueError) as e:
-        log("docs: own index unavailable (%s), using the paperless full-text search" % getattr(e, "reason", e))
+        log("docs: document index unavailable (%s)" % getattr(e, "reason", e))
         return None
     out = []
     for h in d.get("hits") or []:
@@ -1028,61 +1212,28 @@ def index_documents(question, queries):
     return out
 
 
-def fulltext_documents(queries):
-    """paperless' own full-text search (the fallback): [{id, title, url, block}]."""
-    found = search_documents(queries)
-    log("docs: full text %r -> %s" % (queries, [d["id"] for d in found]))
-    if not found:
-        return []
-    names, terms = paperless_names(), query_terms(queries)
-    return [{"id": d["id"], "title": d.get("title") or "", "url": "%s/documents/%d/details" % (PAPERLESS_URL, d["id"]),
-             "block": "[Document %d] %s\nDate: %s | From: %s | Type: %s\n%s" % (
-                 d["id"], d.get("title") or "", (d.get("created") or "")[:10],
-                 names["correspondents"].get(d.get("correspondent"), "-"),
-                 names["document_types"].get(d.get("document_type"), "-"),
-                 excerpt(d.get("content"), terms))}
-            for d in found]
-
-
-def answer_from_documents(question, queries, lang):
-    if not (PAPERLESS_URL and PAPERLESS_TOKEN):
-        return {"intent": "docs", "lang": lang, "speech": "Документы мне не доступны." if lang == "ru"
-                else "Auf die Dokumente habe ich keinen Zugriff."}
-    queries = [q for q in queries if isinstance(q, str) and q.strip()] or [question]
-    docs = index_documents(question, queries) if (DOCSEARCH and DOCSEARCH_TOKEN) else None
-    if not docs:   # index off, unreachable or without a hit
-        docs = fulltext_documents(queries)
+def answer_from_documents(question, keywords, lang):
+    ru = lang == "ru"
+    if not (DOCS_ON and DOCSEARCH and DOCSEARCH_TOKEN):
+        return {"intent": "docs", "lang": lang, "speech": "Поиск по документам не включён." if ru
+                else "Die Dokumentsuche ist nicht eingeschaltet."}
+    docs = index_documents(question, keywords)
+    if docs is None:
+        return {"intent": "docs", "lang": lang, "speech": "Поиск по документам сейчас недоступен." if ru
+                else "Die Dokumentsuche ist gerade nicht erreichbar."}
     if not docs:
         return {"intent": "docs", "lang": lang, "docs": [],
-                "speech": "В документах ничего не нашла." if lang == "ru" else "In den Dokumenten habe ich nichts gefunden."}
+                "speech": "В документах ничего не нашла." if ru else "In den Dokumenten habe ich nichts gefunden."}
     user = "%s\nLanguage: %s\nQuestion: %s\n\n%s" % (now_line().split("\n")[0], lang, question,
                                                     "\n\n".join(d["block"] for d in docs))
     r = llm(user, max_tokens=400, system=DOCS_SYSTEM)
     answer = (r.get("answer") or "").strip() if isinstance(r, dict) else ""
     if not answer:
-        answer = "В документах ничего не нашла." if lang == "ru" else "In den Dokumenten habe ich nichts gefunden."
+        answer = "В документах ничего не нашла." if ru else "In den Dokumenten habe ich nichts gefunden."
     used = [i for i in (r.get("docs") or []) if isinstance(i, int)] if isinstance(r, dict) else []
     log("docs answer (%s): %s" % (used, answer[:200]))
     return {"intent": "docs", "lang": lang, "speech": answer,
             "docs": [{"id": d["id"], "title": d["title"], "url": d["url"]} for d in docs if not used or d["id"] in used]}
-
-
-def do_undo(lang="ru"):
-    with LOCK:
-        recent = [r for r in STATE["recent"] if time.time() - r["ts"] < UNDO_MIN * 60]
-        last = recent[-1] if recent else None
-        if last:
-            STATE["recent"].remove(last)
-            save_state()
-    if not last:
-        return {"intent": "undo", "lang": lang, "speech": "Нечего отменять." if lang == "ru" else "Es gibt nichts rückgängig zu machen."}
-    try:
-        bridge("/reminders/delete", {"id": last["id"]})
-    except RuntimeError as e:
-        log("undo: %s" % e)
-    log("undo: removed %r" % last["title"])
-    renumber()
-    return {"intent": "undo", "lang": lang, "speech": ("Удалила: " if lang == "ru" else "Gelöscht: ") + base_title(last["title"]) + "."}
 
 
 def public(items):
@@ -1153,7 +1304,7 @@ class Handler(BaseHTTPRequestHandler):
             mode = {"/api/command": "command", "/api/add": "add", "/api/done": "command"}[path]
             return self.run(lambda: do_command(text, source, mode))
         if path == "/api/undo":
-            return self.run(do_undo)
+            return self.run(lambda: do_command(text or "undo", source, "command", forced={"intent": "undo"}))
         if path == "/api/scan":
             return self.run(lambda: (scan(), {"ok": True})[1])
         if path == "/api/calibrate-tv":

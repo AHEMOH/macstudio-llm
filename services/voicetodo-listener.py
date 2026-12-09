@@ -4,7 +4,9 @@ com.local.voicetodo.bridge, auto-login session — that app holds the microphone
 
 USB mic (ReSpeaker 4 Mic Array) → wake word (microWakeWord, CPU) → checks → beep →
 record until the pause (microVAD) → stt (Parakeet, :VOICESTT_PUBLIC_PORT) →
-com.local.voicetodo /api/command → spoken answer (say) on the Mac's own speakers.
+com.local.voicetodo /api/command → spoken answer (say) on the Mac's own speakers. When the
+answer is a question ("Удалить …?", expect_reply), the reply is recorded right away — no
+wake word needed (up to MAX_FOLLOW questions in a row).
 
 Nothing is stored: audio lives in memory only, one utterance at a time.
 
@@ -14,7 +16,7 @@ The TV is the enemy (the array cannot cancel sound that does not go through it):
      a wake word from that direction ± VOICETODO_TV_SECTOR degrees is ignored;
   2. the wake word must be followed by real speech (VAD), else nothing happens;
   3. the LLM answers intent "none" for chatter → nothing is added, nothing is said;
-  4. "отмени" removes what was just added;
+  4. deleting is always asked back first; "отмени" / "верни" take back what was done;
   5. while a capture app records a call (meeting recorder), wake words are ignored.
 
 Runs in its own venv (pymicro-wakeword, pymicro-vad, pyusb) — not a launchd daemon.
@@ -72,6 +74,8 @@ CHUNK = 320                 # 10 ms of 16 kHz 16-bit mono
 WAIT_SPEECH_SEC = 4.0       # after the beep: give up when nobody speaks
 END_SILENCE_SEC = 0.9       # this much silence after speech ends the command
 MAX_COMMAND_SEC = 12.0
+FOLLOW_WAIT_SEC = 7.0       # after a question of the assistant: wait this long for the reply
+MAX_FOLLOW = 3              # questions in a row answered without the wake word
 VAD_ON = 0.5
 
 
@@ -424,7 +428,7 @@ def new_wakeword():
     return mww, MicroWakeWordFeatures()
 
 
-def record(mic):
+def record(mic, wait=WAIT_SPEECH_SEC):
     """After the beep: wait for speech, then record until the pause. → PCM bytes or None."""
     vad = MicroVad()
     pcm, started, silence, t0 = bytearray(), False, 0.0, time.time()
@@ -439,7 +443,7 @@ def record(mic):
         elif p >= 0 and started:
             silence += 0.01
         el = time.time() - t0
-        if not started and el > WAIT_SPEECH_SEC:
+        if not started and el > wait:
             return None
         if started and silence >= END_SILENCE_SEC:
             return bytes(pcm)
@@ -448,7 +452,8 @@ def record(mic):
 
 
 def handle(mic, arr, doa):
-    """One wake word → one command. Returns after the answer was spoken."""
+    """One wake word → one command, plus the replies to the assistant's questions ("Удалить
+    …?") without the wake word. Returns after the last answer was spoken."""
     angles = doa.recent(1.5)
     here = circ_mean(angles)
     tv = tv_angle()
@@ -460,12 +465,23 @@ def handle(mic, arr, doa):
         return
     log("wake word (direction %s)" % ("%d°" % here if here is not None else "?"))
     docsearch_busy()
-    arr.mono(Array.RECORDING)
-    beep()
-    pcm = record(mic)
-    if not pcm:
-        log("no command followed")
-        return
+    for turn in range(MAX_FOLLOW + 1):
+        if turn:
+            mic.drain()                     # the spoken question itself is not the reply
+            log("question asked: listening for the reply without the wake word")
+        arr.mono(Array.RECORDING)
+        beep()
+        pcm = record(mic, FOLLOW_WAIT_SEC if turn else WAIT_SPEECH_SEC)
+        if not pcm:
+            log("no reply" if turn else "no command followed")
+            return
+        r = command(pcm, arr)
+        if not (r and r.get("expect_reply")):
+            return
+
+
+def command(pcm, arr):
+    """Recorded speech → transcript → voicetodo service → spoken answer. → the reply or None."""
     beep(BEEP_END)                      # "got it" — the thinking pause is no longer silent
     arr.led(Array.LED_THINK)
     try:
@@ -473,10 +489,10 @@ def handle(mic, arr, doa):
     except Exception as e:
         log("stt failed: %s" % e)
         say("Не расслышала.")
-        return
+        return None
     if not text:
         log("empty transcript")
-        return
+        return None
     log("heard: %s" % text)
     # Document questions take a while: say so instead of leaving a long silence.
     waiting = threading.Timer(4.0, lambda: say("Секунду, ищу."))
@@ -494,10 +510,11 @@ def handle(mic, arr, doa):
         r = {"speech": "Список дел сейчас недоступен."}
     waiting.cancel()
     speech = r.get("speech") or ""
-    log("answer (%s): %s" % (r.get("intent"), speech))
+    log("answer (%s%s): %s" % (r.get("intent"), ", waits for a reply" if r.get("expect_reply") else "", speech))
     if speech:
         arr.led(Array.LED_SPEAK)
         say(speech)
+    return r
 
 
 def main():

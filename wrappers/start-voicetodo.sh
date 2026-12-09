@@ -13,11 +13,9 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
 export VOICETODO_AI_URL="http://127.0.0.1:${LITELLM_PORT:-11434}/v1/chat/completions"
 # conf-only settings (not in the plist) must be exported, or python never sees them
 export VOICETODO_CALENDARS="${VOICETODO_CALENDARS:-}"
-# Document questions ("сколько стоил матрас") search paperless-ngx with the paperless-ocr
-# service's URL + token (read only use).
-if [ "${VOICETODO_PAPERLESS:-1}" = 1 ]; then
-  export VOICETODO_PAPERLESS_URL="${PAPERLESS_OCR_URL:-}" VOICETODO_PAPERLESS_TOKEN="${PAPERLESS_OCR_TOKEN:-}"
-fi
+# Document questions ("сколько стоил матрас") are answered from the own document index
+# (com.local.docsearch; its port/token come through the plist). 0 = off.
+export VOICETODO_PAPERLESS="${VOICETODO_PAPERLESS:-1}"
 umask 002   # the data dir is shared with the bridge's user (group staff)
 
 exec /usr/bin/python3 /usr/local/libexec/voicetodo.py

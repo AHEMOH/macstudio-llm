@@ -1155,9 +1155,8 @@ Claude Code (`.mcp.json`):
   "headers": {"Authorization": "Bearer <DOCSEARCH_TOKEN>"}}}}
 ```
 
-**Voice to-do:** with `INSTALL_DOCSEARCH=1` the voice assistant asks this index first and
-falls back to paperless' full-text search when the index is off, unreachable or finds
-nothing.
+**Voice to-do:** document questions to the voice assistant are answered from this index
+only (paperless itself is not searched); with the index off or unreachable it says so.
 
 **Measuring quality** (on the Mac as `mac`; frozen test questions, written once from the
 raw text):
