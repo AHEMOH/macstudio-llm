@@ -1143,7 +1143,8 @@ def run_intent(r, text, items, trash, c, lang, source, acts):
         return say_agenda(r.get("from"), r.get("to"), items, lang)
     if intent == "docs":
         kws = r.get("keywords") or r.get("queries") or []
-        out = answer_from_documents(r.get("question") or text, kws if isinstance(kws, list) else [], lang)
+        out = answer_from_documents(r.get("question") or text, kws if isinstance(kws, list) else [], lang,
+                                    recent_docs(c))
         acts += [{"op": "answered from document %s" % d["id"], "title": d["title"]} for d in (out.get("docs") or [])[:2]]
         return out
     if intent == "list":
@@ -1360,12 +1361,16 @@ def restore(sel, lang, source, acts):
     return {"intent": "restore", "speech": ("Вернула: " if ru else "Wieder da: ") + ", ".join(back) + "."}
 
 
+UNDO_OPS = ("added", "restored", "deleted", "marked done", "updated")
+
+
 def undo(c, items, trash, lang, source, acts):
     """Take back the last thing done in this conversation: added → asked back, then deleted;
     deleted / marked done → brought back; changed → old values."""
     ru = lang == "ru"
     nothing = {"intent": "undo", "speech": "Нечего отменять." if ru else "Es gibt nichts rückgängig zu machen."}
-    last = next((t for t in reversed(c["turns"]) if t["acts"]), None)
+    # a document answer is nothing to take back: look past it
+    last = next((t for t in reversed(c["turns"]) if any(a["op"] in UNDO_OPS for a in t["acts"])), None)
     by_id = {it["id"]: it for it in items}
     if last is None:
         # no conversation: what was added last (within UNDO_MIN), e.g. through Home Assistant
@@ -1472,7 +1477,8 @@ When the total also contains other positions (mounting, delivery, service, disco
 Example: "шины стоили пятьсот восемьдесят четыре евро, вместе с монтажом и скидкой — шестьсот шестнадцать евро".
 Write EVERY number, amount, date, unit and abbreviation out in full words with correct grammar (Russian: "шестьсот сорок девять евро девяносто центов", "в марте две тысячи двадцать пятого года"; German: "sechshundertneunundvierzig Euro", "im März zweitausendfünfundzwanzig").
 No digits, no symbols, no lists.
-Name the shop or sender and the date when it helps. If several documents fit, answer from the most likely one and say briefly that there are more. If the documents answer only part of it (an offer or a credit note instead of an invoice, a price without a date), still give what they say and name the kind of document ("по предложению автосервиса … стоили бы …"). Ignore documents that only match a word by accident (general terms and conditions, manuals) unless they are the answer. If nothing answers the question: found false and say in one sentence that you did not find it in the documents."""
+Name the shop or sender and the date when it helps. If several documents fit, answer from the most likely one and say briefly that there are more. If the documents answer only part of it (an offer or a credit note instead of an invoice, a price without a date), still give what they say and name the kind of document ("по предложению автосервиса … стоили бы …"). A document marked "(the document of the previous answer)" is what the last answer was about: a short follow-up ("а скидки были?", "und wann war das?") is about it unless the question names something else.
+Ignore documents that only match a word by accident (general terms and conditions, manuals) unless they are the answer. If nothing answers the question: found false and say in one sentence that you did not find it in the documents."""
 
 def index_documents(question, keywords):
     """The own document index (docsearch: meaning + keywords, reranked). Returns
@@ -1506,7 +1512,37 @@ def index_documents(question, keywords):
     return out
 
 
-def answer_from_documents(question, keywords, lang):
+def recent_docs(c):
+    """The documents of the newest document answer in this conversation, newest first."""
+    for t in reversed(c["turns"]):
+        ids = [int(m.group(1)) for m in (re.match(r"answered from document (\d+)$", a.get("op") or "")
+                                         for a in t.get("acts") or []) if m]
+        if ids:
+            return ids[:2]
+    return []
+
+
+def document_block(did, max_chars=6000):
+    """The whole text of one indexed document as a prompt block, or None."""
+    req = Request("%s/api/document?id=%d&max_chars=%d" % (DOCSEARCH_URL, did, max_chars),
+                  headers={"Authorization": "Bearer " + DOCSEARCH_TOKEN})
+    try:
+        with urlopen(req, timeout=10) as r:
+            h = json.loads(r.read().decode("utf-8"))
+    except (URLError, socket.timeout, ConnectionError, ValueError) as e:
+        log("docs: document %s not readable (%s)" % (did, getattr(e, "reason", e)))
+        return None
+    head = "Date: %s | From: %s | Type: %s" % ((h.get("date") or "")[:10], h.get("correspondent") or "-",
+                                               h.get("type") or "-")
+    return {"id": h["doc_id"], "title": h.get("title") or "", "url": h.get("url"),
+            "block": "[Document %d] %s (the document of the previous answer)\n%s\n%s" % (
+                h["doc_id"], h.get("title") or "", head, h.get("text") or "")}
+
+
+def answer_from_documents(question, keywords, lang, follow=()):
+    """follow: documents of the previous answer — a follow-up ("а скидки были?") is searched
+    afresh, but alone that question finds other documents (seen 2026-12-09: Shell receipts
+    instead of the tyre invoice), so their whole text goes first."""
     ru = lang == "ru"
     if not (DOCS_ON and DOCSEARCH and DOCSEARCH_TOKEN):
         return {"intent": "docs", "lang": lang, "speech": "Поиск по документам не включён." if ru
@@ -1518,6 +1554,11 @@ def answer_from_documents(question, keywords, lang):
     if not docs:
         return {"intent": "docs", "lang": lang, "docs": [],
                 "speech": "В документах ничего не нашла." if ru else "In den Dokumenten habe ich nichts gefunden."}
+    prev = [b for b in (document_block(i) for i in follow) if b]
+    if prev:
+        ids = [b["id"] for b in prev]
+        docs = prev + [d for d in docs if d["id"] not in ids]
+        log("docs: follow-up, whole text of %s added" % ids)
     user = "%s\nLanguage: %s\nQuestion: %s\n\n%s" % (now_line().split("\n")[0], lang, question,
                                                     "\n\n".join(d["block"] for d in docs))
     r = llm(user, max_tokens=400, system=DOCS_SYSTEM)
@@ -1525,9 +1566,12 @@ def answer_from_documents(question, keywords, lang):
     if not answer:
         answer = "В документах ничего не нашла." if ru else "In den Dokumenten habe ich nichts gefunden."
     used = [i for i in (r.get("docs") or []) if isinstance(i, int)] if isinstance(r, dict) else []
+    found = r.get("found") is not False if isinstance(r, dict) else False
     log("docs answer (%s): %s" % (used, answer[:200]))
+    # nothing found → no documents remembered, so a follow-up still sees the last real answer's
     return {"intent": "docs", "lang": lang, "speech": answer,
-            "docs": [{"id": d["id"], "title": d["title"], "url": d["url"]} for d in docs if not used or d["id"] in used]}
+            "docs": [{"id": d["id"], "title": d["title"], "url": d["url"]} for d in docs
+                     if found and (not used or d["id"] in used)]}
 
 
 def public(items):
