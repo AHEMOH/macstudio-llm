@@ -300,20 +300,64 @@ def beep(sound=None):
         subprocess.Popen(["/usr/bin/afplay", "-v", BEEP_VOLUME, sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def ensure_output_volume():
-    """A headless Mac may come up muted / at 0 — then every answer is silent."""
-    if not OUTPUT_VOLUME:
-        return
+VOLUME_FILE = os.path.join(RUN, "volume")   # the last volume set by voice — kept across restarts
+
+
+def get_volume():
+    """Output volume 0-100 of the default output (the Mac Studio speakers); 0 when muted."""
     try:
         r = subprocess.run(["/usr/bin/osascript", "-e", "get volume settings"], capture_output=True, text=True, timeout=10)
         vol = re.search(r"output volume:(\d+)", r.stdout)
-        muted = "output muted:true" in r.stdout
-        if muted or (vol and int(vol.group(1)) == 0):
-            subprocess.run(["/usr/bin/osascript", "-e", "set volume output volume %d without output muted" % int(OUTPUT_VOLUME)],
-                           capture_output=True, timeout=10)
-            log("speakers were %s — set to %s%%" % ("muted" if muted else "at 0", OUTPUT_VOLUME))
+        if not vol:
+            return None
+        return 0 if "output muted:true" in r.stdout else int(vol.group(1))
     except Exception as e:
-        log("cannot check the output volume: %s" % e)
+        log("cannot read the output volume: %s" % e)
+        return None
+
+
+def set_volume(n):
+    try:
+        subprocess.run(["/usr/bin/osascript", "-e", "set volume output volume %d without output muted" % n],
+                       capture_output=True, timeout=10)
+        return True
+    except Exception as e:
+        log("cannot set the output volume: %s" % e)
+        return False
+
+
+def saved_volume():
+    try:
+        with open(VOLUME_FILE) as f:
+            n = int(json.load(f)["volume"])
+        return n if 0 <= n <= 100 else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_volume(n):
+    try:
+        tmp = VOLUME_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"volume": n, "ts": int(time.time())}, f)
+        os.replace(tmp, VOLUME_FILE)
+    except OSError as e:
+        log("cannot save the volume: %s" % e)
+
+
+def ensure_output_volume():
+    """At start: the volume last set by voice (run/volume) wins; without one, VOICETODO_OUTPUT_VOLUME
+    is the starting value. Either way the speakers are unmuted — a headless Mac may come up muted
+    or at 0, and then every answer is silent. Empty VOICETODO_OUTPUT_VOLUME and nothing saved =
+    leave the speakers alone."""
+    want, why = saved_volume(), "last set by voice"
+    if want is None and OUTPUT_VOLUME:
+        want, why = int(OUTPUT_VOLUME), "VOICETODO_OUTPUT_VOLUME"
+    if want is None:
+        return
+    now = get_volume()
+    if now != want and set_volume(want):
+        log("output volume %s%% → %d%% (%s)" % ("?" if now is None else now, want, why))
 
 
 SAY_LOCK = threading.Lock()
@@ -498,8 +542,12 @@ def command(pcm, arr):
     waiting = threading.Timer(4.0, lambda: say("Секунду, ищу."))
     waiting.daemon = True
     waiting.start()
+    body = {"text": text, "source": "wohnzimmer"}
+    vol = get_volume()
+    if vol is not None:
+        body["volume"] = vol              # lets the service answer "громче" / "какая громкость"
     try:
-        r = http_json(API + "/api/command", {"text": text, "source": "wohnzimmer"}, timeout=120)
+        r = http_json(API + "/api/command", body, timeout=120)
     except HTTPError as e:
         try:
             r = json.loads(e.read().decode("utf-8"))
@@ -509,6 +557,12 @@ def command(pcm, arr):
         log("voicetodo service not reachable: %s" % e)
         r = {"speech": "Список дел сейчас недоступен."}
     waiting.cancel()
+    new = r.get("volume") if r.get("intent") == "volume" else None
+    if isinstance(new, int) and 0 <= new <= 100:
+        if new != vol:
+            set_volume(new)               # before the answer: it is spoken at the new volume
+        save_volume(new)
+        log("volume %s%% → %d%% (saved)" % ("?" if vol is None else vol, new))
     speech = r.get("speech") or ""
     log("answer (%s%s): %s" % (r.get("intent"), ", waits for a reply" if r.get("expect_reply") else "", speech))
     if speech:

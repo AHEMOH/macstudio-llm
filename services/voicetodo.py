@@ -154,7 +154,7 @@ def events(day_from, day_to):
 SYSTEM = """You keep a family's shared to-do list (Apple Reminders). People speak Russian, German or both mixed in one sentence. Speech recognition often writes German words in Cyrillic letters ("рейфенвексель" = "Reifenwechsel", "термин" = "Termin", "штойерэрклерунг" = "Steuererklärung") and sometimes mishears words.
 
 Reply with ONE JSON object only:
-{"intent": "add|update|next|agenda|docs|list|done|delete|undo|restore|yes|no|ask|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "delete": [], "restore": [], "from": null, "to": null, "keywords": [], "question": null, "reply": null}
+{"intent": "add|update|next|agenda|docs|list|done|delete|undo|restore|yes|no|ask|volume|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "delete": [], "restore": [], "from": null, "to": null, "keywords": [], "question": null, "reply": null, "volume": null}
 
 intent:
 - add: the input names one or more things to do, remember or buy. Every separate task is one entry in "tasks".
@@ -170,6 +170,8 @@ intent:
 - restore: asks to bring back a task that was deleted or marked done by mistake ("верни напоминание про молоко", "молоко ещё не куплено", "hol das zurück"). "restore" = numbers of the "Recently deleted or marked done" list.
 - yes / no: the answer to the assistant's open question ("да", "давай", "нет", "не надо", "ja", "nein"), also when it repeats the request ("да, удали его" = yes).
 - ask: the input is about the list, but which task or what is meant stays unclear also with the conversation (e.g. "удали напоминание" and several fit). "reply" = one short question back in the input's language.
+- volume: asks to make the assistant's speaker louder or quieter, to set or to tell its volume ("сделай громче", "потише", "громкость на семьдесят", "Lautstärke auf fünfzig", "какая сейчас громкость").
+  "volume" = {"set": 0-100} for a number ("на полную" = 100), {"step": 1} louder, {"step": -1} quieter (2 or -2 for "намного", "viel"), {} to tell the current volume.
 - none: anything else — TV or background talk, unclear fragments, questions that are not about the list. Never invent a task.
 Speech recognition sometimes puts a stray English word in front ("Oh", "The", "So") — ignore it.
 
@@ -207,6 +209,8 @@ Input: "сколько стоил матрас?"
 {"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Сколько стоил матрас?", "keywords": ["Matratze", "Luftmatratze", "Bett", "Lattenrost", "IKEA"]}
 Input: "когда мы покупали колёса для машины и за сколько?"
 {"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Когда мы покупали колёса для машины и сколько они стоили?", "keywords": ["Reifen", "Winterreifen", "Kompletträder", "Felgen", "Reifenwechsel"]}
+Input: "сделай так, чтобы тебя было лучше слышно"
+{"intent": "volume", "lang": "ru", "tasks": [], "done": [], "volume": {"step": 1}}
 Input: "…и тогда он сказал, что всё будет хорошо"
 {"intent": "none", "lang": "ru", "tasks": [], "done": []}"""
 
@@ -810,9 +814,105 @@ def say_list(items, lang):
     return head + " " + say_next(items, lang, 5)
 
 
-def do_command(text, source, mode="command", forced=None):
+# --- speaker volume (living room) -------------------------------------------------------------
+# The listener sends the current volume with every command, applies the new one and keeps it
+# (run/volume) — this service only understands the request and words the answer.
+
+VOLUME_STEP = 10       # "громче" / "тише"; "намного" = twice
+VOLUME_MIN = 5         # never silent by voice: the answer itself must stay audible
+VOL_CORE = {"громкость", "громкости", "звук", "звука", "звуком", "lautstärke", "ton"}
+VOL_UP = {"громче", "погромче", "прибавь", "прибавить", "увеличь", "lauter"}
+VOL_DOWN = {"тише", "потише", "убавь", "убавить", "уменьши", "leiser"}
+VOL_MAX = {"максимум", "полную", "максимальную", "maximal", "maximum", "voll"}
+VOL_BIG = {"намного", "гораздо", "сильно", "сильнее", "viel", "deutlich"}
+VOL_ASK = {"какая", "какой", "сколько", "wie", "welche"}
+VOL_FILL = {"сделай", "сделать", "поставь", "установи", "давай", "пожалуйста", "ещё", "еще", "чуть",
+            "чуточку", "немного", "немножко", "на", "в", "до", "процентов", "процента", "процент", "сейчас",
+            "можно", "у", "тебя", "mach", "bitte", "die", "den", "auf", "etwas", "noch", "ein", "bisschen",
+            "stell", "prozent", "ist", "es", "dreh", "jetzt", "oh", "so", "the", "okay", "ok"}
+RU_NUMWORDS = dict([(w, i) for i, w in enumerate(RU_ONES)] + [(w, i * 10) for i, w in enumerate(RU_TENS) if w]
+                   + [("сто", 100)])
+DE_NUMWORDS = dict([(de_num(i), i) for i in range(101)] + [("hundert", 100)])
+
+
+def volume_command(text):
+    """A plain volume request ("сделай громкость сто процентов", "погромче", "Lautstärke auf 50",
+    "какая сейчас громкость") → the parsed intent without the LLM; None for anything else. Every
+    word must belong to a volume request, so "напомни купить колонку погромче" still goes to the LLM."""
+    words = re.findall(r"[0-9]+|[a-zäöüßа-яё]+", text.lower())
+    if not words:
+        return None
+    nums, de, kind = [], False, set()
+    for w in words:
+        if w.isdigit():
+            nums.append(int(w))
+        elif w in RU_NUMWORDS:
+            nums.append(RU_NUMWORDS[w])
+        elif w in DE_NUMWORDS:
+            nums.append(DE_NUMWORDS[w])
+            de = True
+        elif w in VOL_CORE or w in VOL_UP or w in VOL_DOWN:
+            kind.add("up" if w in VOL_UP else "down" if w in VOL_DOWN else "core")
+            de = de or w in ("lautstärke", "lauter", "leiser", "ton")
+        elif w in VOL_MAX:
+            nums.append(100)
+        elif w in VOL_BIG:
+            kind.add("big")
+        elif w in VOL_ASK:
+            kind.add("ask")
+        elif w in VOL_FILL:
+            de = de or w in ("mach", "bitte", "die", "den", "auf", "etwas", "noch", "stell", "prozent", "dreh", "jetzt")
+        else:
+            return None
+    if not kind & {"core", "up", "down"} or {"up", "down"} <= kind:
+        return None
+    if nums and kind & {"up", "down"}:   # "громче на двадцать" = twenty points up
+        vol = {"delta": sum(nums) * (1 if "up" in kind else -1)}
+    elif nums:
+        vol = {"set": sum(nums)}
+    elif kind & {"up", "down"}:
+        vol = {"step": (2 if "big" in kind else 1) * (1 if "up" in kind else -1)}
+    elif "ask" in kind:
+        vol = {}
+    else:
+        return None
+    return {"intent": "volume", "lang": "de" if de else "ru", "volume": vol}
+
+
+def volume_answer(req, now, lang):
+    """→ {"intent": "volume", "speech": …, "volume": new} (no "volume" when nothing to set)."""
+    ru = lang != "de"
+    if now is None:
+        return {"intent": "volume", "speech": "Громкость меняю только в гостиной." if ru
+                else "Die Lautstärke ändere ich nur im Wohnzimmer."}
+    req = req if isinstance(req, dict) else {}
+    try:
+        want = int(float(req["set"])) if req.get("set") is not None else None
+        step = int(float(req.get("step") or 0))
+        delta = int(float(req.get("delta") or 0))
+    except (TypeError, ValueError):
+        want, step, delta = None, 0, 0
+    if delta:
+        want, step = now + delta, (1 if delta > 0 else -1)
+    if want is None and not step:
+        level = ru_num(now) + " " + ru_plural(now, "процент", "процента", "процентов") if ru \
+            else de_num(now) + " Prozent"
+        return {"intent": "volume", "speech": ("Сейчас громкость %s." if ru else "Die Lautstärke ist %s.") % level}
+    new = want if want is not None else now + max(-3, min(3, step)) * VOLUME_STEP
+    new = max(VOLUME_MIN, min(100, new))
+    level = ru_num(new) + " " + ru_plural(new, "процент", "процента", "процентов") if ru else de_num(new) + " Prozent"
+    if step > 0 and now >= 100:
+        speech = "Громче уже нельзя, громкость %s." if ru else "Lauter geht nicht, die Lautstärke ist %s."
+    elif step < 0 and now <= VOLUME_MIN:
+        speech = "Тише уже нельзя, громкость %s." if ru else "Leiser geht nicht, die Lautstärke ist %s."
+    else:
+        speech = "Громкость %s." if ru else "Lautstärke %s."
+    return {"intent": "volume", "speech": speech % level, "volume": new}
+
+
+def do_command(text, source, mode="command", forced=None, volume=None):
     with CMD_LOCK:
-        r = _do_command(text, source, mode, forced)
+        r = _do_command(text, source, mode, forced, volume)
     r.setdefault("lang", LAST_LANG[0])
     return r
 
@@ -820,17 +920,21 @@ def do_command(text, source, mode="command", forced=None):
 LAST_LANG = ["ru"]
 
 
-def _do_command(text, source, mode, forced):
+def _do_command(text, source, mode, forced, volume=None):
     c = conv(source)
-    items = sorted_items(open_items())
-    trash = trash_list()
     pend = c["pending"]
     yn = yes_no(text) if pend and mode == "command" and not forced else None
+    vc = volume_command(text) if mode == "command" and not forced and not yn else None
+    if vc:                         # "громче", "громкость сто процентов": no LLM, no list needed
+        items, trash, r = [], [], vc
+    else:
+        items = sorted_items(open_items())
+        trash = trash_list()
     if forced:
         r = dict(forced, lang=LAST_LANG[0])
     elif yn:                       # a plain "да" / "нет" needs no LLM
         r = {"intent": yn, "lang": pend["lang"]}
-    else:
+    elif not vc:
         r = ask(text, items, mode, context_lines(c, trash) if mode == "command" else None)
     intent, lang = r.get("intent"), r["lang"]
     LAST_LANG[0] = lang
@@ -841,7 +945,11 @@ def _do_command(text, source, mode, forced):
     if intent not in ("yes", "no"):
         c["pending"] = None        # something new: an unanswered question is dropped
     acts = []
-    out = run_intent(r, text, items, trash, c, lang, source, acts)
+    if intent == "volume":
+        out = volume_answer(r.get("volume"), volume, lang)
+        log("volume (%s): %s -> %s" % (source, volume, out.get("volume", "unchanged")))
+    else:
+        out = run_intent(r, text, items, trash, c, lang, source, acts)
     out["expect_reply"] = bool(c["pending"]) or out.get("intent") == "ask"
     if intent != "none":
         c["turns"].append({"ts": time.time(), "user": text, "said": out.get("speech") or "", "acts": acts})
@@ -1302,7 +1410,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(400, {"error": "empty text", "speech": "Не расслышала."})
             log("%s (%s): %s" % (path, source, text[:200]))
             mode = {"/api/command": "command", "/api/add": "add", "/api/done": "command"}[path]
-            return self.run(lambda: do_command(text, source, mode))
+            # only the living-room listener sends its speakers' volume: it can apply a new one
+            vol = b.get("volume")
+            vol = int(vol) if isinstance(vol, (int, float)) and 0 <= vol <= 100 else None
+            return self.run(lambda: do_command(text, source, mode, volume=vol))
         if path == "/api/undo":
             return self.run(lambda: do_command(text or "undo", source, "command", forced={"intent": "undo"}))
         if path == "/api/scan":

@@ -685,7 +685,7 @@ config_hint() {
     VOICETODO_BEEP)              echo "Sound after the wake word: a name from /System/Library/Sounds (Glass, Ping, Hero, Submarine, Funk, Tink, …) or a full path (default Glass)" ;;
     VOICETODO_BEEP_END)          echo "Sound when the recording ends (the command was heard), same naming as VOICETODO_BEEP; empty = none (default Pop)" ;;
     VOICETODO_BEEP_VOLUME)       echo "afplay volume of both sounds, 1 = normal, 5 = much louder (default 5)" ;;
-    VOICETODO_OUTPUT_VOLUME)     echo "If the speakers are muted or at 0 when the listener starts, set them to this volume 0-100 (default 60; empty = never touch)" ;;
+    VOICETODO_OUTPUT_VOLUME)     echo "Speaker volume 0-100 the listener sets (and unmutes) at start until one is set by voice ('сделай громче', 'громкость на семьдесят', 'Lautstärke auf 50'); the voice value is kept in VOICETODO_DATA_DIR/run/volume and wins from then on (default 60; empty and nothing said = never touch)" ;;
     VOICETODO_USB_CONTROL)       echo "1 = use the array's USB controls: direction (TV filter), LED ring (green = speak now), USB reset when the mic stops delivering audio. 0 = audio only (default 1)" ;;
     VOICETODO_NUMBERING)         echo "1 = strict order: 'NN ' in front of every open title, renumbered on every change (sort the list by title). 0 = order by priority only (default 0)" ;;
     INSTALL_DOCSEARCH)           echo "1 = own search index over the paperless-ngx documents (read only, PAPERLESS_OCR_URL/_TOKEN): hybrid vector + keyword search with rerank, LLM-enriched passages, change detection every minute. Search page, API and MCP (Open WebUI) on DOCSEARCH_PORT with DOCSEARCH_TOKEN. Needs INSTALL_MLX (embed/rerank/main-fast)" ;;
