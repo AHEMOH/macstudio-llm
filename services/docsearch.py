@@ -1063,9 +1063,12 @@ def clean_card(r):
         return {}
     pairs = lambda v, a, b: [{a: " ".join(str(x.get(a) or "").split())[:60], b: " ".join(str(x.get(b) or "").split())[:120]}
                              for x in (v if isinstance(v, list) else []) if isinstance(x, dict) and x.get(a)][:6]
+    # gemma sometimes packs all keywords into ONE string ("a, b, c") — split it, or the 60-char cap cuts it
+    kws = [p for x in (r.get("keywords") if isinstance(r.get("keywords"), list) else [])
+           if isinstance(x, (str, int, float)) for p in re.split(r"[,;]", str(x))]
     return {"summary_de": " ".join(str(r.get("summary_de") or "").split())[:800],
             "summary_ru": " ".join(str(r.get("summary_ru") or "").split())[:600],
-            "keywords": _strs(r.get("keywords"), 24, 60), "kind": " ".join(str(r.get("kind") or "").split())[:60],
+            "keywords": _strs(kws, 24, 60), "kind": " ".join(str(r.get("kind") or "").split())[:60],
             "amounts": pairs(r.get("amounts"), "value", "what"), "dates": pairs(r.get("dates"), "date", "what"),
             "items": _strs(r.get("items"), 10, 120)}
 
