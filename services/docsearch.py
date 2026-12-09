@@ -153,8 +153,16 @@ def meeting_active():
     return busy
 
 
+def busy_reason():
+    if time.time() < _busy["until"]:
+        return "search or wake word"
+    if meeting_active():
+        return "meeting being recorded"
+    return ""
+
+
 def gpu_free():
-    return time.time() >= _busy["until"] and not meeting_active()
+    return not busy_reason()
 
 
 _budget = deque()
@@ -783,8 +791,9 @@ def index_record(rec, content, force=False, why=""):
                          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                       (did, rec["modified"], changed, json.dumps(public, ensure_ascii=False), content,
                        rec["content_hash"], rec["meta_hash"], CHUNKER_V, EMBED_ID,
-                       json.dumps(card, ensure_ascii=False) if card else None,
-                       card_hash_for(rec["content_hash"]) if card else None, ctx_v, nt, wait,
+                       # an empty card ({}: no text, no fields) is a finished card too
+                       json.dumps(card, ensure_ascii=False) if card is not None else None,
+                       card_hash_for(rec["content_hash"]) if card is not None else None, ctx_v, nt, wait,
                        rec["title"], rec["created"], rec["corr"], rec["dtype"],
                        "|" + "|".join(rec["tags"]) + "|", amount_of(rec)))
             new = []
@@ -1123,7 +1132,7 @@ def make_contexts(did):
 
 
 def enricher():
-    was_open = None
+    was_open, paused_for = None, ""
     while True:
         try:
             open_ = ENRICH and in_window()
@@ -1135,8 +1144,12 @@ def enricher():
                 STATS["enrich"] = None
                 time.sleep(60)
                 continue
-            if not gpu_free():
-                STATS["enrich"] = {"state": "paused"}
+            why = busy_reason()
+            if why != paused_for:
+                log("enrichment paused: %s" % why if why else "enrichment resumes")
+                paused_for = why
+            if why:
+                STATS["enrich"] = {"state": "paused", "why": why}
                 time.sleep(15)
                 continue
             job = next_job()
@@ -1644,11 +1657,18 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as e:
             return self.send(400, {"error": str(e)})
         if p == "/api/search":
-            return self.run(lambda: search(b.get("query"), keywords=b.get("keywords"), limit=b.get("limit") or 8,
-                                           filters=b.get("filters"), fast=bool(b.get("fast")), pool=b.get("pool")))
+            def do_search():
+                r = search(b.get("query"), keywords=b.get("keywords"), limit=b.get("limit") or 8,
+                           filters=b.get("filters"), fast=bool(b.get("fast")), pool=b.get("pool"))
+                log("api search: %d hits in %d ms" % (len(r["hits"]), r["took_ms"]))   # no question text
+                return r
+            return self.run(do_search)
         if p == "/api/ask":
-            return self.run(lambda: ask(b.get("question") or b.get("query"), keywords=b.get("keywords"),
-                                        filters=b.get("filters")))
+            def do_ask():
+                r = ask(b.get("question") or b.get("query"), keywords=b.get("keywords"), filters=b.get("filters"))
+                log("api ask: %s in %d ms" % ("answered" if r.get("found") else "nothing found", r["took_ms"]))
+                return r
+            return self.run(do_ask)
         if p == "/api/list":
             return self.run(lambda: list_documents(b.get("filters"), b.get("limit") or 50))
         if p == "/api/reconcile":
