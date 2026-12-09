@@ -1077,18 +1077,23 @@ _fails = {}
 
 
 def next_job():
+    """Documents paperless changed in the last two days first (a new scan is what gets asked
+    about), then the backlog small to large."""
     ready = time.time() - SETTLE_SEC
+    recent = (datetime.date.today() - datetime.timedelta(days=2)).isoformat()
     skip = [k for k, n in _fails.items() if n >= 2] or [0]
     q = ",".join("?" * len(skip))
     with ro() as c:
         r = c.execute("""SELECT id FROM docs WHERE (card_hash IS NULL OR card_hash != content_hash || ':%d')
-                         AND changed < ? AND wait = 0 AND id NOT IN (%s) ORDER BY length(content), id LIMIT 1"""
-                      % (CARD_V, q), [ready] + skip).fetchone()
+                         AND changed < ? AND wait = 0 AND id NOT IN (%s)
+                         ORDER BY (modified >= ?) DESC, length(content), id LIMIT 1"""
+                      % (CARD_V, q), [ready] + skip + [recent]).fetchone()
         if r:
             return "card", r[0]
         r = c.execute("""SELECT id FROM docs WHERE card_hash = content_hash || ':%d' AND nchunks > 1 AND ctx_v != ?
-                         AND changed < ? AND wait = 0 AND id NOT IN (%s) ORDER BY length(content), id LIMIT 1"""
-                      % (CARD_V, q), [CTX_V, ready] + skip).fetchone()
+                         AND changed < ? AND wait = 0 AND id NOT IN (%s)
+                         ORDER BY (modified >= ?) DESC, length(content), id LIMIT 1"""
+                      % (CARD_V, q), [CTX_V, ready] + skip + [recent]).fetchone()
         if r:
             return "ctx", r[0]
     return None
