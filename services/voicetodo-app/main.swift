@@ -196,7 +196,10 @@ func applyDue(_ r: EKReminder, _ v: Any?) {
         }
     }
     r.dueDateComponents = c
-    if c.hour != nil, (r.alarms ?? []).isEmpty, let when = Calendar.current.date(from: c) {
+    // A new time moves the alert with it: absolute alarms are replaced, relative ones
+    // ("1 hour before") set by hand stay.
+    if c.hour != nil, let when = Calendar.current.date(from: c) {
+        for a in r.alarms ?? [] where a.absoluteDate != nil { r.removeAlarm(a) }
         r.addAlarm(EKAlarm(absoluteDate: when))
     }
 }

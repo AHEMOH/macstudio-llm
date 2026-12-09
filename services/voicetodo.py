@@ -118,21 +118,23 @@ def open_items():
 SYSTEM = """You keep a family's shared to-do list (Apple Reminders). People speak Russian, German or both mixed in one sentence. Speech recognition often writes German words in Cyrillic letters ("рейфенвексель" = "Reifenwechsel", "термин" = "Termin", "штойерэрклерунг" = "Steuererklärung") and sometimes mishears words.
 
 Reply with ONE JSON object only:
-{"intent": "add|next|list|done|undo|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "done": []}
+{"intent": "add|update|next|list|done|undo|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": []}
 
 intent:
 - add: the input names one or more things to do, remember or buy. Every separate task is one entry in "tasks".
 - next: asks what to do first / next / what is most important.
 - list: asks what is on the list or how many tasks there are.
+- update: changes or adds a detail of a task that is ALREADY on the open list (a time, a day, the urgency, the wording, who does it) — "задача … будет в два часа", "перенеси … на завтра", "das mit dem Arzt ist dringend". "update" = [{"n": number of that open task, "title": null, "due": null, "time": null, "urgency": null, "assignee": null}] with only the changed fields filled. A time without a day: due stays null (the task keeps its day). Never use add for a task that is already on the list.
 - done: says a task is finished. "done" = the numbers of the matching open tasks.
 - undo: asks to cancel or delete what was just added ("отмени", "удали последнее", "rückgängig", "lösch das wieder").
 - none: anything else — TV or background talk, unclear fragments, questions that are not about the list. Never invent a task.
+Speech recognition sometimes puts a stray English word in front ("Oh", "The", "So") — ignore it.
 
 Task fields:
 - title: a short task in the input's own language and wording, without filler ("нужно", "надо", "не забыть", "bitte", "muss"), without the date/time and without who must do it. German words in Latin script with correct German spelling (also when they were recognised in Cyrillic), Russian words in Cyrillic. Never translate. First letter capital. Write it out in full words so it reads well aloud: no abbreviations (only names such as ADAC or IKEA stay), no symbols, small numbers as words ("две банки", "zwei Dosen").
 - urgency: 1 = urgent (today or tomorrow, a deadline, health, safety, money penalty, someone is waiting), 2 = this week / normal, 3 = some day / nice to have.
 - minutes: a realistic effort estimate in minutes.
-- due / time: only when the input names a day or a time ("сегодня", "завтра", "в пятницу", "morgen", "um 9"). Take the date from the "Next days" calendar given below (never count weekdays yourself), format "YYYY-MM-DD" and "HH:MM". A period ("на следующей неделе", "до конца месяца", "bis Ende der Woche") means its last day. Otherwise null.
+- due / time: only when the input names a day or a time ("сегодня", "завтра", "в пятницу", "morgen", "um 9"). Take the date from the "Next days" calendar given below (never count weekdays yourself), format "YYYY-MM-DD" and "HH:MM". Hours 1 to 6 without "утра", "ночи" or "morgens" mean the afternoon ("в два часа тридцать" = "14:30"). A period ("на следующей неделе", "до конца месяца", "bis Ende der Woche") means its last day. Otherwise null.
 - assignee: only when the input says another named person should do it ("Аня должна…", "für Papa", "пусть Миша…"), as that name in the nominative. Otherwise null.
 - why: at most 8 Russian words: why this urgency and effort.
 lang: the language of most words of the input ("ru" or "de").
@@ -147,7 +149,9 @@ Input: "Steuererklärung irgendwann fertig machen"
 Input: "что мне сделать сначала?"
 {"intent": "next", "lang": "ru", "tasks": [], "done": []}
 Input (open tasks: 1. Купить молоко 2. Забрать посылку): "молоко купила"
-{"intent": "done", "lang": "ru", "tasks": [], "done": [1]}
+{"intent": "done", "lang": "ru", "tasks": [], "update": [], "done": [1]}
+Input (open tasks: 1. Купить молоко 2. Забрать посылку (due 2026-03-06)): "посылку забрать в пятницу в три часа, это срочно"
+{"intent": "update", "lang": "ru", "tasks": [], "update": [{"n": 2, "title": null, "due": "2026-03-06", "time": "15:00", "urgency": 1, "assignee": null}], "done": []}
 Input: "…и тогда он сказал, что всё будет хорошо"
 {"intent": "none", "lang": "ru", "tasks": [], "done": []}"""
 
@@ -217,7 +221,7 @@ def ask(text, items, mode):
     """mode 'command' (anything spoken) | 'add' (caller says: this is a task) |
     'assess' (an entry typed or dictated straight into Reminders)."""
     lines = [now_line(), "", "Open tasks:"]
-    lines += ["%d. %s" % (i + 1, base_title(it["title"])) for i, it in enumerate(items)] or ["(none)"]
+    lines += ["%d. %s%s" % (i + 1, base_title(it["title"]), due_hint(it)) for i, it in enumerate(items)] or ["(none)"]
     if mode == "assess":
         lines += ["", "This text was typed or dictated straight into the list: intent is add, exactly one task, "
                       "keep its meaning (only clean up wording and spelling)."]
@@ -228,11 +232,19 @@ def ask(text, items, mode):
     if not isinstance(r, dict):
         raise ValueError("LLM reply is not an object")
     r["tasks"] = [norm_task(t) for t in (r.get("tasks") or []) if isinstance(t, dict) and (t.get("title") or "").strip()]
+    r["update"] = [u for u in (r.get("update") or []) if isinstance(u, dict)]
     if mode in ("assess", "add"):
         r["intent"] = "add"
     if r.get("lang") not in ("ru", "de"):
         r["lang"] = "ru"
     return r
+
+
+def due_hint(it):
+    d = it.get("due") or {}
+    if not d.get("date"):
+        return ""
+    return " (due %s%s)" % (d["date"], " " + d["time"] if d.get("time") else "")
 
 
 def norm_task(t):
@@ -538,6 +550,50 @@ def about_minutes(m, lang):
     return "примерно %s %s" % (ru_num(h), ru_plural(h, "час", "часа", "часов"))
 
 
+RU_WEEKDAY_ACC = ["в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу", "в воскресенье"]
+DE_WEEKDAY = ["am Montag", "am Dienstag", "am Mittwoch", "am Donnerstag", "am Freitag", "am Samstag", "am Sonntag"]
+RU_MONTH_GEN = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября",
+                "ноября", "декабря"]
+DE_MONTH = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober",
+            "November", "Dezember"]
+RU_ORD_GEN = ["", "первого", "второго", "третьего", "четвёртого", "пятого", "шестого", "седьмого", "восьмого",
+              "девятого", "десятого", "одиннадцатого", "двенадцатого", "тринадцатого", "четырнадцатого",
+              "пятнадцатого", "шестнадцатого", "семнадцатого", "восемнадцатого", "девятнадцатого", "двадцатого",
+              "двадцать первого", "двадцать второго", "двадцать третьего", "двадцать четвёртого",
+              "двадцать пятого", "двадцать шестого", "двадцать седьмого", "двадцать восьмого",
+              "двадцать девятого", "тридцатого", "тридцать первого"]
+
+
+def de_ordinal_dat(n):
+    w = {1: "ersten", 3: "dritten", 7: "siebten", 8: "achten"}.get(n)
+    if w:
+        return w
+    return de_num(n) + ("sten" if n >= 20 else "ten")
+
+
+def when_words(date, tm, lang):
+    """'сегодня в четырнадцать тридцать' / 'morgen um neun Uhr' — whole words for say."""
+    try:
+        d = datetime.date(*[int(x) for x in date.split("-")])
+    except (ValueError, TypeError, AttributeError):
+        return ""
+    delta = (d - datetime.date.today()).days
+    if lang == "de":
+        day = {0: "heute", 1: "morgen", 2: "übermorgen"}.get(delta) or (
+            DE_WEEKDAY[d.weekday()] if 0 < delta < 7 else "am %s %s" % (de_ordinal_dat(d.day), DE_MONTH[d.month - 1]))
+    else:
+        day = {0: "сегодня", 1: "завтра", 2: "послезавтра"}.get(delta) or (
+            RU_WEEKDAY_ACC[d.weekday()] if 0 < delta < 7 else "%s %s" % (RU_ORD_GEN[d.day], RU_MONTH_GEN[d.month - 1]))
+    if not tm:
+        return day
+    h, mi = [int(x) for x in tm.split(":")]
+    if lang == "de":
+        return "%s um %s Uhr%s" % (day, de_num(h), " " + de_num(mi) if mi else "")
+    if mi:
+        return "%s в %s %s" % (day, ru_num(h), ("ноль " + ru_num(mi, "f")) if mi < 10 else ru_num(mi, "f"))
+    return "%s в %s %s" % (day, ru_num(h), ru_plural(h, "час", "часа", "часов"))
+
+
 def spoken(text, lang):
     """Last pass before `say`: no marks, no digits, no ~ or → — whole words only."""
     if not text:
@@ -566,11 +622,15 @@ def say_added(tasks, lang):
         t = tasks[0]
         if lang == "de":
             out = ("Dringende Aufgabe notiert: %s." if t["urgency"] == 1 else "Notiert: %s.") % t["title"]
+            if t.get("due"):
+                out += " %s." % when_words(t["due"], t.get("time"), "de").capitalize()
             out += " Das dauert %s." % about_minutes(t["minutes"], "de")
             if ASSIGNEE_TAG and t.get("assignee"):
                 out += " Zuständig: %s." % t["assignee"]
             return out
         out = ("Записала срочную задачу: %s." if t["urgency"] == 1 else "Записала: %s.") % t["title"]
+        if t.get("due"):
+            out += " %s." % when_words(t["due"], t.get("time"), "ru").capitalize()
         out += " Это %s." % about_minutes(t["minutes"], "ru")
         if ASSIGNEE_TAG and t.get("assignee"):
             out += " Сделает %s." % t["assignee"]
@@ -619,6 +679,8 @@ def _do_command(text, source, mode):
     if intent == "add":
         tasks = add_tasks(r["tasks"], source)
         return {"intent": "add", "speech": say_added(tasks, lang), "tasks": tasks}
+    if intent == "update":
+        return update_tasks(r["update"], items, lang, source)
     if intent == "next":
         return {"intent": "next", "speech": say_next(items, lang), "items": public(items[:3])}
     if intent == "list":
@@ -640,6 +702,67 @@ def _do_command(text, source, mode):
     if intent == "undo":
         return do_undo(lang)
     return {"intent": "none", "speech": ""}
+
+
+def update_tasks(updates, items, lang, source):
+    """Change existing entries: day/time (moves the alert), urgency, wording, assignee."""
+    said = []
+    for u in updates:
+        try:
+            it = items[int(u.get("n")) - 1]
+        except (ValueError, TypeError, IndexError):
+            continue
+        old = it.get("title") or ""
+        m = re.search(r"\s+→\s+([^→]+)$", old)
+        who = (u.get("assignee") or "").strip() if isinstance(u.get("assignee"), str) else ""
+        who = who or (m.group(1).strip() if m else "")
+        title = (u.get("title") or "").strip().rstrip(".") if isinstance(u.get("title"), str) else ""
+        title = title or base_title(old)
+        new_title = ("⚡ " if "⚡" in old else "") + title + (" → " + who if ASSIGNEE_TAG and who else "")
+        body = {"id": it["id"]}
+        if new_title != old:
+            body["title"] = new_title
+        due = u.get("due") if isinstance(u.get("due"), str) and re.match(r"^\d{4}-\d{2}-\d{2}$", u.get("due") or "") else None
+        tm = u.get("time") if isinstance(u.get("time"), str) and re.match(r"^\d{1,2}:\d{2}$", u.get("time") or "") else None
+        old_due = it.get("due") or {}
+        if due or tm:
+            date = due or old_due.get("date") or datetime.date.today().isoformat()
+            if tm:
+                h, mi = tm.split(":")
+                tm = "%02d:%02d" % (int(h), int(mi))
+            else:
+                tm = old_due.get("time") if not due or due == old_due.get("date") else None
+            body["due"] = {"date": date}
+            if tm:
+                body["due"]["time"] = tm
+        urg = u.get("urgency")
+        if urg in (1, 2, 3) and PRIO[urg] == it.get("priority"):
+            urg = None                      # the model repeated the current urgency — nothing to say
+        if urg in (1, 2, 3):
+            body["priority"] = PRIO[urg]
+            notes = it.get("notes") or ""
+            if NOTE_RE.match(notes.strip()):
+                body["notes"] = re.sub(r"^Срочность: [^·\n]*", "Срочность: %s " % NOTE_URG[urg], notes.strip(), count=1)
+        if len(body) == 1:
+            continue
+        with LOCK:
+            bridge("/reminders/update", body)
+            mark_processed(it["id"], body.get("title", old), "updated via " + source)
+        log("updated (%s): %s %s" % (source, old, {k: v for k, v in body.items() if k != "id"}))
+        parts = [title + "."]
+        if "due" in body:
+            parts.append(when_words(body["due"]["date"], body["due"].get("time"), lang).capitalize() + ".")
+        if urg in (1, 2, 3):
+            parts.append({"ru": {1: "Теперь это срочно.", 2: "Теперь это обычная задача.", 3: "Теперь это не срочно."},
+                          "de": {1: "Jetzt dringend.", 2: "Jetzt normal.", 3: "Jetzt nicht dringend."}}[lang][urg])
+        if who and u.get("assignee"):
+            parts.append(("Сделает %s." if lang == "ru" else "Zuständig: %s.") % who)
+        said.append(" ".join(parts))
+    if not said:
+        return {"intent": "update", "lang": lang,
+                "speech": "Не нашла такую задачу." if lang == "ru" else "Diese Aufgabe habe ich nicht gefunden."}
+    renumber()
+    return {"intent": "update", "lang": lang, "speech": ("Изменила: " if lang == "ru" else "Geändert: ") + " ".join(said)}
 
 
 def do_undo(lang="ru"):
