@@ -20,6 +20,7 @@ The TV is the enemy (the array cannot cancel sound that does not go through it):
 Runs in its own venv (pymicro-wakeword, pymicro-vad, pyusb) — not a launchd daemon.
 State line for the service/health: run/listener = "<epoch> <state> <detail>".
 """
+import array
 import collections
 import io
 import json
@@ -45,6 +46,7 @@ RUN = os.path.join(DATA, "run")
 DEVICE = os.environ.get("VOICETODO_DEVICE") or "ReSpeaker"
 WAKEWORD = (os.environ.get("VOICETODO_WAKEWORD") or "okay_nabu").strip().upper()
 CUTOFF = os.environ.get("VOICETODO_WAKE_CUTOFF") or ""
+DEBUG = os.environ.get("VOICETODO_DEBUG") == "1"
 TV_SECTOR = float(os.environ.get("VOICETODO_TV_SECTOR") or 30)
 AUDIO_OUT = os.environ.get("VOICETODO_AUDIO_OUT") or "Mac Studio Speakers"
 VOICE = os.environ.get("VOICETODO_VOICE") or os.environ.get("VOICE_TTS_DEFAULT_VOICE") or "Milena"
@@ -89,6 +91,9 @@ class Array:
     def __init__(self):
         self.dev = None
         self.lock = threading.Lock()
+        if os.environ.get("VOICETODO_USB_CONTROL", "1") != "1":
+            log("USB control off (VOICETODO_USB_CONTROL=0) — no direction filter, no LED ring")
+            return
         try:
             import usb.backend.libusb1
             import usb.core
@@ -240,8 +245,16 @@ class Mic(threading.Thread):
                 return
 
     def stop(self):
+        # ffmpeg stuck inside avfoundation ignores SIGTERM — never leave one behind holding the device
         try:
             self.proc.terminate()
+            self.proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
         except OSError:
             pass
 
@@ -303,6 +316,38 @@ def transcribe(pcm):
 
 
 # --- main loop --------------------------------------------------------------------------
+
+class Level:
+    """Peak level per 10 s → run/level ("<epoch> <peak dBFS>"); warns once on digital silence
+    (what avfoundation delivers when the microphone permission is missing)."""
+
+    def __init__(self):
+        self.peak, self.t, self.zero_since, self.warned = 0, time.time(), None, False
+
+    def feed(self, b):
+        a = array.array("h", b)
+        pk = max(a) if a else 0
+        pk = max(pk, -min(a)) if a else 0
+        self.peak = max(self.peak, pk)
+        now = time.time()
+        if pk == 0:
+            self.zero_since = self.zero_since or now
+            if not self.warned and now - self.zero_since > 30:
+                log("input is digital silence for 30 s — microphone permission or device problem")
+                self.warned = True
+        else:
+            self.zero_since, self.warned = None, False
+        if now - self.t >= 10:
+            db = 20 * math.log10(self.peak / 32768.0) if self.peak else -120.0
+            try:
+                with open(os.path.join(RUN, "level"), "w") as f:
+                    f.write("%d %.1f\n" % (now, db))
+            except OSError:
+                pass
+            if DEBUG:
+                log("level: peak %.1f dBFS" % db)
+            self.peak, self.t = 0, now
+
 
 def new_wakeword():
     mww = MicroWakeWord.from_builtin(Model[WAKEWORD])
@@ -415,6 +460,7 @@ def main():
         status("listening", WAKEWORD.lower())
         log("listening on audio device %s" % idx)
         quiet_until = 0.0
+        level = Level()
         try:
             while True:
                 if os.path.exists(os.path.join(RUN, "calibrate_tv")):
@@ -427,6 +473,7 @@ def main():
                 if b is None:
                     log("audio stream ended (unplugged?)")
                     break
+                level.feed(b)
                 hit = False
                 for f in feats.process_streaming(b):
                     if mww.process_streaming(f):

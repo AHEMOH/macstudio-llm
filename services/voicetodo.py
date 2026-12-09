@@ -656,6 +656,13 @@ def listener_status():
             pass
         out["state"] = parts[1] if len(parts) > 1 else None
         out["detail"] = parts[2] if len(parts) > 2 else ""
+    lv = read("level")
+    if lv:
+        try:
+            t, db = lv.split()
+            out["level_dbfs"], out["level_age_s"] = float(db), int(time.time() - float(t))
+        except ValueError:
+            pass
     tv = read("tv.json")
     if tv:
         try:
