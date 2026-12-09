@@ -1692,8 +1692,11 @@ def eval_run():
     stat = {v: {"r1": 0, "r5": 0, "mrr": 0.0, "ms": 0, "n": 0} for v in variants}
     per = {v: {"ru": [0, 0], "de": [0, 0]} for v in variants}
     misses = []
+    real = []   # (question, doc, {variant: rank}) for the hand-written questions
     for x in qs:
         a = analyze(x["q"])
+        if x.get("real"):
+            real.append((x["q"], x["doc"], {}))
         for v in variants:
             t0 = time.time()
             try:
@@ -1718,6 +1721,8 @@ def eval_run():
             per[v][x.get("lang", "de")][1] += 1
             if rank:
                 s["mrr"] += 1.0 / rank
+            if x.get("real"):
+                real[-1][2][v] = rank
             if v == "rerank30" and not 1 <= rank <= 5:
                 misses.append((x["q"], x["doc"], docs[:5]))
     with ro() as c:
@@ -1737,6 +1742,11 @@ def eval_run():
                                                          row["r5_de"], row["ms"]))
     with open(os.path.join(EVAL_DIR, "results.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(res, ensure_ascii=False) + "\n")
+    if real:
+        print("\nreal questions, rank of the right document (0 = not in the top 10):")
+        print("  %-6s %s" % ("doc", " ".join("%-9s" % v for v in variants)))
+        for q, d, ranks in real:
+            print("  %-6d %s %s" % (d, " ".join("%-9d" % ranks.get(v, 0) for v in variants), q))
     if misses:
         print("\nmisses (rerank30, top 5):")
         for q, d, got in misses[:25]:
