@@ -1016,9 +1016,15 @@ bootstrap_plist() {
 }
 
 bootout_plist() {
-  local label=$1
+  local label=$1 i=0
   daemon_loaded "$label" || return 0
   /bin/launchctl bootout "system/$label" 2>/dev/null || true
+  # bootout can return while the job is still being torn down (seen 2026-12-09 right after a
+  # code-update kickstart of com.local.meetings): bootstrap_plist then still saw it "loaded",
+  # silently skipped, and the daemon was gone afterwards. Wait until it really is unloaded.
+  while daemon_loaded "$label" && [ "$i" -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+  daemon_loaded "$label" && warn "$label still loaded 10 s after bootout"
+  return 0
 }
 
 disable_plist() {
