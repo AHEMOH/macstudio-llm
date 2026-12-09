@@ -20,6 +20,8 @@
 //   POST /reminders/delete             {id}
 //   POST /lists/create                 {name, source: "icloud"|"local"}
 //   POST /refresh                      ask EventKit to sync its sources now
+//   GET  /events?from=&to=[&calendars=a,b]  calendar events of the days from…to (inclusive,
+//                                      YYYY-MM-DD), read only; needs the Calendars permission
 // due = {"date": "YYYY-MM-DD", "time": "HH:MM"?} or null (= remove).
 //
 // With VOICETODO_LISTEN=1 the app also holds the microphone permission and runs the
@@ -36,6 +38,7 @@ let dataDir = env["VOICETODO_DATA_DIR"] ?? "/Users/Shared/voicetodo"
 let port = UInt16(env["VOICETODO_BRIDGE_PORT"] ?? "") ?? 18766
 let accessFile = dataDir + "/run/reminders_access"
 let micFile = dataDir + "/run/mic_access"
+let calFile = dataDir + "/run/calendar_access"
 let listen = env["VOICETODO_LISTEN"] == "1"
 let listenerScript = env["VOICETODO_LISTENER_SCRIPT"] ?? "/usr/local/libexec/start-voicetodo-listener.sh"
 
@@ -63,6 +66,17 @@ func accessStatus() -> String {
     }
 }
 
+func calStatus() -> String {
+    switch EKEventStore.authorizationStatus(for: .event) {
+    case .fullAccess: return "granted"
+    case .writeOnly: return "write-only"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    case .notDetermined: return "undetermined"
+    @unknown default: return "unknown"
+    }
+}
+
 func micStatus() -> String {
     switch AVCaptureDevice.authorizationStatus(for: .audio) {
     case .authorized: return "granted"
@@ -75,6 +89,7 @@ func micStatus() -> String {
 
 var lastWritten = ""
 var lastMic = ""
+var lastCal = ""
 func writeStatus() {
     try? FileManager.default.createDirectory(atPath: dataDir + "/run", withIntermediateDirectories: true)
     let s = accessStatus()
@@ -82,6 +97,12 @@ func writeStatus() {
         try? s.write(toFile: accessFile, atomically: true, encoding: .utf8)
         lastWritten = s
         log("reminders permission: \(s)")
+    }
+    let cs = calStatus()
+    if cs != lastCal {
+        try? cs.write(toFile: calFile, atomically: true, encoding: .utf8)
+        lastCal = cs
+        log("calendar permission: \(cs)")
     }
     if listen {
         let m = micStatus()
@@ -206,6 +227,38 @@ func applyDue(_ r: EKReminder, _ v: Any?) {
 
 func reminder(_ id: String) -> EKReminder? { store.calendarItem(withIdentifier: id) as? EKReminder }
 
+let localTime: DateFormatter = {
+    let f = DateFormatter()
+    f.locale = Locale(identifier: "en_US_POSIX")
+    f.dateFormat = "yyyy-MM-dd HH:mm"
+    return f
+}()
+
+func day(_ s: String?) -> Date? {
+    guard let p = s?.split(separator: "-").compactMap({ Int($0) }), p.count == 3 else { return nil }
+    return Calendar.current.date(from: DateComponents(year: p[0], month: p[1], day: p[2]))
+}
+
+func calendarTypeName(_ c: EKCalendar) -> String {
+    switch c.type {
+    case .birthday: return "birthday"
+    case .subscription: return "subscription"
+    case .calDAV: return "caldav"
+    case .exchange: return "exchange"
+    case .local: return "local"
+    @unknown default: return "other"
+    }
+}
+
+func eventJSON(_ e: EKEvent) -> [String: Any] {
+    ["title": e.title ?? "",
+     "start": localTime.string(from: e.startDate),
+     "end": localTime.string(from: e.endDate),
+     "all_day": e.isAllDay,
+     "calendar": e.calendar?.title ?? "",
+     "location": e.location ?? ""]
+}
+
 // --- routes -------------------------------------------------------------------
 
 struct Req {
@@ -220,7 +273,31 @@ func route(_ q: Req) -> (Int, Any) {
         seqLock.lock(); let s = changeSeq; seqLock.unlock()
         var o: [String: Any] = ["ok": true, "access": accessStatus(), "seq": s]
         if accessStatus() == "granted" { o["lists"] = store.calendars(for: .reminder).map(listJSON) }
+        o["calendar_access"] = calStatus()
+        if calStatus() == "granted" {
+            o["calendars"] = store.calendars(for: .event).map {
+                ["title": $0.title, "source": $0.source?.title ?? "", "type": calendarTypeName($0)]
+            }
+        }
         return (200, o)
+    }
+    if q.method == "GET" && q.path == "/events" {
+        guard calStatus() == "granted" else {
+            return (503, ["error": "no calendar permission (\(calStatus())) — click Allow on the Mac screen"])
+        }
+        guard let from = day(q.query["from"]), let toDay = day(q.query["to"] ?? q.query["from"]),
+              let to = Calendar.current.date(byAdding: .day, value: 1, to: toDay), to > from else {
+            return (400, ["error": "from/to must be YYYY-MM-DD"])
+        }
+        var cals = store.calendars(for: .event)
+        if let want = q.query["calendars"], !want.isEmpty {
+            let names = Set(want.split(separator: ",").map { norm(String($0).trimmingCharacters(in: .whitespaces)) })
+            cals = cals.filter { names.contains(norm($0.title)) }
+        }
+        if cals.isEmpty { return (200, ["events": []]) }
+        let evs = store.events(matching: store.predicateForEvents(withStart: from, end: to, calendars: cals))
+            .sorted { $0.startDate < $1.startDate }
+        return (200, ["events": evs.map(eventJSON)])
     }
     guard accessStatus() == "granted" else {
         return (503, ["error": "no reminders permission (\(accessStatus())) — click Allow on the Mac screen"])
@@ -372,6 +449,13 @@ if EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
     log("asking for reminders access — confirm the prompt on the Mac screen")
     store.requestFullAccessToReminders { ok, err in
         log("access request answered: \(ok)\(err.map { " (\($0))" } ?? "")")
+        DispatchQueue.main.async { writeStatus() }
+    }
+}
+if EKEventStore.authorizationStatus(for: .event) == .notDetermined {
+    log("asking for calendar access — confirm the prompt on the Mac screen")
+    store.requestFullAccessToEvents { ok, err in
+        log("calendar access request answered: \(ok)\(err.map { " (\($0))" } ?? "")")
         DispatchQueue.main.async { writeStatus() }
     }
 }

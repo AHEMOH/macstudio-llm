@@ -16,6 +16,10 @@
   <string>VoiceTodo adds spoken tasks to the shared to-do list and sorts them by urgency (com.local.voicetodo, all local).</string>
   <key>NSRemindersUsageDescription</key>
   <string>VoiceTodo adds spoken tasks to the shared to-do list and sorts them by urgency (com.local.voicetodo, all local).</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>VoiceTodo reads the family calendar to answer "what is planned this weekend" (com.local.voicetodo, all local, read only).</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>VoiceTodo reads the family calendar to answer "what is planned this weekend" (com.local.voicetodo, all local, read only).</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>VoiceTodo listens for its wake word on the living-room microphone (com.local.voicetodo, all local).</string>
 </dict>

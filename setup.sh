@@ -272,6 +272,7 @@ CONFIG_KEYS=(
   VOICETODO_AUDIO_OUT
   VOICETODO_VOICE
   VOICETODO_PAUSE_IN_CALLS
+  VOICETODO_CALENDARS
   VOICETODO_BEEP
   VOICETODO_BEEP_END
   VOICETODO_BEEP_VOLUME
@@ -476,6 +477,7 @@ config_default() {
     VOICETODO_AUDIO_OUT)         echo "Mac Studio Speakers" ;;
     VOICETODO_VOICE)             echo "" ;;
     VOICETODO_PAUSE_IN_CALLS)    echo 1 ;;
+    VOICETODO_CALENDARS)         echo "" ;;
     VOICETODO_BEEP)              echo Glass ;;
     VOICETODO_BEEP_END)          echo Pop ;;
     VOICETODO_BEEP_VOLUME)       echo 5 ;;
@@ -661,6 +663,7 @@ config_hint() {
     VOICETODO_AUDIO_OUT)         echo "Output device for the spoken answers (say -a; list: say -a '?'; the short beep plays on the system default output). Default 'Mac Studio Speakers'; empty = system default" ;;
     VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
     VOICETODO_PAUSE_IN_CALLS)    echo "1 = ignore the wake word while a capture app records a call (meeting recorder), so nothing of a call ends up in iCloud (default 1)" ;;
+    VOICETODO_CALENDARS)         echo "Calendars read for 'what is planned this weekend / next week' (comma-separated names, see /health). Empty = all except subscribed ones (holidays); '-' = no calendar (default empty)" ;;
     VOICETODO_BEEP)              echo "Sound after the wake word: a name from /System/Library/Sounds (Glass, Ping, Hero, Submarine, Funk, Tink, …) or a full path (default Glass)" ;;
     VOICETODO_BEEP_END)          echo "Sound when the recording ends (the command was heard), same naming as VOICETODO_BEEP; empty = none (default Pop)" ;;
     VOICETODO_BEEP_VOLUME)       echo "afplay volume of both sounds, 1 = normal, 5 = much louder (default 5)" ;;
@@ -3698,6 +3701,12 @@ voicetodo_apply_warnings() {
   if [ "$acc" != granted ]; then
     warn "voice to-do: Reminders permission is '$acc' — click Allow on the Mac screen (VNC, session '${VOICETODO_SESSION_USER:-colima-svc}'),"
     warn "  or System Settings → Privacy & Security → Reminders → VoiceTodo (full access)"
+  fi
+  if [ "${VOICETODO_CALENDARS:-}" != "-" ]; then
+    local cal; cal=$(/bin/cat "${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}/run/calendar_access" 2>/dev/null || echo unknown)
+    if [ "$cal" != granted ]; then
+      warn "voice to-do: calendar permission is '$cal' — click Allow on the Mac screen (VNC), or System Settings → Privacy & Security → Calendars → VoiceTodo (full access)"
+    fi
   fi
   if [ "${VOICETODO_LISTEN:-0}" = 1 ]; then
     local mic; mic=$(/bin/cat "${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}/run/mic_access" 2>/dev/null || echo unknown)

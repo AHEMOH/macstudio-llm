@@ -41,6 +41,9 @@ AI_MODEL = os.environ.get("VOICETODO_AI_MODEL") or "main-fast"
 NUMBERING = os.environ.get("VOICETODO_NUMBERING", "0") == "1"
 ASSIGNEE_TAG = os.environ.get("VOICETODO_ASSIGNEE_TAG", "1") == "1"
 QUICK_MIN = int(os.environ.get("VOICETODO_QUICK_MIN") or 15)
+# Calendars read for "what is planned": comma list of names; empty = all except subscribed
+# ones (holiday calendars). "-" = no calendar at all.
+CALENDARS = (os.environ.get("VOICETODO_CALENDARS") or "").strip()
 SCAN_SEC = 60          # full scan at least this often, besides the bridge's change counter
 UNDO_MIN = 15          # "undo" only reaches entries added within this many minutes
 
@@ -113,16 +116,35 @@ def open_items():
     return bridge("/reminders?list=" + quote(LIST))["items"]
 
 
+def events(day_from, day_to):
+    """Calendar events of the days day_from…day_to (inclusive) or None without permission."""
+    if CALENDARS == "-":
+        return None
+    names = CALENDARS
+    if not names:
+        h = bridge("/health", timeout=10)
+        if h.get("calendar_access") != "granted":
+            return None
+        names = ",".join(c["title"] for c in h.get("calendars") or [] if c.get("type") != "subscription")
+        if not names:
+            return []
+    try:
+        return bridge("/events?from=%s&to=%s&calendars=%s" % (day_from, day_to, quote(names)))["events"]
+    except Transient:
+        return None
+
+
 # --- LLM -------------------------------------------------------------------------------
 
 SYSTEM = """You keep a family's shared to-do list (Apple Reminders). People speak Russian, German or both mixed in one sentence. Speech recognition often writes German words in Cyrillic letters ("рейфенвексель" = "Reifenwechsel", "термин" = "Termin", "штойерэрклерунг" = "Steuererklärung") and sometimes mishears words.
 
 Reply with ONE JSON object only:
-{"intent": "add|update|next|list|done|undo|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": []}
+{"intent": "add|update|next|agenda|list|done|undo|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "from": null, "to": null}
 
 intent:
 - add: the input names one or more things to do, remember or buy. Every separate task is one entry in "tasks".
-- next: asks what to do first / next / what is most important.
+- next: asks what to do first / next / what is most important / what to do now or today, without naming another period.
+- agenda: asks what is planned or what is going on for a day or period ("что у нас на выходных", "что на следующей неделе", "какие планы на завтра", "was steht am Wochenende an", "was haben wir nächste Woche"). "from" and "to" = first and last day, "YYYY-MM-DD"; use the Weekend / This week / Next week lines below.
 - list: asks what is on the list or how many tasks there are.
 - update: changes or adds a detail of a task that is ALREADY on the open list (a time, a day, the urgency, the wording, who does it) — "задача … будет в два часа", "перенеси … на завтра", "das mit dem Arzt ist dringend". "update" = [{"n": number of that open task, "title": null, "due": null, "time": null, "urgency": null, "assignee": null}] with only the changed fields filled. A time without a day: due stays null (the task keeps its day). Never use add for a task that is already on the list.
 - done: says a task is finished. "done" = the numbers of the matching open tasks.
@@ -148,6 +170,8 @@ Input: "Steuererklärung irgendwann fertig machen"
 {"intent": "add", "lang": "de", "tasks": [{"title": "Steuererklärung fertig machen", "urgency": 3, "minutes": 180, "due": null, "time": null, "assignee": null, "why": "без срока, большая работа"}], "done": []}
 Input: "что мне сделать сначала?"
 {"intent": "next", "lang": "ru", "tasks": [], "done": []}
+Input: "что у нас на выходных?" (Weekend: 2026-03-07 to 2026-03-08)
+{"intent": "agenda", "lang": "ru", "tasks": [], "done": [], "from": "2026-03-07", "to": "2026-03-08"}
 Input (open tasks: 1. Купить молоко 2. Забрать посылку): "молоко купила"
 {"intent": "done", "lang": "ru", "tasks": [], "update": [], "done": [1]}
 Input (open tasks: 1. Купить молоко 2. Забрать посылку (due 2026-03-06)): "посылку забрать в пятницу в три часа, это срочно"
@@ -212,9 +236,17 @@ def now_line():
     n = datetime.datetime.now()
     days = ["%s %s" % (WEEKDAYS[d.weekday()][:3], d.strftime("%Y-%m-%d"))
             for d in (n.date() + datetime.timedelta(days=i) for i in range(1, 15))]
-    return ("Current date: %s (%s), time %s.\nNext days: %s.\nLast day of this month: %s."
+    today = n.date()
+    sat = today + datetime.timedelta(days=(5 - today.weekday()) % 7)
+    if today.weekday() == 6:
+        sat = today - datetime.timedelta(days=1)
+    mon = today + datetime.timedelta(days=7 - today.weekday())
+    return ("Current date: %s (%s), time %s.\nNext days: %s.\nLast day of this month: %s.\n"
+            "Weekend: %s to %s. This week: %s to %s. Next week: %s to %s."
             % (n.strftime("%Y-%m-%d"), WEEKDAYS[n.weekday()], n.strftime("%H:%M"), ", ".join(days),
-               ((n.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")))
+               ((n.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1)).strftime("%Y-%m-%d"),
+               max(sat, today), sat + datetime.timedelta(days=1), today, mon - datetime.timedelta(days=1),
+               mon, mon + datetime.timedelta(days=6)))
 
 
 def ask(text, items, mode):
@@ -564,6 +596,10 @@ RU_ORD_GEN = ["", "первого", "второго", "третьего", "че�
               "двадцать девятого", "тридцатого", "тридцать первого"]
 
 
+def cap1(t):
+    return t[:1].upper() + t[1:]
+
+
 def de_ordinal_dat(n):
     w = {1: "ersten", 3: "dritten", 7: "siebten", 8: "achten"}.get(n)
     if w:
@@ -571,7 +607,7 @@ def de_ordinal_dat(n):
     return de_num(n) + ("sten" if n >= 20 else "ten")
 
 
-def when_words(date, tm, lang):
+def when_words(date, tm, lang, weekday_days=7):
     """'сегодня в четырнадцать тридцать' / 'morgen um neun Uhr' — whole words for say."""
     try:
         d = datetime.date(*[int(x) for x in date.split("-")])
@@ -580,18 +616,85 @@ def when_words(date, tm, lang):
     delta = (d - datetime.date.today()).days
     if lang == "de":
         day = {0: "heute", 1: "morgen", 2: "übermorgen"}.get(delta) or (
-            DE_WEEKDAY[d.weekday()] if 0 < delta < 7 else "am %s %s" % (de_ordinal_dat(d.day), DE_MONTH[d.month - 1]))
+            DE_WEEKDAY[d.weekday()] if 0 < delta < weekday_days else "am %s %s" % (de_ordinal_dat(d.day), DE_MONTH[d.month - 1]))
     else:
         day = {0: "сегодня", 1: "завтра", 2: "послезавтра"}.get(delta) or (
-            RU_WEEKDAY_ACC[d.weekday()] if 0 < delta < 7 else "%s %s" % (RU_ORD_GEN[d.day], RU_MONTH_GEN[d.month - 1]))
-    if not tm:
-        return day
+            RU_WEEKDAY_ACC[d.weekday()] if 0 < delta < weekday_days else "%s %s" % (RU_ORD_GEN[d.day], RU_MONTH_GEN[d.month - 1]))
+    return day if not tm else "%s %s" % (day, time_words(tm, lang))
+
+
+def time_words(tm, lang):
     h, mi = [int(x) for x in tm.split(":")]
     if lang == "de":
-        return "%s um %s Uhr%s" % (day, de_num(h), " " + de_num(mi) if mi else "")
+        return "um %s Uhr%s" % (de_num(h), " " + de_num(mi) if mi else "")
     if mi:
-        return "%s в %s %s" % (day, ru_num(h), ("ноль " + ru_num(mi, "f")) if mi < 10 else ru_num(mi, "f"))
-    return "%s в %s %s" % (day, ru_num(h), ru_plural(h, "час", "часа", "часов"))
+        return "в %s %s" % (ru_num(h), ("ноль " + ru_num(mi, "f")) if mi < 10 else ru_num(mi, "f"))
+    return "в %s %s" % (ru_num(h), ru_plural(h, "час", "часа", "часов"))
+
+
+def event_words(e, lang):
+    title = (e.get("title") or "").strip() or ("Termin" if lang == "de" else "событие")
+    if e.get("all_day"):
+        return title
+    return "%s %s" % (time_words(e["start"][11:16], lang), title)
+
+
+MAX_SPOKEN = 8   # items read out per answer; the rest is only counted
+
+
+def say_events_today(evs, lang):
+    if not evs:
+        return ""
+    words = [event_words(e, lang) for e in evs[:4]]
+    more = len(evs) - len(words)
+    if lang == "de":
+        return "Heute im Kalender: %s.%s" % ("; ".join(words), " Und %s weitere." % de_num(more) if more else "")
+    return "Сегодня в календаре: %s.%s" % ("; ".join(words), " И ещё %s." % ru_num(more) if more else "")
+
+
+def say_agenda(day_from, day_to, items, lang):
+    """Calendar events plus tasks due in the period, day by day."""
+    try:
+        d0 = datetime.date.fromisoformat(day_from)
+        d1 = datetime.date.fromisoformat(day_to or day_from)
+    except (TypeError, ValueError):
+        d0 = d1 = datetime.date.today()
+    if d1 < d0:
+        d0, d1 = d1, d0
+    d1 = min(d1, d0 + datetime.timedelta(days=31))
+    evs = events(d0.isoformat(), d1.isoformat())
+    due = [it for it in items if d0.isoformat() <= ((it.get("due") or {}).get("date") or "") <= d1.isoformat()]
+    by_day = {}
+    for e in evs or []:
+        # multi-day events count on every day of the period they touch; only the first is read
+        key = "00:00" if e.get("all_day") else e["start"][11:16]
+        by_day.setdefault(max(e["start"][:10], d0.isoformat()), []).append((key, event_words(e, lang)))
+    for it in due:
+        d = it["due"]
+        t = base_title(it["title"])
+        by_day.setdefault(d["date"], []).append(
+            (d.get("time") or "99:99", ("%s %s" % (time_words(d["time"], lang), t)) if d.get("time") else t))
+    parts, told = [], 0
+    for day in sorted(by_day):
+        if told >= MAX_SPOKEN:
+            break
+        things = [w for _k, w in sorted(by_day[day], key=lambda x: x[0])][:MAX_SPOKEN - told]
+        told += len(things)
+        parts.append("%s: %s." % (cap1(when_words(day, None, lang, 14)), "; ".join(things)))
+    total = sum(len(v) for v in by_day.values())
+    if not parts:
+        if evs is None:
+            out = ("Zu dieser Zeit habe ich keine Aufgaben mit Termin, und den Kalender darf ich noch nicht lesen."
+                   if lang == "de" else "На это время задач со сроком нет, а календарь мне пока не доступен.")
+        else:
+            out = ("Für diese Zeit ist nichts geplant." if lang == "de" else "На это время ничего не запланировано.")
+        return {"intent": "agenda", "lang": lang, "speech": out, "events": evs or [], "items": public(due)}
+    out = " ".join(parts)
+    if total > told:
+        out += (" Und %s weitere." % de_num(total - told)) if lang == "de" else (" И ещё %s." % ru_num(total - told))
+    if evs is None:
+        out += (" Den Kalender darf ich noch nicht lesen." if lang == "de" else " Календарь мне пока не доступен.")
+    return {"intent": "agenda", "lang": lang, "speech": out, "events": evs or [], "items": public(due)}
 
 
 def spoken(text, lang):
@@ -623,14 +726,14 @@ def say_added(tasks, lang):
         if lang == "de":
             out = ("Dringende Aufgabe notiert: %s." if t["urgency"] == 1 else "Notiert: %s.") % t["title"]
             if t.get("due"):
-                out += " %s." % when_words(t["due"], t.get("time"), "de").capitalize()
+                out += " %s." % cap1(when_words(t["due"], t.get("time"), "de"))
             out += " Das dauert %s." % about_minutes(t["minutes"], "de")
             if ASSIGNEE_TAG and t.get("assignee"):
                 out += " Zuständig: %s." % t["assignee"]
             return out
         out = ("Записала срочную задачу: %s." if t["urgency"] == 1 else "Записала: %s.") % t["title"]
         if t.get("due"):
-            out += " %s." % when_words(t["due"], t.get("time"), "ru").capitalize()
+            out += " %s." % cap1(when_words(t["due"], t.get("time"), "ru"))
         out += " Это %s." % about_minutes(t["minutes"], "ru")
         if ASSIGNEE_TAG and t.get("assignee"):
             out += " Сделает %s." % t["assignee"]
@@ -682,7 +785,14 @@ def _do_command(text, source, mode):
     if intent == "update":
         return update_tasks(r["update"], items, lang, source)
     if intent == "next":
-        return {"intent": "next", "speech": say_next(items, lang), "items": public(items[:3])}
+        today = datetime.date.today().isoformat()
+        evs = [e for e in (events(today, today) or [])
+               if e["all_day"] or e["end"] > datetime.datetime.now().strftime("%Y-%m-%d %H:%M")]
+        head = say_events_today(evs, lang)
+        return {"intent": "next", "speech": (head + " " if head else "") + say_next(items, lang),
+                "items": public(items[:3]), "events": evs}
+    if intent == "agenda":
+        return say_agenda(r.get("from"), r.get("to"), items, lang)
     if intent == "list":
         return {"intent": "list", "speech": say_list(items, lang), "items": public(items)}
     if intent == "done":
@@ -751,7 +861,7 @@ def update_tasks(updates, items, lang, source):
         log("updated (%s): %s %s" % (source, old, {k: v for k, v in body.items() if k != "id"}))
         parts = [title + "."]
         if "due" in body:
-            parts.append(when_words(body["due"]["date"], body["due"].get("time"), lang).capitalize() + ".")
+            parts.append(cap1(when_words(body["due"]["date"], body["due"].get("time"), lang)) + ".")
         if urg in (1, 2, 3):
             parts.append({"ru": {1: "Теперь это срочно.", 2: "Теперь это обычная задача.", 3: "Теперь это не срочно."},
                           "de": {1: "Jetzt dringend.", 2: "Jetzt normal.", 3: "Jetzt nicht dringend."}}[lang][urg])
