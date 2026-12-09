@@ -273,6 +273,7 @@ CONFIG_KEYS=(
   VOICETODO_VOICE
   VOICETODO_PAUSE_IN_CALLS
   VOICETODO_CALENDARS
+  VOICETODO_PAPERLESS
   VOICETODO_BEEP
   VOICETODO_BEEP_END
   VOICETODO_BEEP_VOLUME
@@ -478,6 +479,7 @@ config_default() {
     VOICETODO_VOICE)             echo "" ;;
     VOICETODO_PAUSE_IN_CALLS)    echo 1 ;;
     VOICETODO_CALENDARS)         echo "" ;;
+    VOICETODO_PAPERLESS)         echo 1 ;;
     VOICETODO_BEEP)              echo Glass ;;
     VOICETODO_BEEP_END)          echo Pop ;;
     VOICETODO_BEEP_VOLUME)       echo 5 ;;
@@ -664,6 +666,7 @@ config_hint() {
     VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
     VOICETODO_PAUSE_IN_CALLS)    echo "1 = ignore the wake word while a capture app records a call (meeting recorder), so nothing of a call ends up in iCloud (default 1)" ;;
     VOICETODO_CALENDARS)         echo "Calendars read for 'what is planned this weekend / next week' (comma-separated names, see /health). Empty = all except subscribed ones (holidays); '-' = no calendar (default empty)" ;;
+    VOICETODO_PAPERLESS)         echo "1 = answer questions from the paperless-ngx documents ('сколько стоил матрас') by full-text search with PAPERLESS_OCR_URL/_TOKEN, read only; answers are spoken aloud in the room. 0 = off (default 1)" ;;
     VOICETODO_BEEP)              echo "Sound after the wake word: a name from /System/Library/Sounds (Glass, Ping, Hero, Submarine, Funk, Tink, …) or a full path (default Glass)" ;;
     VOICETODO_BEEP_END)          echo "Sound when the recording ends (the command was heard), same naming as VOICETODO_BEEP; empty = none (default Pop)" ;;
     VOICETODO_BEEP_VOLUME)       echo "afplay volume of both sounds, 1 = normal, 5 = much louder (default 5)" ;;

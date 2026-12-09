@@ -309,9 +309,17 @@ def ensure_output_volume():
         log("cannot check the output volume: %s" % e)
 
 
+SAY_LOCK = threading.Lock()
+
+
 def say(text):
     if not text:
         return
+    with SAY_LOCK:
+        _say(text)
+
+
+def _say(text):
     args = ["/usr/bin/say", "-v", VOICE]
     if AUDIO_OUT:
         args += ["-a", AUDIO_OUT]
@@ -453,6 +461,10 @@ def handle(mic, arr, doa):
         log("empty transcript")
         return
     log("heard: %s" % text)
+    # Document questions take a while: say so instead of leaving a long silence.
+    waiting = threading.Timer(4.0, lambda: say("Секунду, ищу."))
+    waiting.daemon = True
+    waiting.start()
     try:
         r = http_json(API + "/api/command", {"text": text, "source": "wohnzimmer"}, timeout=120)
     except HTTPError as e:
@@ -463,6 +475,7 @@ def handle(mic, arr, doa):
     except (URLError, OSError) as e:
         log("voicetodo service not reachable: %s" % e)
         r = {"speech": "Список дел сейчас недоступен."}
+    waiting.cancel()
     speech = r.get("speech") or ""
     log("answer (%s): %s" % (r.get("intent"), speech))
     if speech:

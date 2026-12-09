@@ -29,7 +29,7 @@ import time
 import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 PORT = int(os.environ.get("VOICETODO_PORT") or 8766)
@@ -44,6 +44,11 @@ QUICK_MIN = int(os.environ.get("VOICETODO_QUICK_MIN") or 15)
 # Calendars read for "what is planned": comma list of names; empty = all except subscribed
 # ones (holiday calendars). "-" = no calendar at all.
 CALENDARS = (os.environ.get("VOICETODO_CALENDARS") or "").strip()
+# Document questions: paperless-ngx full-text search (read only), URL/token from the wrapper.
+PAPERLESS_URL = (os.environ.get("VOICETODO_PAPERLESS_URL") or "").rstrip("/")
+PAPERLESS_TOKEN = os.environ.get("VOICETODO_PAPERLESS_TOKEN") or ""
+DOC_MAX = 5          # documents per answer
+DOC_CHARS = 3000     # characters per document into the prompt (excerpts around the hits)
 SCAN_SEC = 60          # full scan at least this often, besides the bridge's change counter
 UNDO_MIN = 15          # "undo" only reaches entries added within this many minutes
 
@@ -139,12 +144,13 @@ def events(day_from, day_to):
 SYSTEM = """You keep a family's shared to-do list (Apple Reminders). People speak Russian, German or both mixed in one sentence. Speech recognition often writes German words in Cyrillic letters ("рейфенвексель" = "Reifenwechsel", "термин" = "Termin", "штойерэрклерунг" = "Steuererklärung") and sometimes mishears words.
 
 Reply with ONE JSON object only:
-{"intent": "add|update|next|agenda|list|done|undo|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "from": null, "to": null}
+{"intent": "add|update|next|agenda|docs|list|done|undo|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "from": null, "to": null, "queries": [], "question": null}
 
 intent:
 - add: the input names one or more things to do, remember or buy. Every separate task is one entry in "tasks".
 - next: asks what to do first / next / what is most important / what to do now or today, without naming another period.
 - agenda: asks what is planned or what is going on for a day or period ("что у нас на выходных", "что на следующей неделе", "какие планы на завтра", "was steht am Wochenende an", "was haben wir nächste Woche"). "from" and "to" = first and last day, "YYYY-MM-DD"; use the Weekend / This week / Next week lines below.
+- docs: a question whose answer is in the family's own papers — invoices, receipts, contracts, insurance, letters, warranties, manuals ("сколько стоил матрас", "когда мы покупали колёса для машины", "wann läuft der Handyvertrag aus", "какой номер договора страховки"). "question" = the question in full words; "queries" = one to three full-text searches for the document archive. The documents are mostly German, some Russian: write German keywords (also when asked in Russian), word stems with * ("matratz*"), synonyms joined with OR, no dates.
 - list: asks what is on the list or how many tasks there are.
 - update: changes or adds a detail of a task that is ALREADY on the open list (a time, a day, the urgency, the wording, who does it) — "задача … будет в два часа", "перенеси … на завтра", "das mit dem Arzt ist dringend". "update" = [{"n": number of that open task, "title": null, "due": null, "time": null, "urgency": null, "assignee": null}] with only the changed fields filled. A time without a day: due stays null (the task keeps its day). Never use add for a task that is already on the list.
 - done: says a task is finished. "done" = the numbers of the matching open tasks.
@@ -176,6 +182,10 @@ Input (open tasks: 1. Купить молоко 2. Забрать посылку
 {"intent": "done", "lang": "ru", "tasks": [], "update": [], "done": [1]}
 Input (open tasks: 1. Купить молоко 2. Забрать посылку (due 2026-03-06)): "посылку забрать в пятницу в три часа, это срочно"
 {"intent": "update", "lang": "ru", "tasks": [], "update": [{"n": 2, "title": null, "due": "2026-03-06", "time": "15:00", "urgency": 1, "assignee": null}], "done": []}
+Input: "сколько стоил матрас?"
+{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Сколько стоил матрас?", "queries": ["matratz*", "bett* OR lattenrost* OR boxspring*"]}
+Input: "когда мы покупали колёса для машины и за сколько?"
+{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Когда мы покупали колёса для машины и сколько они стоили?", "queries": ["reifen* OR kompletträder OR felge*", "radwechsel OR reifenwechsel"]}
 Input: "…и тогда он сказал, что всё будет хорошо"
 {"intent": "none", "lang": "ru", "tasks": [], "done": []}"""
 
@@ -202,8 +212,8 @@ def parse_json_reply(raw):
         raise ValueError("%s — reply: %r" % (first, raw[:200]))
 
 
-def llm(user, max_tokens=700):
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+def llm(user, max_tokens=700, system=None):
+    messages = [{"role": "system", "content": system or SYSTEM}, {"role": "user", "content": user}]
     for attempt in (1, 2):
         body = {"model": AI_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0.2,
                 "response_format": {"type": "json_object"}}
@@ -712,6 +722,17 @@ def spoken(text, lang):
         return "%s %s" % (ru_num(h), "ноль-ноль" if mi == 0 else ru_num(mi, "f"))
 
     t = re.sub(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", clock, t)
+
+    def money(m):
+        euros = int(m.group(1).replace(".", "").replace(" ", ""))
+        cents = int(m.group(2) or 0)
+        if lang == "de":
+            out = "%s Euro" % de_num(euros)
+            return out + (" %s Cent" % de_num(cents) if cents else "")
+        out = "%s %s" % (ru_num(euros), ru_plural(euros, "евро", "евро", "евро"))
+        return out + (" %s %s" % (ru_num(cents), ru_plural(cents, "цент", "цента", "центов")) if cents else "")
+
+    t = re.sub(r"(\d{1,3}(?:[. ]\d{3})*|\d+)(?:,(\d{2}))?\s*(?:€|EUR\b|евро\b|Euro\b)", money, t)
     t = re.sub(r"\b\d{1,4}\b", lambda m: de_num(int(m.group(0))) if lang == "de" else ru_num(int(m.group(0))), t)
     return re.sub(r"\s{2,}", " ", t).strip()
 
@@ -793,6 +814,8 @@ def _do_command(text, source, mode):
                 "items": public(items[:3]), "events": evs}
     if intent == "agenda":
         return say_agenda(r.get("from"), r.get("to"), items, lang)
+    if intent == "docs":
+        return answer_from_documents(r.get("question") or text, r.get("queries") or [], lang)
     if intent == "list":
         return {"intent": "list", "speech": say_list(items, lang), "items": public(items)}
     if intent == "done":
@@ -873,6 +896,126 @@ def update_tasks(updates, items, lang, source):
                 "speech": "Не нашла такую задачу." if lang == "ru" else "Diese Aufgabe habe ich nicht gefunden."}
     renumber()
     return {"intent": "update", "lang": lang, "speech": ("Изменила: " if lang == "ru" else "Geändert: ") + " ".join(said)}
+
+
+# --- documents (paperless-ngx) -----------------------------------------------------------
+
+DOCS_SYSTEM = """You answer a family member's spoken question from the family's own scanned documents (paperless-ngx archive). Use ONLY the document excerpts given. Never guess and never use outside knowledge for facts.
+
+Reply with ONE JSON object: {"answer": "...", "found": true, "docs": [ids of the documents you used]}
+
+answer: in the language given (ru or de), one to three short sentences that a speech synthesizer reads aloud. Write EVERY number, amount, date, unit and abbreviation out in full words with correct grammar (Russian: "шестьсот сорок девять евро девяносто центов", "в марте две тысячи двадцать пятого года"; German: "sechshundertneunundvierzig Euro", "im März zweitausendfünfundzwanzig"). No digits, no symbols, no lists. Name the shop or sender and the date when it helps. If several documents fit, answer from the most likely one and say briefly that there are more. If the excerpts do not answer the question: found false and say in one sentence that you did not find it in the documents."""
+
+_names = {"ts": 0.0, "correspondents": {}, "document_types": {}}
+
+
+def paperless(path, timeout=30):
+    req = Request(PAPERLESS_URL + path, headers={"Authorization": "Token " + PAPERLESS_TOKEN,
+                                                 "Accept": "application/json; version=9"})
+    try:
+        with urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except HTTPError as e:
+        raise RuntimeError("paperless %s: HTTP %s" % (path.split("?")[0], e.code))
+    except (URLError, socket.timeout, ConnectionError) as e:
+        raise Transient("paperless not reachable (%s)" % getattr(e, "reason", e))
+
+
+def paperless_names():
+    """id → name of correspondents and document types, cached for an hour."""
+    if time.time() - _names["ts"] > 3600:
+        for kind in ("correspondents", "document_types"):
+            d = paperless("/api/%s/?page_size=100000&fields=id,name" % kind)
+            _names[kind] = {x["id"]: x["name"] for x in d.get("results") or []}
+        _names["ts"] = time.time()
+    return _names
+
+
+def query_terms(queries):
+    """Plain search words (lower case, without operators; a trailing * = prefix)."""
+    out = []
+    for q in queries:
+        for w in re.findall(r"[\w*]+", q.lower()):
+            if w in ("or", "and", "not") or len(w.strip("*")) < 3:
+                continue
+            out.append(w)
+    return out
+
+
+def excerpt(content, terms, limit=DOC_CHARS):
+    """The document's head plus windows around the search hits — whole when short."""
+    content = re.sub(r"[ \t]+", " ", content or "")
+    if len(content) <= limit:
+        return content
+    low = content.lower()
+    spans = [(0, 600)]
+    for w in terms:
+        pat = re.escape(w.rstrip("*")) + (r"\w*" if w.endswith("*") else r"\b")
+        for m in list(re.finditer(r"\b" + pat, low))[:6]:
+            spans.append((max(0, m.start() - 450), m.end() + 450))
+    spans.sort()
+    merged = []
+    for a, b in spans:
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    out, used = [], 0
+    for a, b in merged:
+        piece = content[a:b]
+        if used + len(piece) > limit:
+            piece = piece[:max(0, limit - used)]
+        if piece:
+            out.append(piece)
+            used += len(piece)
+        if used >= limit:
+            break
+    return " … ".join(out)
+
+
+def search_documents(queries):
+    found = {}
+    for q in queries[:3]:
+        q = (q or "").strip()
+        if not q:
+            continue
+        d = paperless("/api/documents/?" + urlencode({"query": q, "page_size": DOC_MAX,
+                                                       "fields": "id,title,created,correspondent,document_type,content"}))
+        for x in d.get("results") or []:
+            score = (x.get("__search_hit__") or {}).get("score") or 0
+            if x["id"] not in found or score > found[x["id"]][0]:
+                found[x["id"]] = (score, x)
+    return [x for _s, x in sorted(found.values(), key=lambda v: -v[0])][:DOC_MAX]
+
+
+def answer_from_documents(question, queries, lang):
+    if not (PAPERLESS_URL and PAPERLESS_TOKEN):
+        return {"intent": "docs", "lang": lang, "speech": "Документы мне не доступны." if lang == "ru"
+                else "Auf die Dokumente habe ich keinen Zugriff."}
+    queries = [q for q in queries if isinstance(q, str) and q.strip()] or [question]
+    docs = search_documents(queries)
+    log("docs: %r → %s" % (queries, [d["id"] for d in docs]))
+    if not docs:
+        return {"intent": "docs", "lang": lang, "docs": [],
+                "speech": "В документах ничего не нашла." if lang == "ru" else "In den Dokumenten habe ich nichts gefunden."}
+    names, terms = paperless_names(), query_terms(queries)
+    blocks = []
+    for d in docs:
+        blocks.append("[Document %d] %s\nDate: %s | From: %s | Type: %s\n%s" % (
+            d["id"], d.get("title") or "", (d.get("created") or "")[:10],
+            names["correspondents"].get(d.get("correspondent"), "-"),
+            names["document_types"].get(d.get("document_type"), "-"),
+            excerpt(d.get("content"), terms)))
+    user = "%s\nLanguage: %s\nQuestion: %s\n\n%s" % (now_line().split("\n")[0], lang, question, "\n\n".join(blocks))
+    r = llm(user, max_tokens=400, system=DOCS_SYSTEM)
+    answer = (r.get("answer") or "").strip() if isinstance(r, dict) else ""
+    if not answer:
+        answer = "В документах ничего не нашла." if lang == "ru" else "In den Dokumenten habe ich nichts gefunden."
+    used = [i for i in (r.get("docs") or []) if isinstance(i, int)] if isinstance(r, dict) else []
+    log("docs answer (%s): %s" % (used, answer[:200]))
+    return {"intent": "docs", "lang": lang, "speech": answer,
+            "docs": [{"id": d["id"], "title": d.get("title"), "url": "%s/documents/%d/details" % (PAPERLESS_URL, d["id"])}
+                     for d in docs if not used or d["id"] in used]}
 
 
 def do_undo(lang="ru"):
