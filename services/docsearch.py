@@ -256,7 +256,28 @@ def parse_json_reply(raw):
     try:
         return json.loads(s, strict=False)
     except ValueError:
+        pass
+    try:
+        return json.loads(_requote_lists(s), strict=False)
+    except ValueError:
         raise ValueError("%s — reply: %r" % (first, raw[:200]))
+
+
+def _requote_lists(s):
+    """["a", b, c"] → ["a", "b", "c"]: gemma sometimes drops the quotes around Cyrillic list
+    items. Last resort only — it would split an item that contains a comma."""
+    def fix(m):
+        out = []
+        for part in m.group(1).split(","):
+            p = part.strip()
+            if not p:
+                continue
+            if re.fullmatch(r"-?\d+(?:\.\d+)?|true|false|null", p):
+                out.append(p)
+            else:
+                out.append(json.dumps(p.strip('"').strip(), ensure_ascii=False))
+        return "[" + ", ".join(out) + "]"
+    return re.sub(r"\[([^\[\]{}]*)\]", fix, s)
 
 
 def llm(messages, max_tokens, timeout=300, tag="AI", temperature=0.2):
