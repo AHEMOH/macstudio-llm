@@ -55,6 +55,9 @@ API = "http://127.0.0.1:%s" % (os.environ.get("VOICETODO_PORT") or "8766")
 STT_URL = "http://127.0.0.1:%s/v1/audio/transcriptions" % (os.environ.get("VOICESTT_PUBLIC_PORT") or "5006")
 MEETINGS_URL = ("http://127.0.0.1:%s/api/status" % (os.environ.get("MEETINGS_PORT") or "8765")
                 if os.environ.get("INSTALL_MEETINGS") == "1" else "")
+# The document search pauses its background LLM work for a while after a wake word.
+DOCSEARCH_BUSY_URL = ("http://127.0.0.1:%s/api/busy" % (os.environ.get("DOCSEARCH_PORT") or "8767")
+                      if os.environ.get("INSTALL_DOCSEARCH") == "1" else "")
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 LIBUSB = "/opt/homebrew/lib/libusb-1.0.dylib"
 _beep = os.environ.get("VOICETODO_BEEP") or "Glass"
@@ -338,6 +341,19 @@ def http_json(url, body=None, timeout=60, headers=None):
         return json.loads(r.read().decode("utf-8"))
 
 
+def docsearch_busy():
+    """Fire and forget: tell the document search that the GPU is needed now."""
+    if not DOCSEARCH_BUSY_URL:
+        return
+
+    def post():
+        try:
+            http_json(DOCSEARCH_BUSY_URL, body={}, timeout=2)
+        except Exception:
+            pass
+    threading.Thread(target=post, daemon=True).start()
+
+
 def in_call():
     if not (PAUSE_IN_CALLS and MEETINGS_URL):
         return False
@@ -443,6 +459,7 @@ def handle(mic, arr, doa):
         log("wake word ignored: a call is being recorded")
         return
     log("wake word (direction %s)" % ("%d°" % here if here is not None else "?"))
+    docsearch_busy()
     arr.mono(Array.RECORDING)
     beep()
     pcm = record(mic)

@@ -47,6 +47,11 @@ CALENDARS = (os.environ.get("VOICETODO_CALENDARS") or "").strip()
 # Document questions: paperless-ngx full-text search (read only), URL/token from the wrapper.
 PAPERLESS_URL = (os.environ.get("VOICETODO_PAPERLESS_URL") or "").rstrip("/")
 PAPERLESS_TOKEN = os.environ.get("VOICETODO_PAPERLESS_TOKEN") or ""
+# The own document index (com.local.docsearch, INSTALL_DOCSEARCH): searched first; the
+# paperless full-text search stays the fallback when it is off, unreachable or finds nothing.
+DOCSEARCH = os.environ.get("VOICETODO_DOCSEARCH", "0") == "1"
+DOCSEARCH_URL = "http://127.0.0.1:%s" % (os.environ.get("VOICETODO_DOCSEARCH_PORT") or "8767")
+DOCSEARCH_TOKEN = os.environ.get("VOICETODO_DOCSEARCH_TOKEN") or ""
 DOC_MAX = 6          # documents per answer
 DOC_CHARS = 2500     # characters per document into the prompt (excerpts around the hits)
 SCAN_SEC = 60          # full scan at least this often, besides the bridge's change counter
@@ -992,25 +997,66 @@ def search_documents(queries):
     return [x for _s, x in sorted(found.values(), key=lambda v: -v[0])][:DOC_MAX]
 
 
+def index_documents(question, queries):
+    """The own document index (docsearch: meaning + keywords, reranked). Returns
+    [{id, title, url, block}], or None when the index is not reachable."""
+    kws = []
+    for w in query_terms(queries):
+        w = w.strip("*")
+        if len(w) >= 3 and w not in kws:
+            kws.append(w)
+    body = json.dumps({"query": question, "keywords": kws[:12], "limit": DOC_MAX}).encode("utf-8")
+    req = Request(DOCSEARCH_URL + "/api/search", data=body, headers={
+        "Content-Type": "application/json", "Authorization": "Bearer " + DOCSEARCH_TOKEN})
+    try:
+        with urlopen(req, timeout=30) as r:
+            d = json.loads(r.read().decode("utf-8"))
+    except (URLError, socket.timeout, ConnectionError, ValueError) as e:
+        log("docs: own index unavailable (%s), using the paperless full-text search" % getattr(e, "reason", e))
+        return None
+    out = []
+    for h in d.get("hits") or []:
+        head = "Date: %s | From: %s | Type: %s" % ((h.get("date") or "")[:10], h.get("correspondent") or "-",
+                                                   h.get("type") or "-")
+        if h.get("amount"):
+            head += " | Amount: %s" % h["amount"]
+        text = "\n...\n".join((p.get("text") or "") for p in h.get("passages") or [])
+        out.append({"id": h["doc_id"], "title": h.get("title") or "", "url": h.get("url"),
+                    "block": "[Document %d] %s\n%s\n%s" % (h["doc_id"], h.get("title") or "", head, text)})
+    log("docs: index %r -> %s (low confidence: %s, %s ms)" % (kws, [x["id"] for x in out],
+                                                              d.get("low_confidence"), d.get("took_ms")))
+    return out
+
+
+def fulltext_documents(queries):
+    """paperless' own full-text search (the fallback): [{id, title, url, block}]."""
+    found = search_documents(queries)
+    log("docs: full text %r -> %s" % (queries, [d["id"] for d in found]))
+    if not found:
+        return []
+    names, terms = paperless_names(), query_terms(queries)
+    return [{"id": d["id"], "title": d.get("title") or "", "url": "%s/documents/%d/details" % (PAPERLESS_URL, d["id"]),
+             "block": "[Document %d] %s\nDate: %s | From: %s | Type: %s\n%s" % (
+                 d["id"], d.get("title") or "", (d.get("created") or "")[:10],
+                 names["correspondents"].get(d.get("correspondent"), "-"),
+                 names["document_types"].get(d.get("document_type"), "-"),
+                 excerpt(d.get("content"), terms))}
+            for d in found]
+
+
 def answer_from_documents(question, queries, lang):
     if not (PAPERLESS_URL and PAPERLESS_TOKEN):
         return {"intent": "docs", "lang": lang, "speech": "Документы мне не доступны." if lang == "ru"
                 else "Auf die Dokumente habe ich keinen Zugriff."}
     queries = [q for q in queries if isinstance(q, str) and q.strip()] or [question]
-    docs = search_documents(queries)
-    log("docs: %r → %s" % (queries, [d["id"] for d in docs]))
+    docs = index_documents(question, queries) if (DOCSEARCH and DOCSEARCH_TOKEN) else None
+    if not docs:   # index off, unreachable or without a hit
+        docs = fulltext_documents(queries)
     if not docs:
         return {"intent": "docs", "lang": lang, "docs": [],
                 "speech": "В документах ничего не нашла." if lang == "ru" else "In den Dokumenten habe ich nichts gefunden."}
-    names, terms = paperless_names(), query_terms(queries)
-    blocks = []
-    for d in docs:
-        blocks.append("[Document %d] %s\nDate: %s | From: %s | Type: %s\n%s" % (
-            d["id"], d.get("title") or "", (d.get("created") or "")[:10],
-            names["correspondents"].get(d.get("correspondent"), "-"),
-            names["document_types"].get(d.get("document_type"), "-"),
-            excerpt(d.get("content"), terms)))
-    user = "%s\nLanguage: %s\nQuestion: %s\n\n%s" % (now_line().split("\n")[0], lang, question, "\n\n".join(blocks))
+    user = "%s\nLanguage: %s\nQuestion: %s\n\n%s" % (now_line().split("\n")[0], lang, question,
+                                                    "\n\n".join(d["block"] for d in docs))
     r = llm(user, max_tokens=400, system=DOCS_SYSTEM)
     answer = (r.get("answer") or "").strip() if isinstance(r, dict) else ""
     if not answer:
@@ -1018,8 +1064,7 @@ def answer_from_documents(question, queries, lang):
     used = [i for i in (r.get("docs") or []) if isinstance(i, int)] if isinstance(r, dict) else []
     log("docs answer (%s): %s" % (used, answer[:200]))
     return {"intent": "docs", "lang": lang, "speech": answer,
-            "docs": [{"id": d["id"], "title": d.get("title"), "url": "%s/documents/%d/details" % (PAPERLESS_URL, d["id"])}
-                     for d in docs if not used or d["id"] in used]}
+            "docs": [{"id": d["id"], "title": d["title"], "url": d["url"]} for d in docs if not used or d["id"] in used]}
 
 
 def do_undo(lang="ru"):

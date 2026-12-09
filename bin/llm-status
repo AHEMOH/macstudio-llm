@@ -41,6 +41,8 @@ LABELS=(
   "com.local.paperless.ocr"
   "com.local.beszel.agent"
   "com.local.meetings"
+  "com.local.voicetodo"
+  "com.local.docsearch"
   "com.local.llm.watchdog"
   "com.local.preventsleep"
   "com.local.iogpu.wiredlimit"

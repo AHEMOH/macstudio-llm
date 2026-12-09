@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.local.docsearch</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/start-docsearch.sh</string>
+  </array>
+  <!-- Own search index over paperless-ngx (read only): change detection, LLM enrichment
+       in DOCSEARCH_WORK_HOURS, search page + API + MCP on DOCSEARCH_PORT. -->
+  <key>UserName</key><string>@TARGET_USER@</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <!-- Values here (not only in the conf) so a change produces a plist diff -> reload.
+       DOCSEARCH_EMBED_ID is part of the embedding cache key: a new ALIAS_EMBED re-embeds
+       everything by itself. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>DOCSEARCH_PORT</key><string>@DOCSEARCH_PORT@</string>
+    <key>DOCSEARCH_DATA_DIR</key><string>@DOCSEARCH_DATA_DIR@</string>
+    <key>DOCSEARCH_TOKEN</key><string>@DOCSEARCH_TOKEN@</string>
+    <key>DOCSEARCH_WORK_HOURS</key><string>@DOCSEARCH_WORK_HOURS@</string>
+    <key>DOCSEARCH_EXCLUDE_TAGS</key><string>@DOCSEARCH_EXCLUDE_TAGS@</string>
+    <key>DOCSEARCH_EMBED_ID</key><string>@ALIAS_EMBED@</string>
+    <key>DOCSEARCH_PAPERLESS_URL</key><string>@PAPERLESS_OCR_URL@</string>
+  </dict>
+  <key>StandardOutPath</key><string>/var/log/macstudio/docsearch.log</string>
+  <key>StandardErrorPath</key><string>/var/log/macstudio/docsearch.log</string>
+</dict>
+</plist>

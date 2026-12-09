@@ -42,6 +42,8 @@ label_for() {
     paperless)       echo com.local.paperless.ocr ;;
     beszel)          echo com.local.beszel.agent ;;
     meetings)        echo com.local.meetings ;;
+    voicetodo)       echo com.local.voicetodo ;;
+    docsearch)       echo com.local.docsearch ;;
     *)             echo "" ;;
   esac
 }
@@ -50,11 +52,11 @@ ALL_SHORT_NAMES=(main litellm immich-proxy immich docling-proxy docling \
                  images-proxy images \
                  voicestt-proxy voicestt voicetts-proxy voicetts voicewyoming-proxy \
                  node silicon ondemand watchdog preventsleep \
-                 dashboard mqtt vncfilter novnc paperless beszel meetings)
+                 dashboard mqtt vncfilter novnc paperless beszel meetings voicetodo docsearch)
 ALL_ALWAYS_ON=(main litellm immich-proxy docling-proxy images-proxy \
                voicestt-proxy voicetts-proxy voicewyoming-proxy \
                node silicon ondemand watchdog preventsleep \
-               dashboard mqtt vncfilter novnc paperless beszel meetings)
+               dashboard mqtt vncfilter novnc paperless beszel meetings voicetodo docsearch)
 
 implicit_all=0
 if [ $# -eq 0 ] || [ "${1:-}" = all ]; then

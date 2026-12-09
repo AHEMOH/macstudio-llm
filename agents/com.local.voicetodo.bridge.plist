@@ -24,6 +24,10 @@
     <!-- 1 = also ask for the microphone and run the wake-word listener
          (start-voicetodo-listener.sh) as a child, so it inherits the grant. -->
     <key>VOICETODO_LISTEN</key><string>@VOICETODO_LISTEN@</string>
+    <!-- The listener tells the document search about a wake word (POST /api/busy), so
+         its background LLM work pauses while somebody talks to the assistant. -->
+    <key>INSTALL_DOCSEARCH</key><string>@INSTALL_DOCSEARCH@</string>
+    <key>DOCSEARCH_PORT</key><string>@DOCSEARCH_PORT@</string>
   </dict>
   <key>StandardOutPath</key><string>/var/log/macstudio/voicetodo-bridge.log</string>
   <key>StandardErrorPath</key><string>/var/log/macstudio/voicetodo-bridge.log</string>

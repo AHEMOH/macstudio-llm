@@ -24,6 +24,10 @@
     <key>VOICETODO_QUICK_MIN</key><string>@VOICETODO_QUICK_MIN@</string>
     <key>VOICETODO_ASSIGNEE_TAG</key><string>@VOICETODO_ASSIGNEE_TAG@</string>
     <key>VOICETODO_NUMBERING</key><string>@VOICETODO_NUMBERING@</string>
+    <!-- Document questions go to the own index first (com.local.docsearch). -->
+    <key>VOICETODO_DOCSEARCH</key><string>@INSTALL_DOCSEARCH@</string>
+    <key>VOICETODO_DOCSEARCH_PORT</key><string>@DOCSEARCH_PORT@</string>
+    <key>VOICETODO_DOCSEARCH_TOKEN</key><string>@DOCSEARCH_TOKEN@</string>
   </dict>
   <key>StandardOutPath</key><string>/var/log/macstudio/voicetodo.log</string>
   <key>StandardErrorPath</key><string>/var/log/macstudio/voicetodo.log</string>

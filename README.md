@@ -106,6 +106,17 @@ raise a couple of config keys.
   agents get anonymised briefs over MCP (`/mcp`, token). Everything stays on the Mac (Parakeet + FluidAudio on the Neural Engine, the
   local LLM through the gateway).
   See [INTEGRATIONS.md](INTEGRATIONS.md#meeting-recorder-install_meetings).
+- **Document search over paperless-ngx** is **opt-in** (`INSTALL_DOCSEARCH=1`, off by
+  default, needs the MLX stack and the paperless-ocr URL/token): an own search index that
+  finds documents by meaning, not only by literal words ("how much was the mattress?"
+  finds an IKEA invoice that only says "HÖVÅG"). Hybrid vector + keyword + trigram search,
+  reranked; the local model adds a short summary, generic terms and a context sentence to
+  every document and passage — only inside `DOCSEARCH_WORK_HOURS` (9–19), nights stay
+  quiet. Every change in paperless (new, edited text, metadata, renamed tags or
+  correspondents, deleted, restored) is picked up within a minute or at the next
+  10-minute reconcile. Search page, JSON API and **MCP** for Open WebUI or other agents on
+  `http://mac.home.arpa:8767` (token). The voice to-do answers document questions from it.
+  See [INTEGRATIONS.md](INTEGRATIONS.md#document-search-over-paperless-ngx-install_docsearch).
 - **Web dashboard** (on by default, `INSTALL_DASHBOARD=1`): browser control of
   the whole box on `http://mac.home.arpa:8090` — models (download with live
   progress, switch main/embed/rerank), services (restart/stop/wake +
@@ -159,6 +170,10 @@ Opt-in meeting recorder (INSTALL_MEETINGS=1, off by default, needs INSTALL_VOICE
   com.local.meetings.capture                LaunchAgent in the auto-login session:
                                              records the USB mic (macOS mic permission)
   clients/windows, clients/macos            Teams-call recorders for other computers → /api/ingest
+
+Opt-in document search (INSTALL_DOCSEARCH=1, off by default, needs INSTALL_MLX=1):
+  com.local.docsearch              :8767    own index over paperless-ngx (read only):
+                                             search page, /api/*, /mcp (token)
 
 One-shot at boot:
   com.local.iogpu.wiredlimit                sets iogpu.wired_limit_mb
@@ -510,6 +525,12 @@ use the menu) to change a live box.
 | `MEETINGS_AUDIO_RETENTION_DAYS` | `30` | Delete meeting audio after N days (transcripts stay; 0 = keep) |
 | `MEETINGS_KEEP_STEREO` | `1` | Calls: keep mic + call channels separately (`stereo.flac`) to tune the echo gate |
 | `MEETINGS_DATA_DIR` / `MEETINGS_SESSION_USER` | `/Users/Shared/meetings` / `colima-svc` | Data folder; auto-login account that holds the mic permission |
+| `INSTALL_DOCSEARCH` | `0` | Document search over paperless-ngx (own index, page, API, MCP) — **off by default**, needs `INSTALL_MLX=1` and `PAPERLESS_OCR_URL`/`_TOKEN` |
+| `DOCSEARCH_PORT` | `8767` | Search page `/`, API `/api/*`, MCP `/mcp`, `/health` |
+| `DOCSEARCH_TOKEN` | _(generated)_ | Bearer token for the page, API and MCP (created by `--apply`) |
+| `DOCSEARCH_WORK_HOURS` | `9-19` | Hours in which the LLM enrichment and large re-index runs may use the GPU; outside them only new documents are indexed (at most 20 an hour, no LLM) |
+| `DOCSEARCH_EXCLUDE_TAGS` | _(empty)_ | paperless tags whose documents stay out of the index; empty = `PAPERLESS_OCR_SUPERSEDED_TAG` |
+| `DOCSEARCH_DATA_DIR` | `/Users/Shared/docsearch` | The index (SQLite, mode 700 — it holds every document's text) |
 | `WATCHDOG_PRESSURE_THRESHOLD` | `warn` | `warn` or `critical` |
 | `AUTO_ACCEPT` | `0` | `1` = skip "press Enter" prompts in the TUI |
 

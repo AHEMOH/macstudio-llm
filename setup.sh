@@ -61,6 +61,7 @@ ALWAYS_ON_LABELS=(
   com.local.beszel.agent
   com.local.meetings
   com.local.voicetodo
+  com.local.docsearch
 )
 # On-demand backends (KeepAlive=false, RunAtLoad=false)
 ONDEMAND_LABELS=(
@@ -279,6 +280,12 @@ CONFIG_KEYS=(
   VOICETODO_BEEP_VOLUME
   VOICETODO_OUTPUT_VOLUME
   VOICETODO_USB_CONTROL
+  INSTALL_DOCSEARCH
+  DOCSEARCH_PORT
+  DOCSEARCH_DATA_DIR
+  DOCSEARCH_TOKEN
+  DOCSEARCH_WORK_HOURS
+  DOCSEARCH_EXCLUDE_TAGS
   AUTO_ACCEPT
 )
 # Bash-3.2 safe (macOS ships /bin/bash 3.2): lookup functions instead of
@@ -485,6 +492,12 @@ config_default() {
     VOICETODO_BEEP_VOLUME)       echo 5 ;;
     VOICETODO_OUTPUT_VOLUME)     echo 60 ;;
     VOICETODO_USB_CONTROL)       echo 1 ;;
+    INSTALL_DOCSEARCH)           echo 0 ;;
+    DOCSEARCH_PORT)              echo 8767 ;;
+    DOCSEARCH_DATA_DIR)          echo /Users/Shared/docsearch ;;
+    DOCSEARCH_TOKEN)             echo "" ;;
+    DOCSEARCH_WORK_HOURS)        echo 9-19 ;;
+    DOCSEARCH_EXCLUDE_TAGS)      echo "" ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
   esac
@@ -673,6 +686,12 @@ config_hint() {
     VOICETODO_OUTPUT_VOLUME)     echo "If the speakers are muted or at 0 when the listener starts, set them to this volume 0-100 (default 60; empty = never touch)" ;;
     VOICETODO_USB_CONTROL)       echo "1 = use the array's USB controls: direction (TV filter), LED ring (green = speak now), USB reset when the mic stops delivering audio. 0 = audio only (default 1)" ;;
     VOICETODO_NUMBERING)         echo "1 = strict order: 'NN ' in front of every open title, renumbered on every change (sort the list by title). 0 = order by priority only (default 0)" ;;
+    INSTALL_DOCSEARCH)           echo "1 = own search index over the paperless-ngx documents (read only, PAPERLESS_OCR_URL/_TOKEN): hybrid vector + keyword search with rerank, LLM-enriched passages, change detection every minute. Search page, API and MCP (Open WebUI) on DOCSEARCH_PORT with DOCSEARCH_TOKEN. Needs INSTALL_MLX (embed/rerank/main-fast)" ;;
+    DOCSEARCH_PORT)              echo "Port of the document search: page /, API /api/*, MCP /mcp, /health (default 8767)" ;;
+    DOCSEARCH_DATA_DIR)          echo "Index of the document search, SQLite (default /Users/Shared/docsearch, owner TARGET_USER, mode 700)" ;;
+    DOCSEARCH_TOKEN)             echo "Bearer token for the search page, /api/* and /mcp. Empty = generated on --apply" ;;
+    DOCSEARCH_WORK_HOURS)        echo "Hours in which the LLM enrichment and big re-index runs may use the GPU, e.g. 9-19. Outside them only new documents are indexed (no LLM, at most 20 an hour) (default 9-19)" ;;
+    DOCSEARCH_EXCLUDE_TAGS)      echo "Comma-separated paperless tags whose documents stay out of the index. Empty = PAPERLESS_OCR_SUPERSEDED_TAG (ocr:superseded)" ;;
     *)                           echo "" ;;
   esac
 }
@@ -861,6 +880,7 @@ motd_services() {
   [ "${INSTALL_DASHBOARD:-1}" = 1 ] && web+=("dashboard http://$(/bin/hostname 2>/dev/null || echo localhost):${DASHBOARD_PORT:-8090}")
   [ "${INSTALL_MEETINGS:-0}" = 1 ] && web+=("meetings :${MEETINGS_PORT:-8765}")
   [ "${INSTALL_VOICETODO:-0}" = 1 ] && web+=("voice to-do :${VOICETODO_PORT:-8766}")
+  [ "${INSTALL_DOCSEARCH:-0}" = 1 ] && web+=("docsearch :${DOCSEARCH_PORT:-8767}")
   if [ "${INSTALL_REMOTE:-1}" = 1 ]; then
     web+=("VNC :5900")
     [ "${INSTALL_NOVNC:-1}" = 1 ] && web+=("noVNC :${NOVNC_PORT:-6080}")
@@ -976,6 +996,8 @@ load_config() {
         [ "${INSTALL_MEETINGS:-0}" = 1 ] || continue ;;
       com.local.voicetodo)
         [ "${INSTALL_VOICETODO:-0}" = 1 ] || continue ;;
+      com.local.docsearch)
+        [ "${INSTALL_DOCSEARCH:-0}" = 1 ] || continue ;;
     esac
     ACTIVE_LABELS+=("$_lbl")
   done
@@ -1034,6 +1056,7 @@ label_log() {
     com.local.beszel.agent)      echo "$LOG_DIR/beszel-agent.log" ;;
     com.local.meetings)          echo "$LOG_DIR/meetings.log" ;;
     com.local.voicetodo)         echo "$LOG_DIR/voicetodo.log" ;;
+    com.local.docsearch)         echo "$LOG_DIR/docsearch.log" ;;
     *) echo "$LOG_DIR/${1#com.local.}.log" ;;
   esac
 }
@@ -3047,6 +3070,7 @@ service_py_label() {
     paperless-ocr.py)      echo com.local.paperless.ocr ;;
     meetings-server.py)    echo com.local.meetings ;;
     voicetodo.py)          echo com.local.voicetodo ;;
+    docsearch.py)          echo com.local.docsearch ;;
     vnc-secfilter.py)      echo com.local.vncfilter ;;
     *) echo "" ;;
   esac
@@ -3098,6 +3122,11 @@ render_services() {
   if [ -f "$REPO_DIR/services/meetings-ui.html" ] \
      && install_if_different "$REPO_DIR/services/meetings-ui.html" "$LIBEXEC_DIR/meetings-ui.html" 644; then
     changed=$((changed+1)); ok "updated $LIBEXEC_DIR/meetings-ui.html"
+  fi
+  # And the document search page (docsearch.py reads it per request).
+  if [ -f "$REPO_DIR/services/docsearch-ui.html" ] \
+     && install_if_different "$REPO_DIR/services/docsearch-ui.html" "$LIBEXEC_DIR/docsearch-ui.html" 644; then
+    changed=$((changed+1)); ok "updated $LIBEXEC_DIR/docsearch-ui.html"
   fi
   # A .py-only change doesn't touch the plist, so render_all_plists sees no
   # diff and never restarts the daemon — it would keep running stale code.
@@ -3190,6 +3219,10 @@ render_all_plists() {
         # Voice to-do logic + LAN API (stdlib python, TARGET_USER). Reminders access goes
         # through the LaunchAgent com.local.voicetodo.bridge (ensure_voicetodo_bridge).
         [ "${INSTALL_VOICETODO:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
+      com.local.docsearch)
+        # Own search index over paperless-ngx (stdlib python, TARGET_USER). The index in
+        # DOCSEARCH_DATA_DIR is kept when it is switched off.
+        [ "${INSTALL_DOCSEARCH:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
     esac
     local before_hash; before_hash=$(hash_file "$dst")
     render_template "$src" "$dst" 644 root:wheel || true
@@ -3723,6 +3756,42 @@ voicetodo_apply_warnings() {
   fi
 }
 
+# --- Document search (INSTALL_DOCSEARCH) -------------------------------------
+# com.local.docsearch: stdlib daemon (TARGET_USER) with its own SQLite index over the
+# paperless-ngx documents in DOCSEARCH_DATA_DIR (700 - it holds every document's full
+# text). One token guards the page, /api/* and /mcp alike.
+ensure_docsearch_dirs() {
+  [ "${INSTALL_DOCSEARCH:-0}" = 1 ] || return 0
+  if [ -z "${DOCSEARCH_TOKEN:-}" ]; then
+    local t; t=$(/usr/bin/openssl rand -hex 24 2>/dev/null)
+    if [ -n "$t" ]; then
+      DOCSEARCH_TOKEN=$t
+      save_config_key DOCSEARCH_TOKEN "$DOCSEARCH_TOKEN"
+      export DOCSEARCH_TOKEN
+      ok "generated DOCSEARCH_TOKEN (in $CONF_FILE)"
+    else
+      warn "openssl rand failed - DOCSEARCH_TOKEN not generated (the search refuses every request)"
+    fi
+  fi
+  local d="${DOCSEARCH_DATA_DIR:-/Users/Shared/docsearch}"
+  /bin/mkdir -p "$d"
+  /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d"
+  /bin/chmod 700 "$d"
+}
+
+docsearch_apply_warnings() {
+  [ "${INSTALL_DOCSEARCH:-0}" = 1 ] || return 0
+  if [ "${INSTALL_MLX:-1}" != 1 ]; then
+    warn "INSTALL_DOCSEARCH=1 but INSTALL_MLX=0 - the document search needs the gateway's embed/rerank/main-fast"
+  fi
+  if [ -z "${ALIAS_EMBED:-}" ] || [ -z "${ALIAS_RERANK:-}" ]; then
+    warn "INSTALL_DOCSEARCH=1 but ALIAS_EMBED or ALIAS_RERANK is empty - pick both in llm-models"
+  fi
+  if [ -z "${PAPERLESS_OCR_URL:-}" ] || [ -z "${PAPERLESS_OCR_TOKEN:-}" ]; then
+    warn "INSTALL_DOCSEARCH=1 but PAPERLESS_OCR_URL/PAPERLESS_OCR_TOKEN not set - the index stays empty"
+  fi
+}
+
 beszel_apply_warnings() {
   [ "${INSTALL_BESZEL:-0}" = 1 ] || return 0
   if [ -z "${BESZEL_HUB_URL:-}" ] || [ -z "${BESZEL_KEY:-}" ] || [ -z "${BESZEL_TOKEN:-}" ]; then
@@ -3774,6 +3843,7 @@ apply_everything() {
   dbg "step: ensure_meetings_dirs";    ensure_meetings_dirs || true
   dbg "step: ensure_voicetodo_dirs";   ensure_voicetodo_dirs || true
   dbg "step: ensure_voicetodo_venv";   ensure_voicetodo_venv || true
+  dbg "step: ensure_docsearch_dirs";   ensure_docsearch_dirs || true
   dbg "step: render_wrappers";        render_wrappers
   dbg "step: render_services";        render_services
   dbg "step: render_bin";             render_bin
@@ -3786,6 +3856,7 @@ apply_everything() {
   dbg "step: beszel_apply_warnings";  beszel_apply_warnings
   dbg "step: meetings_apply_warnings"; meetings_apply_warnings
   dbg "step: voicetodo_apply_warnings"; voicetodo_apply_warnings
+  dbg "step: docsearch_apply_warnings"; docsearch_apply_warnings
   dbg "step: render_motd";            render_motd
   dbg "step: apply_iogpu_wired_limit"; apply_iogpu_wired_limit
   dbg "step: apply_pmset";            apply_pmset
@@ -3879,6 +3950,18 @@ verify_and_summary() {
       "$(/bin/cat "${MEETINGS_DATA_DIR:-/Users/Shared/meetings}/run/mic_access" 2>/dev/null || echo unknown)"
   fi
 
+  if [ "${INSTALL_DOCSEARCH:-0}" = 1 ]; then
+    # /health needs no token and returns counts only.
+    local _dh
+    _dh=$(/usr/bin/curl -s -m 3 "http://127.0.0.1:${DOCSEARCH_PORT:-8767}/health" 2>/dev/null \
+      | /usr/bin/python3 -c 'import json, sys
+d = json.load(sys.stdin)
+print("%s documents, %s passages, cards %s, contexts %s%s" % (d.get("docs"), d.get("passages"),
+      d.get("cards_done"), d.get("contexts_done"), "" if d.get("ok") else ", ERROR - llm-logs docsearch"))' 2>/dev/null)
+    printf "Document search: http://%s:%s/  (%s; token: DOCSEARCH_TOKEN in %s; MCP: /mcp)\n" \
+      "$(/bin/hostname 2>/dev/null || echo localhost)" "${DOCSEARCH_PORT:-8767}" "${_dh:-not answering}" "$CONF_FILE"
+  fi
+
   if [ "${INSTALL_REMOTE:-1}" = 1 ]; then
     local _host; _host=$(/bin/hostname 2>/dev/null || echo localhost)
     printf "Remote desktop (VNC client): %s:%s  (password: VNC_PASSWORD in %s; NOT :5900 — that offers macOS account login first)\n" \
@@ -3951,9 +4034,11 @@ menu_select_services() {
       INSTALL_BESZEL    "$(onoff_label "${INSTALL_BESZEL:-0}")" "${BESZEL_HUB_URL:-<unset>}"
     printf " 11) %-18s [%s]   Meeting recorder: USB mic -> live transcripts :%s (needs voice/stt)\n" \
       INSTALL_MEETINGS  "$(onoff_label "${INSTALL_MEETINGS:-0}")" "${MEETINGS_PORT:-8765}"
+    printf " 12) %-18s [%s]   Document search over paperless-ngx: page, API, MCP :%s (needs #1)\n" \
+      INSTALL_DOCSEARCH "$(onoff_label "${INSTALL_DOCSEARCH:-0}")" "${DOCSEARCH_PORT:-8767}"
     echo
     echo "   a) Apply these choices now     q) Back (don't apply)"
-    read -r -p "Toggle which? [1-11 / a / q]: " c
+    read -r -p "Toggle which? [1-12 / a / q]: " c
     case "$c" in
       1) toggle_install_flag INSTALL_MLX       ;;
       2) toggle_install_flag INSTALL_IMMICH    ;;
@@ -3966,6 +4051,7 @@ menu_select_services() {
       9) toggle_install_flag INSTALL_NOVNC    ;;
       10) toggle_install_flag INSTALL_BESZEL  ;;
       11) toggle_install_flag INSTALL_MEETINGS ;;
+      12) toggle_install_flag INSTALL_DOCSEARCH ;;
       a|A) apply_everything; pause_enter; return 0 ;;
       q|Q|"") return 0 ;;
       *) warn "unknown: $c"; sleep 1 ;;
@@ -4843,6 +4929,7 @@ menu_uninstall() {
   done
   remove_meetings_capture
   /bin/rm -rf "$LIBEXEC_DIR"/meetings-server.py "$LIBEXEC_DIR"/meetings-ui.html
+  /bin/rm -f "$LIBEXEC_DIR"/docsearch.py "$LIBEXEC_DIR"/docsearch-ui.html
   /bin/rm -rf "$LIBEXEC_DIR"/start-*.sh "$LIBEXEC_DIR"/ondemand-proxy.py \
               "$LIBEXEC_DIR"/silicon-exporter.py \
               "$LIBEXEC_DIR"/ondemand-exporter.py "$LIBEXEC_DIR"/llm-watchdog.sh \
@@ -4852,7 +4939,8 @@ menu_uninstall() {
               "$LIBEXEC_DIR"/vnc-secfilter.py
   /bin/rm -rf /usr/local/etc/macstudio-models
   /bin/rm -f /usr/local/etc/litellm.config.yaml
-  /bin/rm -f "$SBIN_DIR/set-iogpu-wired-limit.sh" "$SBIN_DIR/weekly-autoupdate.sh" \n             "$SBIN_DIR/motd-compose.sh" "$MOTD_BASE"
+  /bin/rm -f "$SBIN_DIR/set-iogpu-wired-limit.sh" "$SBIN_DIR/weekly-autoupdate.sh" \
+             "$SBIN_DIR/motd-compose.sh" "$MOTD_BASE"
   for b in llm-status llm-restart llm-update llm-service-ctl llm-logs llm-models paperless-ocr; do
     /bin/rm -f "$BIN_DIR/$b"
   done
@@ -4863,6 +4951,7 @@ menu_uninstall() {
              /etc/sudoers.d/99-macstudio-bootstrap
   /bin/rm -rf /usr/local/share/novnc
   warn "Kept: meeting transcripts/audio in ${MEETINGS_DATA_DIR:-/Users/Shared/meetings}"
+  warn "Kept: document search index in ${DOCSEARCH_DATA_DIR:-/Users/Shared/docsearch}"
   warn "Kept: Python venvs ($VENV_DIR) and the HuggingFace model cache"
   warn "      (${HF_CACHE_DIR:-~/.cache/huggingface}). Delete those by hand to reclaim disk."
   warn "Left ON (system settings, one-way like install): Screen Sharing/VNC, the SMB share,"

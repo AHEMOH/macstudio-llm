@@ -643,8 +643,10 @@ The models `main` and `main-fast` appear in the model picker.
 For chat use `main`, which may emit reasoning that Open WebUI renders as a foldable
 "thinking" block; `main-fast` is thinking-off, so it returns clean output with no
 thinking block (the fast non-reasoning chat path).
-(Embeddings are not served by this stack — Open WebUI doesn't need them for basic
-chat, and this project doesn't expose a document-RAG embedding endpoint.)
+Embeddings (`embed`) and rerank (`rerank`) are served too, if you want Open WebUI's own
+document RAG on them. For questions about your **paperless documents**, add the document
+search as an MCP tool instead — see
+[Document search over paperless-ngx](#document-search-over-paperless-ngx-install_docsearch).
 
 ### Speech-to-Text (STT) and Text-to-Speech (TTS)
 
@@ -1059,6 +1061,124 @@ Notes: `PAPERLESS_OCR_RECMODE` must be `accurate` or `fast` — **not** `livetex
 crashes headless). This supersedes the `OCR_PROVIDER=llm` path above for OCR quality; keep
 paperless-gpt only if you also want LLM-generated titles/tags. The API token sits in the
 644 conf (LAN-only, same precedent as `MQTT_PASS`/`DASHBOARD_TOKEN`).
+
+---
+
+## Document search over paperless-ngx (`INSTALL_DOCSEARCH`)
+
+An own search index over every paperless document, kept on the Mac
+(`com.local.docsearch`, port **8767**). It finds documents by meaning as well as by
+words: "сколько стоил матрас?" finds the invoice that only says "HÖVÅG 140x200", and a
+German compound like "Winterreifen" is found by "reifen". paperless is only **read**; its
+own AI index stays as it is.
+
+**Switch it on** (needs `INSTALL_MLX=1` with `embed` + `rerank`, and the paperless URL and
+token that `INSTALL_PAPERLESS_OCR` uses):
+
+```bash
+sudo bash setup.sh --set-config INSTALL_DOCSEARCH 1   # turn it on
+sudo bash setup.sh --apply                            # installs it and creates DOCSEARCH_TOKEN
+grep DOCSEARCH_TOKEN /usr/local/etc/macstudio.conf    # the token for the page and for MCP
+```
+
+**What it does on its own:**
+
+| When | What |
+|---|---|
+| every minute | asks paperless for documents changed since the last look: new ones are split into passages and embedded at once (also at night) |
+| every 10 minutes | compares the whole document list: catches deletions, restores from the trash, bulk edits, renamed correspondents/tags/types/fields |
+| weekly, within the work hours | re-reads every text and compares hashes |
+| 9–19 (`DOCSEARCH_WORK_HOURS`) | the local model (`main-fast`) writes a card per document (summary in German and Russian, generic terms for product names, amounts, dates) and one context sentence per passage. One request at a time; pauses while a meeting is recorded and for two minutes after a wake word or a search |
+| outside the work hours | only new documents, at most 20 an hour, no LLM. The first full build waits for 9:00 |
+
+Only what really changed is recomputed: unchanged passages keep their vectors and
+context; a metadata change (title, tag, correspondent, custom field, note) only rewrites
+the headers. A new `ALIAS_EMBED` re-embeds everything by itself. Documents tagged
+`ocr:superseded` (`DOCSEARCH_EXCLUDE_TAGS`) stay out; documents still carrying a
+paperless-ocr trigger tag are indexed but enriched only after the tag is gone.
+
+**Search page:** `http://mac.home.arpa:8767/` — enter the token once (kept in the
+browser). "Suchen" lists documents with the matching passages and a link to paperless;
+"Frage stellen" answers from the passages with numbered sources. The status line shows
+documents, passages, enrichment progress and whether the work window is open.
+
+**API** (all with `Authorization: Bearer <DOCSEARCH_TOKEN>`):
+
+| Call | Body / query | Returns |
+|---|---|---|
+| `POST /api/search` | `{query, keywords?, limit?, filters?: {date_from, date_to, correspondent, document_type, tag}}` | `{hits: [{doc_id, title, date, correspondent, type, amount, tags, url, score, passages}], low_confidence, took_ms}` |
+| `POST /api/ask` | `{question, filters?}` | `{answer, found, sources: [{n, doc_id, title, date, url}], hits}` — the answer in the language of the question |
+| `POST /api/list` | `{filters, limit?}` | documents with metadata and amount, newest first |
+| `GET /api/document` | `?id=&offset=&max_chars=` | metadata + text, page by page |
+| `GET /api/facets` | – | correspondents, types, tags with counts |
+| `GET /api/status` | – | counts, work window, last poll/reconcile, last error |
+| `POST /api/reconcile` | – | compare with paperless now |
+| `GET /health` | no token | counts only |
+
+```bash
+TOKEN=$(. /usr/local/etc/macstudio.conf; echo "$DOCSEARCH_TOKEN")   # on the Mac
+curl -s http://mac.home.arpa:8767/api/search -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"query": "Wie viel hat die Matratze gekostet?"}'
+```
+
+### MCP for Open WebUI and other agents
+
+`POST http://mac.home.arpa:8767/mcp` (MCP streamable HTTP, JSON responses), header
+`Authorization: Bearer <DOCSEARCH_TOKEN>`. Read-only tools:
+
+| Tool | Returns |
+|---|---|
+| `search_documents` `{query, keywords?, limit?, date_from?, date_to?, correspondent?, document_type?, tag?}` | best documents with passages, amount and paperless link |
+| `get_document` `{doc_id, offset?, max_chars?}` | metadata and the text, page by page |
+| `list_documents` `{correspondent?, document_type?, tag?, date_from?, date_to?, limit?}` | metadata lists ("all invoices from X in 2025") |
+| `list_facets` `{}` | correspondents, types and tags with counts |
+
+**Open WebUI** (`http://ollama.home.arpa`, needs 0.6.31 or newer):
+
+1. **Admin Panel → Settings → External Tools → +** (add a connection).
+2. Type **MCP (Streamable HTTP)**, URL `http://mac.home.arpa:8767/mcp`, authentication
+   **Bearer** with the token. Save; the four tools appear.
+3. Allow the tool for the local models only (**Workspace → Models → `main` / `main-fast`
+   → Tools**), and set **Function Calling: Native** in the model's advanced parameters.
+4. In a chat, switch the tool on (the **+** / tools button under the input) and ask, e.g.
+   "Сколько стоил матрас?".
+
+> **Privacy:** what a tool returns goes to the model chosen in the chat. Use only the
+> local `main` / `main-fast` with this tool — never a cloud model connection. The token
+> sees **every** document: paperless' per-user permissions are not mirrored, so give it
+> only to people who may read the whole archive.
+
+Claude Code (`.mcp.json`):
+
+```json
+{"mcpServers": {"documents": {"type": "http", "url": "http://mac.home.arpa:8767/mcp",
+  "headers": {"Authorization": "Bearer <DOCSEARCH_TOKEN>"}}}}
+```
+
+**Voice to-do:** with `INSTALL_DOCSEARCH=1` the voice assistant asks this index first and
+falls back to paperless' full-text search when the index is off, unreachable or finds
+nothing.
+
+**Measuring quality** (on the Mac as `mac`; frozen test questions, written once from the
+raw text):
+
+```bash
+/usr/local/libexec/start-docsearch.sh --eval-make 50   # 50 documents → one German + one Russian question each
+/usr/local/libexec/start-docsearch.sh --eval           # Recall@1/@5 and MRR: paperless full text, BM25, vectors, hybrid, rerank
+```
+
+**Check it:**
+
+```bash
+llm-status | grep docsearch          # daemon running
+llm-logs docsearch                   # build, changes, enrichment, errors
+curl -s http://mac.home.arpa:8767/health   # counts without a token
+sudo llm-restart docsearch           # restart (the index is kept)
+```
+
+The index lives in `DOCSEARCH_DATA_DIR` (`/Users/Shared/docsearch`, mode 700). Delete
+`index.db*` there and restart to rebuild it from scratch; switching the service off keeps
+it.
 
 ---
 
