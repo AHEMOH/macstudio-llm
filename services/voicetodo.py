@@ -47,8 +47,8 @@ CALENDARS = (os.environ.get("VOICETODO_CALENDARS") or "").strip()
 # Document questions: paperless-ngx full-text search (read only), URL/token from the wrapper.
 PAPERLESS_URL = (os.environ.get("VOICETODO_PAPERLESS_URL") or "").rstrip("/")
 PAPERLESS_TOKEN = os.environ.get("VOICETODO_PAPERLESS_TOKEN") or ""
-DOC_MAX = 5          # documents per answer
-DOC_CHARS = 3000     # characters per document into the prompt (excerpts around the hits)
+DOC_MAX = 6          # documents per answer
+DOC_CHARS = 2500     # characters per document into the prompt (excerpts around the hits)
 SCAN_SEC = 60          # full scan at least this often, besides the bridge's change counter
 UNDO_MIN = 15          # "undo" only reaches entries added within this many minutes
 
@@ -150,7 +150,7 @@ intent:
 - add: the input names one or more things to do, remember or buy. Every separate task is one entry in "tasks".
 - next: asks what to do first / next / what is most important / what to do now or today, without naming another period.
 - agenda: asks what is planned or what is going on for a day or period ("что у нас на выходных", "что на следующей неделе", "какие планы на завтра", "was steht am Wochenende an", "was haben wir nächste Woche"). "from" and "to" = first and last day, "YYYY-MM-DD"; use the Weekend / This week / Next week lines below.
-- docs: a question whose answer is in the family's own papers — invoices, receipts, contracts, insurance, letters, warranties, manuals ("сколько стоил матрас", "когда мы покупали колёса для машины", "wann läuft der Handyvertrag aus", "какой номер договора страховки"). "question" = the question in full words; "queries" = one to three full-text searches for the document archive. The documents are mostly German, some Russian: write German keywords (also when asked in Russian), word stems with * ("matratz*"), synonyms joined with OR, no dates.
+- docs: a question whose answer is in the family's own papers — invoices, receipts, contracts, insurance, letters, warranties, manuals ("сколько стоил матрас", "когда мы покупали колёса для машины", "wann läuft der Handyvertrag aus", "какой номер договора страховки"). "question" = the question in full words; "queries" = one to three full-text searches for the document archive. The documents are mostly German, some Russian: write German keywords (also when asked in Russian), synonyms joined with OR, no dates. German packs words into compounds ("Luftmatratze", "Winterreifen"), so put * on both sides of a key word ("*matratz*", "*reifen*"); add likely shops or brands ("ikea", "jysk") when obvious.
 - list: asks what is on the list or how many tasks there are.
 - update: changes or adds a detail of a task that is ALREADY on the open list (a time, a day, the urgency, the wording, who does it) — "задача … будет в два часа", "перенеси … на завтра", "das mit dem Arzt ist dringend". "update" = [{"n": number of that open task, "title": null, "due": null, "time": null, "urgency": null, "assignee": null}] with only the changed fields filled. A time without a day: due stays null (the task keeps its day). Never use add for a task that is already on the list.
 - done: says a task is finished. "done" = the numbers of the matching open tasks.
@@ -183,9 +183,9 @@ Input (open tasks: 1. Купить молоко 2. Забрать посылку
 Input (open tasks: 1. Купить молоко 2. Забрать посылку (due 2026-03-06)): "посылку забрать в пятницу в три часа, это срочно"
 {"intent": "update", "lang": "ru", "tasks": [], "update": [{"n": 2, "title": null, "due": "2026-03-06", "time": "15:00", "urgency": 1, "assignee": null}], "done": []}
 Input: "сколько стоил матрас?"
-{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Сколько стоил матрас?", "queries": ["matratz*", "bett* OR lattenrost* OR boxspring*"]}
+{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Сколько стоил матрас?", "queries": ["*matratz*", "*bett* OR lattenrost* OR ikea OR jysk"]}
 Input: "когда мы покупали колёса для машины и за сколько?"
-{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Когда мы покупали колёса для машины и сколько они стоили?", "queries": ["reifen* OR kompletträder OR felge*", "radwechsel OR reifenwechsel"]}
+{"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Когда мы покупали колёса для машины и сколько они стоили?", "queries": ["*reifen* OR kompletträder OR *felge*", "reifenwechsel OR radwechsel OR reifenhotel"]}
 Input: "…и тогда он сказал, что всё будет хорошо"
 {"intent": "none", "lang": "ru", "tasks": [], "done": []}"""
 
@@ -904,7 +904,11 @@ DOCS_SYSTEM = """You answer a family member's spoken question from the family's 
 
 Reply with ONE JSON object: {"answer": "...", "found": true, "docs": [ids of the documents you used]}
 
-answer: in the language given (ru or de), one to three short sentences that a speech synthesizer reads aloud. Write EVERY number, amount, date, unit and abbreviation out in full words with correct grammar (Russian: "шестьсот сорок девять евро девяносто центов", "в марте две тысячи двадцать пятого года"; German: "sechshundertneunundvierzig Euro", "im März zweitausendfünfundzwanzig"). No digits, no symbols, no lists. Name the shop or sender and the date when it helps. If several documents fit, answer from the most likely one and say briefly that there are more. If the excerpts do not answer the question: found false and say in one sentence that you did not find it in the documents."""
+answer: in the language given (ru or de), one to three short sentences, at most about 40 words, that a speech synthesizer reads aloud.
+Several prices or items: give the range or the total, not each one ("от ста двадцати двух до ста тридцати шести евро за штуку").
+Write EVERY number, amount, date, unit and abbreviation out in full words with correct grammar (Russian: "шестьсот сорок девять евро девяносто центов", "в марте две тысячи двадцать пятого года"; German: "sechshundertneunundvierzig Euro", "im März zweitausendfünfundzwanzig").
+No digits, no symbols, no lists.
+Name the shop or sender and the date when it helps. If several documents fit, answer from the most likely one and say briefly that there are more. If the documents answer only part of it (an offer or a credit note instead of an invoice, a price without a date), still give what they say and name the kind of document ("по предложению автосервиса … стоили бы …"). Ignore documents that only match a word by accident (general terms and conditions, manuals) unless they are the answer. If nothing answers the question: found false and say in one sentence that you did not find it in the documents."""
 
 _names = {"ts": 0.0, "correspondents": {}, "document_types": {}}
 
