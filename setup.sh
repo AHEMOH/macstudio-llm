@@ -270,6 +270,7 @@ CONFIG_KEYS=(
   VOICETODO_WAKEWORD
   VOICETODO_WAKE_CUTOFF
   VOICETODO_TV_SECTOR
+  VOICETODO_DIR_TOL
   VOICETODO_AUDIO_OUT
   VOICETODO_VOICE
   VOICETODO_VOICE_DE
@@ -484,6 +485,7 @@ config_default() {
     VOICETODO_WAKEWORD)          echo okay_nabu ;;
     VOICETODO_WAKE_CUTOFF)       echo "" ;;
     VOICETODO_TV_SECTOR)         echo 30 ;;
+    VOICETODO_DIR_TOL)           echo 50 ;;
     VOICETODO_AUDIO_OUT)         echo "Mac Studio Speakers" ;;
     VOICETODO_VOICE)             echo "" ;;
     VOICETODO_VOICE_DE)          echo "Anna (Premium)" ;;
@@ -679,6 +681,7 @@ config_hint() {
     VOICETODO_WAKEWORD)          echo "Wake word: okay_nabu, hey_jarvis, hey_mycroft or alexa (microWakeWord models, CPU). Pick a different one than a Voice PE in the same room (default okay_nabu)" ;;
     VOICETODO_WAKE_CUTOFF)       echo "Wake word threshold 0-1; higher = fewer false triggers, may miss quiet speech. Empty = the model's own value" ;;
     VOICETODO_TV_SECTOR)         echo "After 'learn the TV direction' (POST /api/calibrate-tv), wake words from the TV ± this many degrees are ignored (default 30)" ;;
+    VOICETODO_DIR_TOL)           echo "During a command, speech more than this many degrees away from the wake-word speaker (TV, someone else) counts as a pause, so the command ends; 0 = off (default 50)" ;;
     VOICETODO_AUDIO_OUT)         echo "Output device for the spoken answers (say -a; list: say -a '?'; the short beep plays on the system default output). Default 'Mac Studio Speakers'; empty = system default" ;;
     VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
     VOICETODO_VOICE_DE)          echo "Voice for answers in German (the Russian voice mangles whole German sentences; German words inside Russian answers are written in Cyrillic instead). Must be installed: say -v '?' | grep de_DE. Empty = always VOICETODO_VOICE" ;;

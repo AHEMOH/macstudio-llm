@@ -782,13 +782,16 @@ PRON_BUILTIN = {
     "IKEA": "Икеа", "REWE": "Реве", "ADAC": "адак", "TÜV": "тюф", "DHL": "дэ ха эль",
     "PayPal": "Пэйпал", "Amazon": "Амазон", "Tesla": "Тесла", "OK": "окей", "Termin": "Термин",
 }
-PRON_SYSTEM = """You write foreign words in Cyrillic so that a Russian text-to-speech voice says them right.
-The words come from Russian sentences of a family living in Germany. Most are German: write them as they sound in German.
-German sounds: ei/ai = ай, eu/äu = ой, ie = и, sch = ш, tsch = ч, st/sp at the start of a word or word part = шт/шп, z/tz = ц, s before a vowel = з, ß/ss = с, w = в, v = ф, j = й, ch = х, chs = кс, ä = э, ö = ё, ü = ю, h after a vowel is silent, -ig at the end = их, -er at the end = ер.
-English words and international brands the usual Russian way (PayPal = Пэйпал, iPhone = Айфон, Google = Гугл).
-Abbreviations spoken letter by letter use German letter names, separated by spaces (GmbH = гэ эм бэ ха, Kfz = ка эф цэт); abbreviations said as a word stay a word (ADAC = адак, IKEA = Икеа).
-Names keep a capital first letter. Never translate a word, only spell it in Cyrillic.
-Reply with ONE JSON object that maps every given word exactly as given to its Cyrillic spelling."""
+PRON_SYSTEM = """You check how a Russian text-to-speech voice should say foreign words that appear in Russian sentences of a family living in Germany.
+Each word comes with "rules": its spelling in Cyrillic by German pronunciation rules. For ordinary German words that is usually right: keep it.
+Change it only where the rules go wrong:
+- English words and international brands are said the English or usual Russian way: Care = Кэр, Service = Сервис, Jobcenter = Джобцентер, PayPal = Пэйпал.
+- French and other foreign names keep their own sound: Charité = Шарите.
+- A compound split at the wrong place: Gutschrift = Гутшрифт (gut + Schrift), not Гучрифт; Hausarzt = Хаусарцт, not Хаузарцт.
+- Abbreviations spoken letter by letter use German letter names separated by spaces: ZDF = цэт дэ эф, dm = дэ эм, Kfz = ка эф цэт; abbreviations said as a word stay a word: ADAC = адак.
+- Well-known brands with a Russian spelling: EUROMASTER = Евромастер, Pirelli = Пирелли.
+Never translate. Keep the rules spelling letter for letter when it is right.
+Reply with ONE JSON object that maps every word exactly as given to its final Cyrillic spelling."""
 
 _DE_RULES = [("tsch", "ч"), ("sch", "ш"), ("chs", "кс"), ("ch", "х"), ("ck", "к"), ("tz", "ц"), ("ph", "ф"),
              ("th", "т"), ("qu", "кв"), ("ei", "ай"), ("ey", "ай"), ("ai", "ай"), ("eu", "ой"), ("äu", "ой"),
@@ -869,8 +872,10 @@ def _pron_own():
 def _pron_ask(words):
     """One model call for the new words → {word: cyrillic}; {} when the model fails."""
     try:
-        r = llm(json.dumps(words, ensure_ascii=False), max_tokens=40 + 30 * len(words), system=PRON_SYSTEM,
-                timeout=PRON_TIMEOUT)
+        # Measured 2026-12-09 on 62 words: written from scratch the model got ~1 in 7 wrong
+        # ("Рундфэнкбэйтраг", "ц дэ ф"); correcting the rules spelling it got nearly all right.
+        user = json.dumps([{"word": w, "rules": de_to_cyrillic(w)} for w in words], ensure_ascii=False)
+        r = llm(user, max_tokens=60 + 30 * len(words), system=PRON_SYSTEM, timeout=PRON_TIMEOUT)
     except Exception as e:
         log("pronunciation: model failed (%s) — German rules used" % e)
         return {}

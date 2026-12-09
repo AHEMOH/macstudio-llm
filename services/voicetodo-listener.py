@@ -50,6 +50,9 @@ WAKEWORD = (os.environ.get("VOICETODO_WAKEWORD") or "okay_nabu").strip().upper()
 CUTOFF = os.environ.get("VOICETODO_WAKE_CUTOFF") or ""
 DEBUG = os.environ.get("VOICETODO_DEBUG") == "1"
 TV_SECTOR = float(os.environ.get("VOICETODO_TV_SECTOR") or 30)
+# During a command, speech more than this many degrees away from the speaker's direction (the
+# TV, someone else) counts as a pause. 0 = off.
+DIR_TOL = float(os.environ.get("VOICETODO_DIR_TOL") or 50)
 AUDIO_OUT = os.environ.get("VOICETODO_AUDIO_OUT") or "Mac Studio Speakers"
 VOICE = os.environ.get("VOICETODO_VOICE") or os.environ.get("VOICE_TTS_DEFAULT_VOICE") or "Milena"
 # German answers ("lang": "de") get a German voice — the Russian one mangles whole German sentences.
@@ -478,27 +481,89 @@ def new_wakeword():
     return mww, MicroWakeWordFeatures()
 
 
-def record(mic, wait=WAIT_SPEECH_SEC):
-    """After the beep: wait for speech, then record until the pause. → PCM bytes or None."""
+def circ_mode(angles, tol=25):
+    """The direction most samples agree on (± tol) — unlike the mean it does not land between
+    two talkers (the person and the TV)."""
+    if not angles:
+        return None
+    best = max(angles, key=lambda a: sum(1 for b in angles if circ_dist(a, b) <= tol))
+    return circ_mean([b for b in angles if circ_dist(best, b) <= tol])
+
+
+def latest_angle(doa, max_age=0.3):
+    """Direction of the newest voiced sample of the array, or None."""
+    if doa is None or not doa.hist:
+        return None
+    ts, a, sp = doa.hist[-1]
+    return a if sp and time.time() - ts <= max_age else None
+
+
+def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
+    """After the beep: wait for speech, then record until the pause. → PCM bytes or None.
+
+    Speech from another direction than the speaker's counts as a pause and is cut off. Seen
+    2026-12-09 13:36: "что мне сегодня нужно сделать?" and then the TV went on talking ("Я
+    запачкалась? Нет, уже всё. Пожелай мне удачи…"), no pause ever came, the recording ran to
+    MAX_COMMAND_SEC and the TV lines went to the model. The speaker's direction = the one most
+    array samples agree on during the wake word (else in the first second of the command);
+    voiced audio more than DIR_TOL degrees away from it, or from the learned TV direction,
+    neither starts the command nor keeps it open, and is trimmed off the ends."""
     vad = MicroVad()
     pcm, started, silence, t0 = bytearray(), False, 0.0, time.time()
+    t_start, head, own_end, first, foreign, foreign_at = None, 0, 0, [], 0.0, None
+    wake = wake_angles or []
+    who = circ_mode(wake) if len(wake) >= 3 else None
+    tv = tv_angle()
     while True:
         b = mic.read()
         if b is None:
             return None
         pcm += b
         p = vad.process_10ms(b)
+        now = time.time()
         if p >= VAD_ON:
-            started, silence = True, 0.0
+            a = latest_angle(doa)
+            if started and who is None:
+                if now - t_start < 1.0:
+                    if a is not None:
+                        first.append(a)
+                elif len(first) >= 3:
+                    who = circ_mode(first)
+            away = a is not None and DIR_TOL > 0 and (
+                (who is not None and circ_dist(a, who) > DIR_TOL)
+                or (tv is not None and circ_dist(a, tv) <= TV_SECTOR))
+            if away:                        # someone or something else talking: like a pause
+                foreign += 0.01
+                foreign_at = a if foreign_at is None else foreign_at
+                if started:
+                    silence += 0.01
+            else:
+                if not started:
+                    started, t_start = True, now
+                    if foreign >= 0.3:      # the TV talked before the command: start just before it
+                        head = max(0, len(pcm) - 50 * CHUNK)
+                silence, own_end = 0.0, len(pcm)
         elif p >= 0 and started:
             silence += 0.01
-        el = time.time() - t0
+        el = now - t0
         if not started and el > wait:
+            if foreign >= 0.3:
+                log("no command: only %.1f s of speech from %d° (speaker at %s°)" % (
+                    foreign, foreign_at, "?" if who is None else "%d" % who))
             return None
-        if started and silence >= END_SILENCE_SEC:
-            return bytes(pcm)
-        if el > MAX_COMMAND_SEC:
-            return bytes(pcm) if started else None
+        ended = started and silence >= END_SILENCE_SEC
+        if ended or el > MAX_COMMAND_SEC:
+            if not started:
+                return None
+            if foreign >= 0.3:
+                log("command: %.1f s of speech from %d° left out (speaker at %s°%s)" % (
+                    foreign, foreign_at, "?" if who is None else "%d" % who,
+                    ", TV at %d°" % tv if tv is not None else ""))
+            elif not ended:
+                log("command: no pause within %d s (speaker at %s°)" % (
+                    MAX_COMMAND_SEC, "?" if who is None else "%d" % who))
+            tail = min(len(pcm), own_end + 25 * CHUNK) if foreign >= 0.3 else len(pcm)   # + 0.25 s
+            return bytes(pcm[head:tail])
 
 
 def handle(mic, arr, doa):
@@ -521,7 +586,7 @@ def handle(mic, arr, doa):
             log("question asked: listening for the reply without the wake word")
         arr.mono(Array.RECORDING)
         beep()
-        pcm = record(mic, FOLLOW_WAIT_SEC if turn else WAIT_SPEECH_SEC)
+        pcm = record(mic, FOLLOW_WAIT_SEC if turn else WAIT_SPEECH_SEC, doa, angles)
         if not pcm:
             log("no reply" if turn else "no command followed")
             return
