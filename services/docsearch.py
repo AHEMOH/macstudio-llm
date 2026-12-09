@@ -1751,6 +1751,14 @@ def paperless_baseline(kws, query):
     return [x["id"] for x in d.get("results") or []]
 
 
+def pause_daemon():
+    """--eval runs as its own process: ask the running daemon to pause its enrichment."""
+    try:
+        urlopen(Request("http://127.0.0.1:%d/api/busy" % PORT, data=b"{}", method="POST"), timeout=3).read()
+    except Exception:
+        pass
+
+
 def eval_run():
     qs = []
     for name in ("questions.jsonl", "real.jsonl"):
@@ -1767,6 +1775,7 @@ def eval_run():
     misses = []
     real = []   # (question, doc, {variant: rank}) for the hand-written questions
     for x in qs:
+        pause_daemon()   # else the running daemon keeps enriching and the analysis calls time out
         a = analyze(x["q"])
         if x.get("real"):
             real.append((x["q"], x["doc"], {}))
