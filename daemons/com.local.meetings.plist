@@ -17,6 +17,7 @@
   <key>EnvironmentVariables</key>
   <dict>
     <key>MEETINGS_PORT</key><string>@MEETINGS_PORT@</string>
+    <key>MEETINGS_ROOM_CAPTURE</key><string>@MEETINGS_ROOM_CAPTURE@</string>
   </dict>
   <key>StandardOutPath</key><string>/var/log/macstudio/meetings.log</string>
   <key>StandardErrorPath</key><string>/var/log/macstudio/meetings.log</string>

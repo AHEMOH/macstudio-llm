@@ -253,6 +253,7 @@ CONFIG_KEYS=(
   MEETINGS_MCP_REDACT
   MEETINGS_AUDIO_RETENTION_DAYS
   MEETINGS_KEEP_STEREO
+  MEETINGS_ROOM_CAPTURE
   INSTALL_VOICETODO
   VOICETODO_PORT
   VOICETODO_BRIDGE_PORT
@@ -443,6 +444,7 @@ config_default() {
     MEETINGS_MCP_REDACT)         echo "" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo 30 ;;
     MEETINGS_KEEP_STEREO)        echo 1 ;;
+    MEETINGS_ROOM_CAPTURE)       echo 1 ;;
     INSTALL_VOICETODO)           echo 0 ;;
     VOICETODO_PORT)              echo 8766 ;;
     VOICETODO_BRIDGE_PORT)       echo 18766 ;;
@@ -615,6 +617,7 @@ config_hint() {
     MEETINGS_SPEAKERS)           echo "1 = label who speaks (Speaker 1, 2, …) with FluidAudio's offline diarization on the Neural Engine — re-run over the whole meeting after every refine and at the end (measured ~90x real time). Builds the fluidaudiocli once from the FluidAudio version the stt server uses. 0 = no labels (default 1)" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo "Delete a meeting's audio.flac after this many days (default 30; 0 = keep forever). Transcripts are kept" ;;
     MEETINGS_KEEP_STEREO)        echo "1 = calls from the capture apps also keep both channels separately (stereo.flac in the meeting folder: left = microphone, right = call audio) — to tune the echo suppression and re-mix later. Deleted with the meeting and after MEETINGS_AUDIO_RETENTION_DAYS like audio.flac; not downloadable. Set 0 once the echo handling is reliable (default 1)" ;;
+    MEETINGS_ROOM_CAPTURE)       echo "1 = also record the USB room microphone (MEETINGS_DEVICE) on this Mac whenever it is plugged in (capture agent in the auto-login session). 0 = never touch any microphone here: meetings come only from the capture apps on PCs/Macs (/api/ingest) — e.g. when the USB mic serves something else (default 1)" ;;
     INSTALL_VOICETODO)           echo "1 = voice to-do list: keeps one Apple Reminders list (VOICETODO_LIST) sorted by urgency/effort with the local LLM — tasks come from Home Assistant (Voice PE, HA app) over a LAN API, and entries made by Siri/typing are assessed afterwards. Needs INSTALL_MLX, iCloud Reminders switched on in VOICETODO_SESSION_USER's account and one Allow click (VNC) for VoiceTodo.app" ;;
     VOICETODO_PORT)              echo "LAN API of the voice to-do service (default 8766): POST /api/command|add|done|undo, GET /api/next|list|health. LAN, no login — like the gateway" ;;
     VOICETODO_BRIDGE_PORT)       echo "Loopback port of the EventKit bridge VoiceTodo.app (default 18766; 127.0.0.1 only)" ;;
@@ -3372,13 +3375,16 @@ remove_meetings_capture() {
   if [ -f "$plist" ]; then /bin/rm -f "$plist"; ok "removed $plist (disabled by config)"; fi
   if [ -d "$MEETINGS_APP" ]; then /bin/rm -rf "$MEETINGS_APP"; ok "removed $MEETINGS_APP"; fi
   /bin/rm -f /var/macstudio/meetings-capture.sha256
+  # the agent's state files would otherwise show a stale "capture agent" on the page
+  local r="${MEETINGS_DATA_DIR:-/Users/Shared/meetings}/run"
+  /bin/rm -f "$r/capture" "$r/paused" "$r/mic_access" "$r/rotate"
 }
 
 # Builds MeetingRecorder.app ONLY when its source changed: every build gets a new
 # ad-hoc signature, and macOS then asks for the microphone again (Allow on the Mac
 # screen). Runs after render_wrappers (needs the installed capture script).
 ensure_meetings_capture() {
-  if [ "${INSTALL_MEETINGS:-0}" != 1 ]; then remove_meetings_capture; return 0; fi
+  if [ "${INSTALL_MEETINGS:-0}" != 1 ] || [ "${MEETINGS_ROOM_CAPTURE:-1}" != 1 ]; then remove_meetings_capture; return 0; fi
   local user="${MEETINGS_SESSION_USER:-colima-svc}" uid plist
   plist=$(meetings_agent_plist)
   if ! uid=$(/usr/bin/id -u "$user" 2>/dev/null); then
@@ -3489,6 +3495,7 @@ meetings_apply_warnings() {
   if [ "${INSTALL_VOICE:-0}" != 1 ]; then
     warn "INSTALL_MEETINGS=1 but INSTALL_VOICE=0 — the meeting recorder transcribes through the stt backend; set INSTALL_VOICE=1"
   fi
+  [ "${MEETINGS_ROOM_CAPTURE:-1}" = 1 ] || return 0   # no room microphone → no permission needed
   local acc; acc=$(/bin/cat "${MEETINGS_DATA_DIR:-/Users/Shared/meetings}/run/mic_access" 2>/dev/null || echo unknown)
   if [ "$acc" != granted ]; then
     warn "meeting recorder: microphone permission is '$acc' — click Allow on the Mac screen (VNC),"

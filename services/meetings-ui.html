@@ -207,7 +207,7 @@ const day=ts=>new Date(ts*1000).toLocaleDateString(undefined,{weekday:'short',da
 const dur=s=>{s=Math.round(s||0);const h=Math.floor(s/3600),m=Math.floor(s%3600/60);return h?h+' h '+m+' min':m?m+' min':s+' s'};
 function el(t,c,x){const e=document.createElement(t);if(c)e.className=c;if(x!=null)e.textContent=x;return e}
 async function api(p,body){const o=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};const r=await fetch(p,o);if(!r.ok)throw new Error(await r.text());return r.json()}
-const CAP={recording:['Recording','rec'],'no-mic':['Microphone not connected',''],paused:['Paused',''],'no-permission':['No microphone permission','warn'],error:['Recording error','warn'],stale:['Capture agent not running','warn'],absent:['Capture agent not running','warn'],stopped:['Capture agent stopped','warn']};
+const CAP={recording:['Recording','rec'],'no-mic':['Microphone not connected',''],paused:['Paused',''],'no-permission':['No microphone permission','warn'],error:['Recording error','warn'],stale:['Capture agent not running','warn'],absent:['Capture agent not running','warn'],stopped:['Capture agent stopped','warn'],off:['Capture apps only (no room microphone)','']};
 const LN={en:'English',ru:'Русский',de:'Deutsch'};
 const H={en:{summary:'Summary',topics:'Topics',goals:'Goals',decisions:'Decisions',open_questions:'Open questions',action_items:'Action items',notes:'Notes',agenda:'Your goals & questions'},
  ru:{summary:'Кратко',topics:'Темы',goals:'Цели',decisions:'Решения',open_questions:'Открытые вопросы',action_items:'Задачи',notes:'Заметки',agenda:'Ваши цели и вопросы'}};
@@ -220,7 +220,7 @@ async function status(){
   $('#stxt').textContent=c[0];$('#dot').className='dot '+c[1];
   const s=st.session;
   $('#sess').textContent=s?'Meeting since '+hm(s.started)+' · '+dur(s.audio_sec)+' speech':'';
-  $('#pause').textContent=st.paused?'Resume':'Pause';
+  $('#pause').textContent=st.paused?'Resume':'Pause';$('#pause').hidden=st.room_capture===false;
   // capture apps (Teams calls on a PC/Mac)
   const C=$('#cli');C.textContent='';
   for(const c of st.clients||[]){if(!c.active&&!c.session)continue;

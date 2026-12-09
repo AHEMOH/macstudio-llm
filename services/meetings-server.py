@@ -98,6 +98,8 @@ FINAL_PASS = os.environ.get("MEETINGS_FINAL_PASS", "0") == "1"
 # Capture apps: also keep both channels (stereo.flac, left = mic, right = call) for tuning the
 # echo gate and re-mixing later. Deleted with the meeting / by the audio retention.
 KEEP_STEREO = os.environ.get("MEETINGS_KEEP_STEREO", "1") == "1"
+# 0 = no USB room microphone on this Mac: meetings come only from the capture apps (/api/ingest)
+ROOM_CAPTURE = os.environ.get("MEETINGS_ROOM_CAPTURE", "1") == "1"
 # Echo gate for calls played on loudspeakers (the mic hears the call again): measured on a real
 # MacBook Air call — echo ~100 ms late and 2-4 dB LOUDER than the call channel, louder than the
 # user's own voice, so the gate is half-duplex: mic muted while the other side speaks.
@@ -358,6 +360,8 @@ def set_paused(paused):
 
 def capture_status():
     """State line the capture loop rewrites every few seconds: '<epoch> <state> <detail>'."""
+    if not ROOM_CAPTURE:
+        return {"state": "off", "detail": "", "age": None}
     try:
         parts = read_text(os.path.join(RUN, "capture")).split(" ", 2)
         ts, state = int(parts[0]), parts[1]
@@ -3891,7 +3895,7 @@ class Handler(BaseHTTPRequestHandler):
                        for st in STREAMS.values() if st.name != "room"]
             backlog = sum(len(spool_chunks(st)) for st in STREAMS.values())
         return {"capture": capture_status(), "mic_access": read_text(os.path.join(RUN, "mic_access")) or "unknown",
-                "paused": is_paused(), "language": get_language(), "languages": LANGS, "session": cur,
+                "paused": is_paused(), "room_capture": ROOM_CAPTURE, "language": get_language(), "languages": LANGS, "session": cur,
                 "clients": clients, "backlog": backlog, "error": S.last_error, "ai_error": S.ai_error,
                 "gap_min": GAP_SEC // 60, "translate": TRANSLATE, "ai": AI_ON}
 
