@@ -529,6 +529,7 @@ use the menu) to change a live box.
 | `DOCSEARCH_PORT` | `8767` | Search page `/`, API `/api/*`, MCP `/mcp`, `/health` |
 | `DOCSEARCH_TOKEN` | _(generated)_ | Bearer token for the page, API and MCP (created by `--apply`) |
 | `DOCSEARCH_WORK_HOURS` | `9-19` | Hours in which the LLM enrichment and large re-index runs may use the GPU; outside them only new documents are indexed (at most 20 an hour, no LLM) |
+| `DOCSEARCH_ENRICH` | `1` | `1` = LLM card per document + context sentence per passage (better results); `0` = raw text only, no background LLM work |
 | `DOCSEARCH_EXCLUDE_TAGS` | _(empty)_ | paperless tags whose documents stay out of the index; empty = `PAPERLESS_OCR_SUPERSEDED_TAG` |
 | `DOCSEARCH_DATA_DIR` | `/Users/Shared/docsearch` | The index (SQLite, mode 700 — it holds every document's text) |
 | `WATCHDOG_PRESSURE_THRESHOLD` | `warn` | `warn` or `critical` |

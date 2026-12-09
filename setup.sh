@@ -285,6 +285,7 @@ CONFIG_KEYS=(
   DOCSEARCH_DATA_DIR
   DOCSEARCH_TOKEN
   DOCSEARCH_WORK_HOURS
+  DOCSEARCH_ENRICH
   DOCSEARCH_EXCLUDE_TAGS
   AUTO_ACCEPT
 )
@@ -497,6 +498,7 @@ config_default() {
     DOCSEARCH_DATA_DIR)          echo /Users/Shared/docsearch ;;
     DOCSEARCH_TOKEN)             echo "" ;;
     DOCSEARCH_WORK_HOURS)        echo 9-19 ;;
+    DOCSEARCH_ENRICH)            echo 1 ;;
     DOCSEARCH_EXCLUDE_TAGS)      echo "" ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
@@ -691,6 +693,7 @@ config_hint() {
     DOCSEARCH_DATA_DIR)          echo "Index of the document search, SQLite (default /Users/Shared/docsearch, owner TARGET_USER, mode 700)" ;;
     DOCSEARCH_TOKEN)             echo "Bearer token for the search page, /api/* and /mcp. Empty = generated on --apply" ;;
     DOCSEARCH_WORK_HOURS)        echo "Hours in which the LLM enrichment and big re-index runs may use the GPU, e.g. 9-19. Outside them only new documents are indexed (no LLM, at most 20 an hour) (default 9-19)" ;;
+    DOCSEARCH_ENRICH)            echo "1 = the local model writes a card per document and a context sentence per passage (inside DOCSEARCH_WORK_HOURS) - better results. 0 = search on the raw text only, no background LLM work (default 1)" ;;
     DOCSEARCH_EXCLUDE_TAGS)      echo "Comma-separated paperless tags whose documents stay out of the index. Empty = PAPERLESS_OCR_SUPERSEDED_TAG (ocr:superseded)" ;;
     *)                           echo "" ;;
   esac

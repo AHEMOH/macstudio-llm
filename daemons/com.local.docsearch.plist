@@ -22,6 +22,7 @@
     <key>DOCSEARCH_DATA_DIR</key><string>@DOCSEARCH_DATA_DIR@</string>
     <key>DOCSEARCH_TOKEN</key><string>@DOCSEARCH_TOKEN@</string>
     <key>DOCSEARCH_WORK_HOURS</key><string>@DOCSEARCH_WORK_HOURS@</string>
+    <key>DOCSEARCH_ENRICH</key><string>@DOCSEARCH_ENRICH@</string>
     <key>DOCSEARCH_EXCLUDE_TAGS</key><string>@DOCSEARCH_EXCLUDE_TAGS@</string>
     <key>DOCSEARCH_EMBED_ID</key><string>@ALIAS_EMBED@</string>
     <key>DOCSEARCH_PAPERLESS_URL</key><string>@PAPERLESS_OCR_URL@</string>
