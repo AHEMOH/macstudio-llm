@@ -50,8 +50,6 @@ STATE = {"processed": {}, "recent": []}
 
 # EventKit priorities: 1 = high, 5 = medium, 9 = low, 0 = none
 PRIO = {1: 1, 2: 5, 3: 9}
-URG_WORD = {"ru": {1: "срочно", 2: "обычная", 3: "не срочно"},
-            "de": {1: "dringend", 2: "normal", 3: "nicht dringend"}}
 NOTE_URG = {1: "высокая", 2: "средняя", 3: "низкая"}
 NOTE_RE = re.compile(r"^(Срочность:|Исходно:)")
 
@@ -563,10 +561,20 @@ def say_added(tasks, lang):
     if not tasks:
         return "Не поняла, что записать." if lang == "ru" else "Ich habe keine Aufgabe verstanden."
     if len(tasks) == 1:
+        # Urgency is only spoken when it is high; the person gets its own sentence, so the
+        # name stays in the nominative (no case ending to guess).
         t = tasks[0]
         if lang == "de":
-            return "Notiert: %s — %s, %s." % (t["title"], URG_WORD["de"][t["urgency"]], about_minutes(t["minutes"], "de"))
-        return "Записала: %s — %s, %s." % (t["title"], URG_WORD["ru"][t["urgency"]], about_minutes(t["minutes"], "ru"))
+            out = ("Dringende Aufgabe notiert: %s." if t["urgency"] == 1 else "Notiert: %s.") % t["title"]
+            out += " Das dauert %s." % about_minutes(t["minutes"], "de")
+            if ASSIGNEE_TAG and t.get("assignee"):
+                out += " Zuständig: %s." % t["assignee"]
+            return out
+        out = ("Записала срочную задачу: %s." if t["urgency"] == 1 else "Записала: %s.") % t["title"]
+        out += " Это %s." % about_minutes(t["minutes"], "ru")
+        if ASSIGNEE_TAG and t.get("assignee"):
+            out += " Сделает %s." % t["assignee"]
+        return out
     names = "; ".join(t["title"] for t in tasks)
     if lang == "de":
         return "%s notiert: %s." % (count_words(len(tasks), "de", None, ("Aufgabe", "Aufgaben")), names)
