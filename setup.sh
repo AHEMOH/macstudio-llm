@@ -3438,6 +3438,24 @@ mqtt_apply_warnings() {
 #   - com.local.meetings: normal LaunchDaemon (TARGET_USER) — transcription via the
 #     stt backend, meetings, web page. In ALL_LABELS like every other service.
 # Both share MEETINGS_DATA_DIR through group staff.
+# Re-load a LaunchAgent in gui/<uid> after its plist changed. bootout returns before the
+# old process has exited, and a bootstrap right after it fails ("Input/output error") —
+# seen 2026-12-09: com.local.voicetodo.bridge stayed unloaded until bootstrapped by hand.
+# Wait until the label is gone, then retry the bootstrap for a while.
+gui_agent_reload() {
+  local uid=$1 label=$2 plist=$3 i
+  /bin/launchctl bootout "gui/$uid/$label" 2>/dev/null || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    /bin/launchctl print "gui/$uid/$label" >/dev/null 2>&1 || break
+    /bin/sleep 1
+  done
+  for i in 1 2 3 4 5; do
+    /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null && return 0
+    /bin/sleep 2
+  done
+  return 1
+}
+
 meetings_agent_plist() {
   echo "/Users/${MEETINGS_SESSION_USER:-colima-svc}/Library/LaunchAgents/$MEETINGS_AGENT_LABEL.plist"
 }
@@ -3531,8 +3549,7 @@ ensure_meetings_capture() {
   fi
   if /bin/launchctl print "gui/$uid/$MEETINGS_AGENT_LABEL" >/dev/null 2>&1; then
     if [ "$changed" = 1 ]; then
-      /bin/launchctl bootout "gui/$uid/$MEETINGS_AGENT_LABEL" 2>/dev/null || true
-      /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
+      gui_agent_reload "$uid" "$MEETINGS_AGENT_LABEL" "$plist" \
         && ok "reloaded $MEETINGS_AGENT_LABEL" || warn "re-bootstrap of $MEETINGS_AGENT_LABEL into gui/$uid failed"
     elif [ "$rebuilt" = 1 ] || [ "$sh_now" != "$sh_old" ]; then
       /bin/launchctl kickstart -k "gui/$uid/$MEETINGS_AGENT_LABEL" >/dev/null 2>&1 \
@@ -3717,8 +3734,7 @@ ensure_voicetodo_bridge() {
   fi
   if /bin/launchctl print "gui/$uid/$VOICETODO_AGENT_LABEL" >/dev/null 2>&1; then
     if [ "$changed" = 1 ]; then
-      /bin/launchctl bootout "gui/$uid/$VOICETODO_AGENT_LABEL" 2>/dev/null || true
-      /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
+      gui_agent_reload "$uid" "$VOICETODO_AGENT_LABEL" "$plist" \
         && ok "reloaded $VOICETODO_AGENT_LABEL" || warn "re-bootstrap of $VOICETODO_AGENT_LABEL into gui/$uid failed"
     elif [ "$rebuilt" = 1 ] || { [ "${VOICETODO_LISTEN:-0}" = 1 ] && [ "$sh_now" != "$sh_old" ]; }; then
       /bin/launchctl kickstart -k "gui/$uid/$VOICETODO_AGENT_LABEL" >/dev/null 2>&1 \
