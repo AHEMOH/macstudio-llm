@@ -271,6 +271,7 @@ CONFIG_KEYS=(
   VOICETODO_WAKE_CUTOFF
   VOICETODO_TV_SECTOR
   VOICETODO_DIR_TOL
+  VOICETODO_VOICE_SAME
   VOICETODO_AUDIO_OUT
   VOICETODO_VOICE
   VOICETODO_VOICE_DE
@@ -486,6 +487,7 @@ config_default() {
     VOICETODO_WAKE_CUTOFF)       echo "" ;;
     VOICETODO_TV_SECTOR)         echo 30 ;;
     VOICETODO_DIR_TOL)           echo 50 ;;
+    VOICETODO_VOICE_SAME)        echo 0.25 ;;
     VOICETODO_AUDIO_OUT)         echo "Mac Studio Speakers" ;;
     VOICETODO_VOICE)             echo "" ;;
     VOICETODO_VOICE_DE)          echo "Anna (Premium)" ;;
@@ -681,7 +683,8 @@ config_hint() {
     VOICETODO_WAKEWORD)          echo "Wake word: okay_nabu, hey_jarvis, hey_mycroft or alexa (microWakeWord models, CPU). Pick a different one than a Voice PE in the same room (default okay_nabu)" ;;
     VOICETODO_WAKE_CUTOFF)       echo "Wake word threshold 0-1; higher = fewer false triggers, may miss quiet speech. Empty = the model's own value" ;;
     VOICETODO_TV_SECTOR)         echo "After 'learn the TV direction' (POST /api/calibrate-tv), wake words from the TV ± this many degrees are ignored (default 30)" ;;
-    VOICETODO_DIR_TOL)           echo "During a command, speech more than this many degrees away from the wake-word speaker (TV, someone else) counts as a pause, so the command ends; 0 = off (default 50)" ;;
+    VOICETODO_DIR_TOL)           echo "During a command, speech more than this many degrees away from the wake-word speaker is checked against the speaker's voice; another voice there (TV, someone else) counts as a pause, so the command ends; 0 = off (default 50)" ;;
+    VOICETODO_VOICE_SAME)        echo "Voice check: speaker-embedding similarity at or above this = the same person (who just moved); lower = more of the own voice kept, more TV let through; 0 = no voice check, then only the learned TV direction cuts (default 0.25)" ;;
     VOICETODO_AUDIO_OUT)         echo "Output device for the spoken answers (say -a; list: say -a '?'; the short beep plays on the system default output). Default 'Mac Studio Speakers'; empty = system default" ;;
     VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
     VOICETODO_VOICE_DE)          echo "Voice for answers in German (the Russian voice mangles whole German sentences; German words inside Russian answers are written in Cyrillic instead). Must be installed: say -v '?' | grep de_DE. Empty = always VOICETODO_VOICE" ;;
@@ -3635,12 +3638,37 @@ meetings_apply_warnings() {
 # Root-owned under LIBEXEC_DIR and world-readable: the listener runs as
 # VOICETODO_SESSION_USER, which must not depend on TARGET_USER's home permissions.
 VOICETODO_VENV="$LIBEXEC_DIR/voicetodo-venv"
-VOICETODO_PIP_PINS="pymicro-wakeword==2.5.0 pymicro-vad==2.1.0 pymicro-features==2.0.2 numpy==2.5.5 pyusb==1.3.1"
+# sherpa-onnx = speaker embeddings for the voice check (a command is cut only where the
+# direction AND the voice say "someone else" — the direction alone cut a user walking around).
+VOICETODO_PIP_PINS="pymicro-wakeword==2.5.0 pymicro-vad==2.1.0 pymicro-features==2.0.2 numpy==2.5.5 pyusb==1.3.1 sherpa-onnx==2.0.4 sherpa-onnx-core==2.0.4"
+# 3D-Speaker CAM++ (VoxCeleb, 512-dim, ~20 ms per check on the M1 Max CPU), from the sherpa-onnx
+# release assets (the tag's spelling is theirs). Pinned by sha256.
+VOICETODO_SPEAKER_MODEL="$VOICETODO_VENV/share/voicetodo/speaker-campplus.onnx"
+VOICETODO_SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+VOICETODO_SPEAKER_SHA256="98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"
+ensure_voicetodo_speaker_model() {
+  local dst="$VOICETODO_SPEAKER_MODEL" tmp="$VOICETODO_SPEAKER_MODEL.part"
+  if [ -s "$dst" ] && [ "$(/usr/bin/shasum -a 256 "$dst" | awk '{print $1}')" = "$VOICETODO_SPEAKER_SHA256" ]; then
+    ok "voice to-do voice-check model present"
+    return 0
+  fi
+  /bin/mkdir -p "${dst%/*}"
+  if /usr/bin/curl -sSfL --retry 2 -o "$tmp" "$VOICETODO_SPEAKER_URL"      && [ "$(/usr/bin/shasum -a 256 "$tmp" | awk '{print $1}')" = "$VOICETODO_SPEAKER_SHA256" ]; then
+    /bin/mv -f "$tmp" "$dst"
+    /bin/chmod -R a+rX "${dst%/*}"
+    ok "voice to-do voice-check model downloaded"
+  else
+    /bin/rm -f "$tmp"
+    warn "voice to-do: voice-check model download failed — the listener runs without it (only the learned TV direction ends a command early)"
+    return 1
+  fi
+}
 ensure_voicetodo_venv() {
   { [ "${INSTALL_VOICETODO:-0}" = 1 ] && [ "${VOICETODO_LISTEN:-0}" = 1 ]; } || return 0
   local py="$VOICETODO_VENV/bin/python" stamp="$VOICETODO_VENV/.pins"
-  if [ -x "$py" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" = "$VOICETODO_PIP_PINS" ]      && "$py" -c 'import pymicro_wakeword, pymicro_vad, usb' >/dev/null 2>&1; then
+  if [ -x "$py" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" = "$VOICETODO_PIP_PINS" ]      && "$py" -c 'import pymicro_wakeword, pymicro_vad, usb, sherpa_onnx' >/dev/null 2>&1; then
     ok "voice to-do listener venv up to date ($VOICETODO_VENV)"
+    ensure_voicetodo_speaker_model || true
     return 0
   fi
   if [ ! -x /opt/homebrew/bin/python3.12 ]; then
@@ -3650,10 +3678,11 @@ ensure_voicetodo_venv() {
   log "building the voice to-do listener venv at $VOICETODO_VENV"
   [ -x "$py" ] || /opt/homebrew/bin/python3.12 -m venv "$VOICETODO_VENV"
   # shellcheck disable=SC2086
-  if "$VOICETODO_VENV/bin/pip" install -q --upgrade pip >/dev/null 2>&1      && "$VOICETODO_VENV/bin/pip" install -q $VOICETODO_PIP_PINS >"$LOG_DIR/voicetodo-venv-install.log" 2>&1      && "$py" -c 'import pymicro_wakeword, pymicro_vad, usb' >/dev/null 2>&1; then
+  if "$VOICETODO_VENV/bin/pip" install -q --upgrade pip >/dev/null 2>&1      && "$VOICETODO_VENV/bin/pip" install -q $VOICETODO_PIP_PINS >"$LOG_DIR/voicetodo-venv-install.log" 2>&1      && "$py" -c 'import pymicro_wakeword, pymicro_vad, usb, sherpa_onnx' >/dev/null 2>&1; then
     echo "$VOICETODO_PIP_PINS" >"$stamp"
     /bin/chmod -R a+rX "$VOICETODO_VENV"
     ok "voice to-do listener venv built"
+    ensure_voicetodo_speaker_model || true
   else
     warn "voice to-do listener venv install failed — see $LOG_DIR/voicetodo-venv-install.log"
     return 1
@@ -3731,7 +3760,8 @@ ensure_voicetodo_bridge() {
   # The listener is a child of the app: new listener code needs an agent restart.
   local stamp=/var/macstudio/voicetodo-listener.sha256 sh_now sh_old
   /bin/mkdir -p /var/macstudio
-  sh_now=$(/bin/cat "$LIBEXEC_DIR/start-voicetodo-listener.sh" "$LIBEXEC_DIR/voicetodo-listener.py" 2>/dev/null | /usr/bin/shasum -a 256 | awk '{print $1}')
+  sh_now=$({ /bin/cat "$LIBEXEC_DIR/start-voicetodo-listener.sh" "$LIBEXEC_DIR/voicetodo-listener.py" 2>/dev/null
+             [ -s "$VOICETODO_SPEAKER_MODEL" ] && echo "speaker model"; } | /usr/bin/shasum -a 256 | awk '{print $1}')
   sh_old=$(/bin/cat "$stamp" 2>/dev/null || true)
   echo "$sh_now" >"$stamp"
   if ! /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then

@@ -50,9 +50,12 @@ WAKEWORD = (os.environ.get("VOICETODO_WAKEWORD") or "okay_nabu").strip().upper()
 CUTOFF = os.environ.get("VOICETODO_WAKE_CUTOFF") or ""
 DEBUG = os.environ.get("VOICETODO_DEBUG") == "1"
 TV_SECTOR = float(os.environ.get("VOICETODO_TV_SECTOR") or 30)
-# During a command, speech more than this many degrees away from the speaker's direction (the
-# TV, someone else) counts as a pause. 0 = off.
+# During a command, speech more than this many degrees away from the speaker's direction is
+# checked against the speaker's voice; another voice there counts as a pause. 0 = off.
 DIR_TOL = float(os.environ.get("VOICETODO_DIR_TOL") or 50)
+# Voice check: cosine similarity of speaker embeddings at or above this = the same person. 0 = off.
+VOICE_SAME = float(os.environ.get("VOICETODO_VOICE_SAME") or 0.25)
+SPEAKER_MODEL = os.path.join(sys.prefix, "share", "voicetodo", "speaker-campplus.onnx")
 AUDIO_OUT = os.environ.get("VOICETODO_AUDIO_OUT") or "Mac Studio Speakers"
 VOICE = os.environ.get("VOICETODO_VOICE") or os.environ.get("VOICE_TTS_DEFAULT_VOICE") or "Milena"
 # German answers ("lang": "de") get a German voice — the Russian one mangles whole German sentences.
@@ -498,22 +501,110 @@ def latest_angle(doa, max_age=0.3):
     return a if sp and time.time() - ts <= max_age else None
 
 
+class Voice:
+    """Speaker embeddings (3D-Speaker CAM++ via sherpa-onnx, CPU, ~20 ms per check). The
+    direction alone cut the user's own words when they walked through the room while talking
+    (2026-12-09 20:22: speaker at 50°, then 122°) — so another direction is only a pause when
+    the voice there is not the speaker's. Measured on synthetic voices, 0.8-s piece against
+    1.5 s of the speaker: threshold 0.25 rejects the same voice ~1 %, keeps another ~11 %."""
+
+    def __init__(self):
+        self.ex = None
+        if VOICE_SAME <= 0:
+            self.why = "off (VOICETODO_VOICE_SAME=0)"
+            return
+        try:
+            import numpy
+            import sherpa_onnx
+            if not os.path.exists(SPEAKER_MODEL):
+                raise OSError("no model at %s" % SPEAKER_MODEL)
+            self.np = numpy
+            self.ex = sherpa_onnx.SpeakerEmbeddingExtractor(
+                sherpa_onnx.SpeakerEmbeddingExtractorConfig(model=SPEAKER_MODEL, num_threads=1))
+            self.why = "on (same voice at similarity >= %.2f)" % VOICE_SAME
+        except Exception as e:
+            self.why = "not available (%s)" % e
+
+    def emb(self, pcm):
+        np = self.np
+        s = self.ex.create_stream()
+        s.accept_waveform(16000, np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768)
+        s.input_finished()
+        if not self.ex.is_ready(s):
+            return None
+        e = np.array(self.ex.compute(s), dtype=np.float32)
+        n = float(np.linalg.norm(e))
+        return e / n if n else None
+
+    def similarity(self, a, b):
+        return float(self.np.dot(a, b))
+
+
+SPK = None          # Voice, set in main()
+
+
 def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
     """After the beep: wait for speech, then record until the pause. → PCM bytes or None.
 
-    Speech from another direction than the speaker's counts as a pause and is cut off. Seen
-    2026-12-09 13:36: "что мне сегодня нужно сделать?" and then the TV went on talking ("Я
-    запачкалась? Нет, уже всё. Пожелай мне удачи…"), no pause ever came, the recording ran to
-    MAX_COMMAND_SEC and the TV lines went to the model. The speaker's direction = the one most
-    array samples agree on during the wake word (else in the first second of the command);
-    voiced audio more than DIR_TOL degrees away from it, or from the learned TV direction,
-    neither starts the command nor keeps it open, and is trimmed off the ends."""
+    Seen 2026-12-09 13:36: "что мне сегодня нужно сделать?", then the TV talked on, no pause
+    came, the recording ran to MAX_COMMAND_SEC and the TV lines went to the model. Now:
+    - the speaker's direction = what most array samples agree on during the wake word (else in
+      the first second of the command);
+    - voiced audio from the learned TV direction neither starts a command nor keeps it open;
+    - voiced audio more than DIR_TOL degrees away is held back and checked against the
+      speaker's own voice once 0.8 s of it came (or when the pause would end the command):
+      the same voice = the speaker moved, it counts as speech, and a clear match (similarity
+      >= VOICE_SAME + 0.1) makes that direction the speaker's too, so it is not re-checked —
+      on real embeddings short pieces of the same voice now and then score low (0.43, 0.35,
+      then 0.14 for one sentence), and every re-check is another chance to cut the speaker;
+      another voice = a pause;
+    - without the voice check (no model, too little own speech yet) another direction counts
+      as speech, as before — only the learned TV direction is cut.
+    Speech left out at the end is trimmed off."""
     vad = MicroVad()
     pcm, started, silence, t0 = bytearray(), False, 0.0, time.time()
-    t_start, head, own_end, first, foreign, foreign_at = None, 0, 0, [], 0.0, None
+    t_start, head, own_end, first = None, 0, 0, []
+    own, held, ref = bytearray(), bytearray(), None      # own voiced audio, unchecked other-direction audio
+    foreign, foreign_at, held_at, homes = 0.0, None, None, []   # homes: where the speaker moved to
     wake = wake_angles or []
     who = circ_mode(wake) if len(wake) >= 3 else None
     tv = tv_angle()
+    spk = SPK if SPK is not None and SPK.ex is not None else None
+
+    def speech():
+        nonlocal silence, own_end
+        silence, own_end = 0.0, len(pcm)
+
+    def check():
+        """The held audio: the speaker's voice (True), another (False), can't tell (None)."""
+        nonlocal ref
+        if ref is None or len(own) >= ref[0] + 50 * CHUNK and ref[0] < 200 * CHUNK:
+            ref = (len(own), spk.emb(bytes(own[:200 * CHUNK])))
+        e = spk.emb(bytes(held))
+        if e is None or ref[1] is None:
+            return None
+        sim = spk.similarity(ref[1], e)
+        adopt = sim >= VOICE_SAME + 0.1 and held_at is not None
+        log("voice check: %.1f s from %s° (speaker at %s°): similarity %.2f → %s" % (
+            len(held) / (100.0 * CHUNK), "?" if held_at is None else "%d" % held_at,
+            "?" if who is None else "%d" % who, sim,
+            "another voice" if sim < VOICE_SAME else "same voice, moved there" if adopt else "same voice"))
+        if adopt:
+            homes.append(held_at)
+        return sim >= VOICE_SAME
+
+    def settle():
+        """Decide the held audio; True = it was the speaker (keep listening)."""
+        nonlocal foreign, foreign_at
+        verdict = check()
+        if verdict is None or verdict:
+            speech()
+        else:
+            foreign += len(held) / (100.0 * CHUNK)
+            foreign_at = held_at if foreign_at is None else foreign_at
+        del held[:]
+        return verdict is None or verdict
+
     while True:
         b = mic.read()
         if b is None:
@@ -529,34 +620,52 @@ def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
                         first.append(a)
                 elif len(first) >= 3:
                     who = circ_mode(first)
-            away = a is not None and DIR_TOL > 0 and (
-                (who is not None and circ_dist(a, who) > DIR_TOL)
-                or (tv is not None and circ_dist(a, tv) <= TV_SECTOR))
-            if away:                        # someone or something else talking: like a pause
+            in_tv = a is not None and tv is not None and circ_dist(a, tv) <= TV_SECTOR
+            off = (a is not None and DIR_TOL > 0 and who is not None and circ_dist(a, who) > DIR_TOL
+                   and all(circ_dist(a, h) > DIR_TOL for h in homes))
+            can_check = spk is not None and len(own) >= 50 * CHUNK
+            if not started:
+                if in_tv:                   # the TV talking after the beep does not start a command
+                    foreign += 0.01
+                    foreign_at = a if foreign_at is None else foreign_at
+                else:
+                    started, t_start = True, now
+                    if foreign >= 0.3:      # start just before the speaker, not with the TV
+                        head = max(0, len(pcm) - 50 * CHUNK)
+                    if not off:
+                        own += b
+                    speech()
+            elif (in_tv or off) and can_check:
+                if not held:
+                    held_at = a
+                held += b                   # someone elsewhere? like a pause until the voice says
+                silence += 0.01
+                if len(held) >= 80 * CHUNK:
+                    settle()
+            elif in_tv:                     # no voice check: the learned TV direction is a pause
+                silence += 0.01
                 foreign += 0.01
                 foreign_at = a if foreign_at is None else foreign_at
-                if started:
-                    silence += 0.01
             else:
-                if not started:
-                    started, t_start = True, now
-                    if foreign >= 0.3:      # the TV talked before the command: start just before it
-                        head = max(0, len(pcm) - 50 * CHUNK)
-                silence, own_end = 0.0, len(pcm)
+                if not off and len(own) < 200 * CHUNK:
+                    own += b
+                speech()
         elif p >= 0 and started:
             silence += 0.01
         el = now - t0
         if not started and el > wait:
             if foreign >= 0.3:
-                log("no command: only %.1f s of speech from %d° (speaker at %s°)" % (
-                    foreign, foreign_at, "?" if who is None else "%d" % who))
+                log("no command: only %.1f s of speech from the TV direction (%d°)" % (foreign, foreign_at))
             return None
+        if started and silence >= END_SILENCE_SEC and len(held) >= 30 * CHUNK and el <= MAX_COMMAND_SEC:
+            if settle():
+                continue                    # it was the speaker after a pause: keep listening
         ended = started and silence >= END_SILENCE_SEC
         if ended or el > MAX_COMMAND_SEC:
             if not started:
                 return None
             if foreign >= 0.3:
-                log("command: %.1f s of speech from %d° left out (speaker at %s°%s)" % (
+                log("command: %.1f s of other speech left out (%d°, speaker at %s°%s)" % (
                     foreign, foreign_at, "?" if who is None else "%d" % who,
                     ", TV at %d°" % tv if tv is not None else ""))
             elif not ended:
@@ -653,10 +762,12 @@ def main():
     arr = Array()
     doa = Doa(arr)
     doa.start()
+    global SPK
+    SPK = Voice()
     arr.led(Array.LED_TRACE)
-    log("started: wake word %s, device %r, voice %r on %r, TV sector ±%d°%s"
+    log("started: wake word %s, device %r, voice %r on %r, TV sector ±%d°%s, voice check %s"
         % (WAKEWORD.lower(), DEVICE, VOICE, AUDIO_OUT, TV_SECTOR,
-           ", TV at %d°" % tv_angle() if tv_angle() is not None else ", TV direction not learned yet"))
+           ", TV at %d°" % tv_angle() if tv_angle() is not None else ", TV direction not learned yet", SPK.why))
     while True:
         perm = ""
         try:
