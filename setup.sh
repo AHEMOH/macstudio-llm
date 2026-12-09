@@ -30,6 +30,10 @@ MOTD_BASE=/etc/motd.macstudio.base
 # session, NOT a LaunchDaemon — so not in ALL_LABELS (see ensure_meetings_capture).
 MEETINGS_AGENT_LABEL=com.local.meetings.capture
 MEETINGS_APP="$LIBEXEC_DIR/MeetingRecorder.app"
+# Voice to-do EventKit bridge: same reason — Reminders access (TCC) only exists in the
+# GUI session of the account signed in to iCloud (see ensure_voicetodo_bridge).
+VOICETODO_AGENT_LABEL=com.local.voicetodo.bridge
+VOICETODO_APP="$LIBEXEC_DIR/VoiceTodo.app"
 
 # --- Labels & their plist source filenames ---------------------------------
 # Always-on services
@@ -56,6 +60,7 @@ ALWAYS_ON_LABELS=(
   com.local.paperless.ocr
   com.local.beszel.agent
   com.local.meetings
+  com.local.voicetodo
 )
 # On-demand backends (KeepAlive=false, RunAtLoad=false)
 ONDEMAND_LABELS=(
@@ -248,6 +253,16 @@ CONFIG_KEYS=(
   MEETINGS_MCP_REDACT
   MEETINGS_AUDIO_RETENTION_DAYS
   MEETINGS_KEEP_STEREO
+  INSTALL_VOICETODO
+  VOICETODO_PORT
+  VOICETODO_BRIDGE_PORT
+  VOICETODO_DATA_DIR
+  VOICETODO_SESSION_USER
+  VOICETODO_LIST
+  VOICETODO_AI_MODEL
+  VOICETODO_QUICK_MIN
+  VOICETODO_ASSIGNEE_TAG
+  VOICETODO_NUMBERING
   AUTO_ACCEPT
 )
 # Bash-3.2 safe (macOS ships /bin/bash 3.2): lookup functions instead of
@@ -428,6 +443,16 @@ config_default() {
     MEETINGS_MCP_REDACT)         echo "" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo 30 ;;
     MEETINGS_KEEP_STEREO)        echo 1 ;;
+    INSTALL_VOICETODO)           echo 0 ;;
+    VOICETODO_PORT)              echo 8766 ;;
+    VOICETODO_BRIDGE_PORT)       echo 18766 ;;
+    VOICETODO_DATA_DIR)          echo /Users/Shared/voicetodo ;;
+    VOICETODO_SESSION_USER)      echo colima-svc ;;
+    VOICETODO_LIST)              echo "Дела" ;;
+    VOICETODO_AI_MODEL)          echo main-fast ;;
+    VOICETODO_QUICK_MIN)         echo 15 ;;
+    VOICETODO_ASSIGNEE_TAG)      echo 1 ;;
+    VOICETODO_NUMBERING)         echo 0 ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
   esac
@@ -590,6 +615,16 @@ config_hint() {
     MEETINGS_SPEAKERS)           echo "1 = label who speaks (Speaker 1, 2, …) with FluidAudio's offline diarization on the Neural Engine — re-run over the whole meeting after every refine and at the end (measured ~90x real time). Builds the fluidaudiocli once from the FluidAudio version the stt server uses. 0 = no labels (default 1)" ;;
     MEETINGS_AUDIO_RETENTION_DAYS) echo "Delete a meeting's audio.flac after this many days (default 30; 0 = keep forever). Transcripts are kept" ;;
     MEETINGS_KEEP_STEREO)        echo "1 = calls from the capture apps also keep both channels separately (stereo.flac in the meeting folder: left = microphone, right = call audio) — to tune the echo suppression and re-mix later. Deleted with the meeting and after MEETINGS_AUDIO_RETENTION_DAYS like audio.flac; not downloadable. Set 0 once the echo handling is reliable (default 1)" ;;
+    INSTALL_VOICETODO)           echo "1 = voice to-do list: keeps one Apple Reminders list (VOICETODO_LIST) sorted by urgency/effort with the local LLM — tasks come from Home Assistant (Voice PE, HA app) over a LAN API, and entries made by Siri/typing are assessed afterwards. Needs INSTALL_MLX, iCloud Reminders switched on in VOICETODO_SESSION_USER's account and one Allow click (VNC) for VoiceTodo.app" ;;
+    VOICETODO_PORT)              echo "LAN API of the voice to-do service (default 8766): POST /api/command|add|done|undo, GET /api/next|list|health. LAN, no login — like the gateway" ;;
+    VOICETODO_BRIDGE_PORT)       echo "Loopback port of the EventKit bridge VoiceTodo.app (default 18766; 127.0.0.1 only)" ;;
+    VOICETODO_DATA_DIR)          echo "State of the voice to-do service (default /Users/Shared/voicetodo — shared by TARGET_USER and VOICETODO_SESSION_USER)" ;;
+    VOICETODO_SESSION_USER)      echo "Auto-login account signed in to the iCloud account that owns the list (default colima-svc). macOS only grants Reminders access to a GUI session of that user" ;;
+    VOICETODO_LIST)              echo "Name of the Reminders list to keep sorted (default Дела). Create and share it on the iPhone; the service never creates it" ;;
+    VOICETODO_AI_MODEL)          echo "Gateway alias for the assessment (default main-fast = the main model without thinking)" ;;
+    VOICETODO_QUICK_MIN)         echo "Tasks estimated at up to this many minutes get a ⚡ in front of the title (default 15)" ;;
+    VOICETODO_ASSIGNEE_TAG)      echo "1 = when a sentence names who should do it, the title ends with '→ Name' (Apple's own 'assign' can't be set through EventKit). 0 = off (default 1)" ;;
+    VOICETODO_NUMBERING)         echo "1 = strict order: 'NN ' in front of every open title, renumbered on every change (sort the list by title). 0 = order by priority only (default 0)" ;;
     *)                           echo "" ;;
   esac
 }
@@ -777,6 +812,7 @@ motd_services() {
   # into it, and it is the one web UI people actually open from the banner.
   [ "${INSTALL_DASHBOARD:-1}" = 1 ] && web+=("dashboard http://$(/bin/hostname 2>/dev/null || echo localhost):${DASHBOARD_PORT:-8090}")
   [ "${INSTALL_MEETINGS:-0}" = 1 ] && web+=("meetings :${MEETINGS_PORT:-8765}")
+  [ "${INSTALL_VOICETODO:-0}" = 1 ] && web+=("voice to-do :${VOICETODO_PORT:-8766}")
   if [ "${INSTALL_REMOTE:-1}" = 1 ]; then
     web+=("VNC :5900")
     [ "${INSTALL_NOVNC:-1}" = 1 ] && web+=("noVNC :${NOVNC_PORT:-6080}")
@@ -890,6 +926,8 @@ load_config() {
         [ "${INSTALL_BESZEL:-0}" = 1 ] || continue ;;
       com.local.meetings)
         [ "${INSTALL_MEETINGS:-0}" = 1 ] || continue ;;
+      com.local.voicetodo)
+        [ "${INSTALL_VOICETODO:-0}" = 1 ] || continue ;;
     esac
     ACTIVE_LABELS+=("$_lbl")
   done
@@ -947,6 +985,7 @@ label_log() {
     com.local.paperless.ocr)     echo "$LOG_DIR/paperless-ocr.log" ;;
     com.local.beszel.agent)      echo "$LOG_DIR/beszel-agent.log" ;;
     com.local.meetings)          echo "$LOG_DIR/meetings.log" ;;
+    com.local.voicetodo)         echo "$LOG_DIR/voicetodo.log" ;;
     *) echo "$LOG_DIR/${1#com.local.}.log" ;;
   esac
 }
@@ -2947,6 +2986,7 @@ service_py_label() {
     ondemand-exporter.py)  echo com.local.ondemand.exporter ;;
     paperless-ocr.py)      echo com.local.paperless.ocr ;;
     meetings-server.py)    echo com.local.meetings ;;
+    voicetodo.py)          echo com.local.voicetodo ;;
     vnc-secfilter.py)      echo com.local.vncfilter ;;
     *) echo "" ;;
   esac
@@ -3086,6 +3126,10 @@ render_all_plists() {
         # microphone side is the LaunchAgent com.local.meetings.capture, handled by
         # ensure_meetings_capture() — not in ALL_LABELS (different launchd domain).
         [ "${INSTALL_MEETINGS:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
+      com.local.voicetodo)
+        # Voice to-do logic + LAN API (stdlib python, TARGET_USER). Reminders access goes
+        # through the LaunchAgent com.local.voicetodo.bridge (ensure_voicetodo_bridge).
+        [ "${INSTALL_VOICETODO:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
     esac
     local before_hash; before_hash=$(hash_file "$dst")
     render_template "$src" "$dst" 644 root:wheel || true
@@ -3452,6 +3496,115 @@ meetings_apply_warnings() {
   fi
 }
 
+# --- Voice to-do (INSTALL_VOICETODO) -------------------------------------------
+# Two halves, for the same TCC reason as the meeting recorder:
+#   - com.local.voicetodo.bridge: LaunchAgent in VOICETODO_SESSION_USER's auto-login
+#     session running VoiceTodo.app (services/voicetodo-app, ad-hoc signed). It holds
+#     "full access to reminders" — macOS grants that only to an app in a GUI session
+#     of the account signed in to iCloud — and serves EventKit as JSON on
+#     127.0.0.1:VOICETODO_BRIDGE_PORT. No logic, so it rarely needs a rebuild
+#     (a rebuild = a new Allow click via VNC).
+#   - com.local.voicetodo: normal LaunchDaemon (TARGET_USER, stdlib python) — LLM
+#     assessment, ranking, spoken answers, LAN API :VOICETODO_PORT. In ALL_LABELS.
+# Both share VOICETODO_DATA_DIR (run/reminders_access, state.json) through group staff.
+voicetodo_agent_plist() {
+  echo "/Users/${VOICETODO_SESSION_USER:-colima-svc}/Library/LaunchAgents/$VOICETODO_AGENT_LABEL.plist"
+}
+
+ensure_voicetodo_dirs() {
+  [ "${INSTALL_VOICETODO:-0}" = 1 ] || return 0
+  local d="${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}"
+  /bin/mkdir -p "$d/run"
+  /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d" "$d/run"
+  /bin/chmod 2775 "$d" "$d/run"
+  # launchd opens the agent's log as the session user — it has to exist and be writable.
+  [ -f "$LOG_DIR/voicetodo-bridge.log" ] || /usr/bin/install -m 660 -o "${VOICETODO_SESSION_USER:-colima-svc}" -g staff /dev/null "$LOG_DIR/voicetodo-bridge.log"
+}
+
+remove_voicetodo_bridge() {
+  local uid plist; plist=$(voicetodo_agent_plist)
+  if uid=$(/usr/bin/id -u "${VOICETODO_SESSION_USER:-colima-svc}" 2>/dev/null); then
+    /bin/launchctl bootout "gui/$uid/$VOICETODO_AGENT_LABEL" 2>/dev/null || true
+  fi
+  if [ -f "$plist" ]; then /bin/rm -f "$plist"; ok "removed $plist (disabled by config)"; fi
+  if [ -d "$VOICETODO_APP" ]; then /bin/rm -rf "$VOICETODO_APP"; ok "removed $VOICETODO_APP"; fi
+}
+
+# Builds VoiceTodo.app ONLY when its source changed (sha stamp inside the bundle,
+# written before codesign so the seal stays valid): every build gets a new ad-hoc
+# signature, and macOS then asks for Reminders access again.
+ensure_voicetodo_bridge() {
+  if [ "${INSTALL_VOICETODO:-0}" != 1 ]; then remove_voicetodo_bridge; return 0; fi
+  local user="${VOICETODO_SESSION_USER:-colima-svc}" uid plist
+  plist=$(voicetodo_agent_plist)
+  if ! uid=$(/usr/bin/id -u "$user" 2>/dev/null); then
+    warn "VOICETODO_SESSION_USER '$user' does not exist — create the auto-login account first (see CLAUDE.md, Immich-ML), then re-run --apply"
+    return 1
+  fi
+
+  local src="$REPO_DIR/services/voicetodo-app" want have rebuilt=0
+  want=$(/bin/cat "$src/main.swift" "$src/Info.plist" | /usr/bin/shasum -a 256 | awk '{print $1}')
+  have=$(/bin/cat "$VOICETODO_APP/Contents/Resources/source.sha256" 2>/dev/null || true)
+  if [ "$want" != "$have" ] || [ ! -x "$VOICETODO_APP/Contents/MacOS/VoiceTodo" ]; then
+    local tmp b; tmp=$(/usr/bin/mktemp -d -t voicetodo-app); b="$tmp/VoiceTodo.app"
+    /bin/mkdir -p "$b/Contents/MacOS" "$b/Contents/Resources"
+    /bin/cp "$src/Info.plist" "$b/Contents/Info.plist"
+    echo "$want" >"$b/Contents/Resources/source.sha256"
+    if /usr/bin/xcrun --sdk macosx swiftc -O -module-cache-path "$tmp/mc" \
+          -o "$b/Contents/MacOS/VoiceTodo" "$src/main.swift" >"$tmp/build.log" 2>&1 \
+       && /usr/bin/codesign -s - --force --identifier com.local.voicetodo.bridge "$b" >>"$tmp/build.log" 2>&1; then
+      /bin/rm -rf "$VOICETODO_APP"
+      /bin/mv "$b" "$VOICETODO_APP"
+      /usr/sbin/chown -R root:wheel "$VOICETODO_APP"
+      rebuilt=1
+      ok "built $VOICETODO_APP"
+      warn "VoiceTodo.app was (re)built — macOS asks for Reminders access again: click Allow on the Mac screen (VNC, session '$user')"
+    else
+      warn "building VoiceTodo.app failed: $(/usr/bin/tail -3 "$tmp/build.log")"
+      /bin/rm -rf "$tmp"
+      return 1
+    fi
+    /bin/rm -rf "$tmp"
+  else
+    ok "VoiceTodo.app up to date (no rebuild = Reminders permission kept)"
+  fi
+
+  local changed=0
+  if render_template "$REPO_DIR/agents/$VOICETODO_AGENT_LABEL.plist" "$plist" 644 "$user:staff"; then
+    changed=1; ok "agent plist updated: $plist"
+  fi
+  if ! /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then
+    warn "no GUI session for '$user' (auto-login off, or nobody logged in since boot) — $VOICETODO_AGENT_LABEL starts at its next login"
+    return 0
+  fi
+  if /bin/launchctl print "gui/$uid/$VOICETODO_AGENT_LABEL" >/dev/null 2>&1; then
+    if [ "$changed" = 1 ]; then
+      /bin/launchctl bootout "gui/$uid/$VOICETODO_AGENT_LABEL" 2>/dev/null || true
+      /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
+        && ok "reloaded $VOICETODO_AGENT_LABEL" || warn "re-bootstrap of $VOICETODO_AGENT_LABEL into gui/$uid failed"
+    elif [ "$rebuilt" = 1 ]; then
+      /bin/launchctl kickstart -k "gui/$uid/$VOICETODO_AGENT_LABEL" >/dev/null 2>&1 \
+        && ok "restarted $VOICETODO_AGENT_LABEL with the new build"
+    fi
+  else
+    /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
+      && ok "bootstrapped $VOICETODO_AGENT_LABEL (gui/$uid)" \
+      || warn "bootstrap of $VOICETODO_AGENT_LABEL into gui/$uid failed"
+  fi
+}
+
+voicetodo_apply_warnings() {
+  [ "${INSTALL_VOICETODO:-0}" = 1 ] || return 0
+  if [ "${INSTALL_MLX:-1}" != 1 ]; then
+    warn "INSTALL_VOICETODO=1 but INSTALL_MLX=0 — the voice to-do service assesses tasks through the local gateway"
+  fi
+  local acc; acc=$(/bin/cat "${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}/run/reminders_access" 2>/dev/null || echo unknown)
+  if [ "$acc" != granted ]; then
+    warn "voice to-do: Reminders permission is '$acc' — click Allow on the Mac screen (VNC, session '${VOICETODO_SESSION_USER:-colima-svc}'),"
+    warn "  or System Settings → Privacy & Security → Reminders → VoiceTodo (full access)"
+  fi
+}
+
 beszel_apply_warnings() {
   [ "${INSTALL_BESZEL:-0}" = 1 ] || return 0
   if [ -z "${BESZEL_HUB_URL:-}" ] || [ -z "${BESZEL_KEY:-}" ] || [ -z "${BESZEL_TOKEN:-}" ]; then
@@ -3501,6 +3654,7 @@ apply_everything() {
   dbg "step: ensure_omlx_settings";    ensure_omlx_settings || true
   dbg "step: ensure_omlx_api_key";     ensure_omlx_api_key || true
   dbg "step: ensure_meetings_dirs";    ensure_meetings_dirs || true
+  dbg "step: ensure_voicetodo_dirs";   ensure_voicetodo_dirs || true
   dbg "step: render_wrappers";        render_wrappers
   dbg "step: render_services";        render_services
   dbg "step: render_bin";             render_bin
@@ -3508,9 +3662,11 @@ apply_everything() {
   dbg "step: ensure_dashboard_token";  ensure_dashboard_token
   dbg "step: render_all_plists";      render_all_plists
   dbg "step: ensure_meetings_capture"; ensure_meetings_capture || true
+  dbg "step: ensure_voicetodo_bridge"; ensure_voicetodo_bridge || true
   dbg "step: mqtt_apply_warnings";    mqtt_apply_warnings
   dbg "step: beszel_apply_warnings";  beszel_apply_warnings
   dbg "step: meetings_apply_warnings"; meetings_apply_warnings
+  dbg "step: voicetodo_apply_warnings"; voicetodo_apply_warnings
   dbg "step: render_motd";            render_motd
   dbg "step: apply_iogpu_wired_limit"; apply_iogpu_wired_limit
   dbg "step: apply_pmset";            apply_pmset

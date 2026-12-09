@@ -114,6 +114,7 @@ SERVICES = [
     ("com.local.paperless.ocr",     "Paperless Apple-OCR",         "always"),
     ("com.local.beszel.agent",      "Beszel-Agent",                "always"),
     ("com.local.meetings",          "Meeting-Recorder",            "always"),
+    ("com.local.voicetodo",         "Sprach-To-do",                "always"),
 ]
 ALL_LABELS = {lbl for lbl, _n, _k in SERVICES}
 
@@ -151,6 +152,7 @@ LABEL_LOG = {
     "com.local.paperless.ocr": "paperless-ocr.log",
     "com.local.beszel.agent": "beszel-agent.log",
     "com.local.meetings": "meetings.log",
+    "com.local.voicetodo": "voicetodo.log",
 }
 
 
@@ -264,6 +266,8 @@ def active_labels():
             keep = c.get("INSTALL_BESZEL", "0") == "1"
         elif lbl == "com.local.meetings":
             keep = c.get("INSTALL_MEETINGS", "0") == "1"
+        elif lbl == "com.local.voicetodo":
+            keep = c.get("INSTALL_VOICETODO", "0") == "1"
         else:
             keep = True
         if keep:

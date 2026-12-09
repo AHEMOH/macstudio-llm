@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.local.voicetodo</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/start-voicetodo.sh</string>
+  </array>
+  <!-- Logic + LAN API only; Apple Reminders are reached through the LaunchAgent
+       com.local.voicetodo.bridge (VoiceTodo.app) in the auto-login session. -->
+  <key>UserName</key><string>@TARGET_USER@</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <!-- Settings in the plist so a change produces a plist diff -> reload. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>VOICETODO_PORT</key><string>@VOICETODO_PORT@</string>
+    <key>VOICETODO_BRIDGE_PORT</key><string>@VOICETODO_BRIDGE_PORT@</string>
+    <key>VOICETODO_DATA_DIR</key><string>@VOICETODO_DATA_DIR@</string>
+    <key>VOICETODO_LIST</key><string>@VOICETODO_LIST@</string>
+    <key>VOICETODO_AI_MODEL</key><string>@VOICETODO_AI_MODEL@</string>
+    <key>VOICETODO_QUICK_MIN</key><string>@VOICETODO_QUICK_MIN@</string>
+    <key>VOICETODO_ASSIGNEE_TAG</key><string>@VOICETODO_ASSIGNEE_TAG@</string>
+    <key>VOICETODO_NUMBERING</key><string>@VOICETODO_NUMBERING@</string>
+  </dict>
+  <key>StandardOutPath</key><string>/var/log/macstudio/voicetodo.log</string>
+  <key>StandardErrorPath</key><string>/var/log/macstudio/voicetodo.log</string>
+</dict>
+</plist>

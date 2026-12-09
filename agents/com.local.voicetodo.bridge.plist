@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- LaunchAgent, rendered into ~VOICETODO_SESSION_USER/Library/LaunchAgents and
+       bootstrapped into gui/<uid> by ensure_voicetodo_bridge(). Apple Reminders
+       (EventKit) are only granted to an app in the GUI session of the account that
+       is signed in to iCloud — never over SSH or to a LaunchDaemon. -->
+  <key>Label</key><string>com.local.voicetodo.bridge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/VoiceTodo.app/Contents/MacOS/VoiceTodo</string>
+  </array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <!-- Values here (not only in the conf) so a change produces a plist diff -> reload. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>VOICETODO_DATA_DIR</key><string>@VOICETODO_DATA_DIR@</string>
+    <key>VOICETODO_BRIDGE_PORT</key><string>@VOICETODO_BRIDGE_PORT@</string>
+  </dict>
+  <key>StandardOutPath</key><string>/var/log/macstudio/voicetodo-bridge.log</string>
+  <key>StandardErrorPath</key><string>/var/log/macstudio/voicetodo-bridge.log</string>
+</dict>
+</plist>

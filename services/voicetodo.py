@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+"""Voice to-do service (com.local.voicetodo, LaunchDaemon as TARGET_USER, stdlib only).
+
+Keeps ONE shared Apple Reminders list (VOICETODO_LIST, default "Дела") sorted by
+urgency and effort:
+
+- Spoken/typed commands arrive over a small LAN API (Home Assistant scripts, the
+  living-room listener): add tasks, "what first?", mark done, undo.
+- Entries made directly in Reminders (Siri on the Watch/iPhone, typing, other family
+  members of the shared list) are picked up and assessed afterwards ("post-processing"):
+  every open entry the service has not seen yet gets a clean title, a priority, a "⚡"
+  for quick tasks and an assessment line in its notes. Entries it already processed are
+  never touched again, so manual changes in the app (e.g. the priority) always win.
+
+Apple Reminders are only reachable through EventKit from a GUI session of the account
+signed in to iCloud, so all list access goes through the VoiceTodo.app bridge
+(LaunchAgent com.local.voicetodo.bridge, 127.0.0.1:VOICETODO_BRIDGE_PORT). The
+assessment is one JSON call to the local gateway (main-fast).
+"""
+import datetime
+import difflib
+import json
+import os
+import re
+import socket
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlparse
+from urllib.request import Request, urlopen
+
+PORT = int(os.environ.get("VOICETODO_PORT") or 8766)
+BRIDGE = "http://127.0.0.1:%s" % (os.environ.get("VOICETODO_BRIDGE_PORT") or "18766")
+LIST = os.environ.get("VOICETODO_LIST") or "Дела"
+DATA = os.environ.get("VOICETODO_DATA_DIR") or "/Users/Shared/voicetodo"
+AI_URL = os.environ.get("VOICETODO_AI_URL") or "http://127.0.0.1:11434/v1/chat/completions"
+AI_MODEL = os.environ.get("VOICETODO_AI_MODEL") or "main-fast"
+NUMBERING = os.environ.get("VOICETODO_NUMBERING", "0") == "1"
+ASSIGNEE_TAG = os.environ.get("VOICETODO_ASSIGNEE_TAG", "1") == "1"
+QUICK_MIN = int(os.environ.get("VOICETODO_QUICK_MIN") or 15)
+SCAN_SEC = 60          # full scan at least this often, besides the bridge's change counter
+UNDO_MIN = 15          # "undo" only reaches entries added within this many minutes
+
+STATE_FILE = os.path.join(DATA, "state.json")
+LOCK = threading.Lock()          # guards STATE and create/record sequences
+STATE = {"processed": {}, "recent": []}
+
+# EventKit priorities: 1 = high, 5 = medium, 9 = low, 0 = none
+PRIO = {1: 1, 2: 5, 3: 9}
+URG_WORD = {"ru": {1: "срочно", 2: "обычная", 3: "не срочно"},
+            "de": {1: "dringend", 2: "normal", 3: "nicht dringend"}}
+NOTE_URG = {1: "высокая", 2: "средняя", 3: "низкая"}
+NOTE_RE = re.compile(r"^(Срочность:|Исходно:)")
+
+
+class Transient(Exception):
+    """Bridge or gateway not reachable right now — try again later."""
+
+
+def log(msg):
+    sys.stdout.write("%s [voicetodo] %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    sys.stdout.flush()
+
+
+# --- state -----------------------------------------------------------------------------
+
+def load_state():
+    global STATE
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            s = json.load(f)
+        STATE = {"processed": s.get("processed") or {}, "recent": s.get("recent") or []}
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        log("state.json unreadable (%s) — starting empty" % e)
+
+
+def save_state():
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(STATE, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def mark_processed(item_id, title, how):
+    STATE["processed"][item_id] = {"ts": int(time.time()), "title": title, "how": how}
+
+
+# --- bridge (EventKit) -----------------------------------------------------------------
+
+def bridge(path, body=None, timeout=40):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    req = Request(BRIDGE + path, data=data, method="POST" if body is not None else "GET",
+                  headers={"Content-Type": "application/json"})
+    try:
+        with urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode("utf-8")).get("error")
+        except Exception:
+            msg = ""
+        if e.code == 503:
+            raise Transient("bridge: %s" % msg)
+        raise RuntimeError("bridge %s %s: HTTP %s %s" % ("POST" if body is not None else "GET", path, e.code, msg))
+    except (URLError, socket.timeout, ConnectionError) as e:
+        raise Transient("bridge not reachable (%s)" % getattr(e, "reason", e))
+
+
+def open_items():
+    return bridge("/reminders?list=" + quote(LIST))["items"]
+
+
+# --- LLM -------------------------------------------------------------------------------
+
+SYSTEM = """You keep a family's shared to-do list (Apple Reminders). People speak Russian, German or both mixed in one sentence. Speech recognition often writes German words in Cyrillic letters ("рейфенвексель" = "Reifenwechsel", "термин" = "Termin", "штойерэрклерунг" = "Steuererklärung") and sometimes mishears words.
+
+Reply with ONE JSON object only:
+{"intent": "add|next|list|done|undo|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "done": []}
+
+intent:
+- add: the input names one or more things to do, remember or buy. Every separate task is one entry in "tasks".
+- next: asks what to do first / next / what is most important.
+- list: asks what is on the list or how many tasks there are.
+- done: says a task is finished. "done" = the numbers of the matching open tasks.
+- undo: asks to cancel or delete what was just added ("отмени", "удали последнее", "rückgängig", "lösch das wieder").
+- none: anything else — TV or background talk, unclear fragments, questions that are not about the list. Never invent a task.
+
+Task fields:
+- title: a short task in the input's own language and wording, without filler ("нужно", "надо", "не забыть", "bitte", "muss"), without the date/time and without who must do it. German words in Latin script with correct German spelling (also when they were recognised in Cyrillic), Russian words in Cyrillic. Never translate. First letter capital.
+- urgency: 1 = urgent (today or tomorrow, a deadline, health, safety, money penalty, someone is waiting), 2 = this week / normal, 3 = some day / nice to have.
+- minutes: a realistic effort estimate in minutes.
+- due / time: only when the input names a day or a time ("сегодня", "завтра", "в пятницу", "morgen", "um 9"). Take the date from the "Next days" calendar given below (never count weekdays yourself), format "YYYY-MM-DD" and "HH:MM". A period ("на следующей неделе", "до конца месяца", "bis Ende der Woche") means its last day. Otherwise null.
+- assignee: only when the input says another named person should do it ("Аня должна…", "für Papa", "пусть Миша…"), as that name in the nominative. Otherwise null.
+- why: at most 8 Russian words: why this urgency and effort.
+lang: the language of most words of the input ("ru" or "de").
+
+Examples (current date 2026-03-02, Monday):
+Input: "Сегодня нужно взять термин на рейфенвексель"
+{"intent": "add", "lang": "ru", "tasks": [{"title": "Взять Termin на Reifenwechsel", "urgency": 1, "minutes": 5, "due": "2026-03-02", "time": null, "assignee": null, "why": "срок сегодня, один звонок"}], "done": []}
+Input: "купить молоко и Аня должна до пятницы забрать посылку"
+{"intent": "add", "lang": "ru", "tasks": [{"title": "Купить молоко", "urgency": 2, "minutes": 15, "due": null, "time": null, "assignee": null, "why": "обычная покупка"}, {"title": "Забрать посылку", "urgency": 2, "minutes": 20, "due": "2026-03-06", "time": null, "assignee": "Аня", "why": "срок пятница, короткий выход"}], "done": []}
+Input: "Steuererklärung irgendwann fertig machen"
+{"intent": "add", "lang": "de", "tasks": [{"title": "Steuererklärung fertig machen", "urgency": 3, "minutes": 180, "due": null, "time": null, "assignee": null, "why": "без срока, большая работа"}], "done": []}
+Input: "что мне сделать сначала?"
+{"intent": "next", "lang": "ru", "tasks": [], "done": []}
+Input (open tasks: 1. Купить молоко 2. Забрать посылку): "молоко купила"
+{"intent": "done", "lang": "ru", "tasks": [], "done": [1]}
+Input: "…и тогда он сказал, что всё будет хорошо"
+{"intent": "none", "lang": "ru", "tasks": [], "done": []}"""
+
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+
+def parse_json_reply(raw):
+    """JSON object from an LLM reply; repairs the usual small slips (code fences, trailing
+    commas, unquoted keys) — same repairs as meetings-server.py."""
+    t = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+    a, b = t.find("{"), t.rfind("}")
+    if a < 0 or b < a:
+        raise ValueError("LLM reply without JSON: %r" % raw[:200])
+    s = t[a:b + 1]
+    try:
+        return json.loads(s)
+    except ValueError as e:
+        first = e
+    s = re.sub(r",\s*([}\]])", r"\1", s)
+    s = re.sub(r'([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)(\s*:)', r'\1"\2"\3', s)
+    try:
+        return json.loads(s, strict=False)
+    except ValueError:
+        raise ValueError("%s — reply: %r" % (first, raw[:200]))
+
+
+def llm(user, max_tokens=700):
+    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": user}]
+    for attempt in (1, 2):
+        body = {"model": AI_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0.2,
+                "response_format": {"type": "json_object"}}
+        req = Request(AI_URL, data=json.dumps(body).encode("utf-8"),
+                      headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local"})
+        try:
+            with urlopen(req, timeout=120) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+        except HTTPError as e:
+            msg = e.read()[:300].decode("utf-8", "replace")
+            if e.code >= 500 or e.code == 429:
+                raise Transient("LLM HTTP %s %s" % (e.code, msg))
+            raise RuntimeError("LLM HTTP %s: %s" % (e.code, msg))
+        except (URLError, socket.timeout, ConnectionError) as e:
+            raise Transient("LLM not reachable (%s)" % getattr(e, "reason", e))
+        raw = (((d.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+        try:
+            return parse_json_reply(raw)
+        except ValueError as e:
+            if attempt == 2:
+                raise
+            log("LLM: %s — retrying once" % e)
+            messages = messages + [{"role": "assistant", "content": raw},
+                                   {"role": "user", "content": "That was not valid JSON. Answer again with the JSON object only."}]
+
+
+def now_line():
+    """Today plus a ready-made calendar of the next two weeks — the model miscounts
+    weekdays otherwise ("до пятницы" on a Wednesday came out as Saturday)."""
+    n = datetime.datetime.now()
+    days = ["%s %s" % (WEEKDAYS[d.weekday()][:3], d.strftime("%Y-%m-%d"))
+            for d in (n.date() + datetime.timedelta(days=i) for i in range(1, 15))]
+    return ("Current date: %s (%s), time %s.\nNext days: %s.\nLast day of this month: %s."
+            % (n.strftime("%Y-%m-%d"), WEEKDAYS[n.weekday()], n.strftime("%H:%M"), ", ".join(days),
+               ((n.replace(day=28) + datetime.timedelta(days=4)).replace(day=1) - datetime.timedelta(days=1)).strftime("%Y-%m-%d")))
+
+
+def ask(text, items, mode):
+    """mode 'command' (anything spoken) | 'add' (caller says: this is a task) |
+    'assess' (an entry typed or dictated straight into Reminders)."""
+    lines = [now_line(), "", "Open tasks:"]
+    lines += ["%d. %s" % (i + 1, base_title(it["title"])) for i, it in enumerate(items)] or ["(none)"]
+    if mode == "assess":
+        lines += ["", "This text was typed or dictated straight into the list: intent is add, exactly one task, "
+                      "keep its meaning (only clean up wording and spelling)."]
+    elif mode == "add":
+        lines += ["", "The caller already knows this is something to put on the list: intent is add."]
+    lines += ["", "Input: " + text.strip()]
+    r = llm("\n".join(lines))
+    if not isinstance(r, dict):
+        raise ValueError("LLM reply is not an object")
+    r["tasks"] = [norm_task(t) for t in (r.get("tasks") or []) if isinstance(t, dict) and (t.get("title") or "").strip()]
+    if mode in ("assess", "add"):
+        r["intent"] = "add"
+    if r.get("lang") not in ("ru", "de"):
+        r["lang"] = "ru"
+    return r
+
+
+def norm_task(t):
+    def as_int(v, lo, hi, dflt):
+        try:
+            return max(lo, min(hi, int(round(float(v)))))
+        except (TypeError, ValueError):
+            return dflt
+    due = t.get("due") if isinstance(t.get("due"), str) and re.match(r"^\d{4}-\d{2}-\d{2}$", t.get("due") or "") else None
+    tm = t.get("time") if isinstance(t.get("time"), str) and re.match(r"^\d{1,2}:\d{2}$", t.get("time") or "") else None
+    who = (t.get("assignee") or "").strip() if isinstance(t.get("assignee"), str) else ""
+    return {"title": (t.get("title") or "").strip().rstrip("."),
+            "urgency": as_int(t.get("urgency"), 1, 3, 2),
+            "minutes": as_int(t.get("minutes"), 1, 6000, 30),
+            "due": due, "time": tm if due else None,
+            "assignee": who or None,
+            "why": (t.get("why") or "").strip() if isinstance(t.get("why"), str) else ""}
+
+
+# --- list entries ----------------------------------------------------------------------
+
+def base_title(title):
+    """Title without the service's own marks: '07 ', '⚡ ' and ' → Name'."""
+    t = re.sub(r"^\s*\d{2}\s+(?=\S)", "", title or "")
+    t = re.sub(r"^\s*⚡\s*", "", t)
+    t = re.sub(r"\s+→\s+[^→]+$", "", t)
+    return t.strip()
+
+
+def make_title(task):
+    t = task["title"]
+    if task["minutes"] <= QUICK_MIN:
+        t = "⚡ " + t
+    if ASSIGNEE_TAG and task.get("assignee"):
+        t += " → " + task["assignee"]
+    return t
+
+
+def make_notes(task, old_notes="", original=None):
+    line = "Срочность: %s · ~%s" % (NOTE_URG[task["urgency"]], fmt_minutes_short(task["minutes"]))
+    if task["why"]:
+        line += " · " + task["why"]
+    keep = [l for l in (old_notes or "").splitlines() if l.strip() and not NOTE_RE.match(l.strip())]
+    out = [line]
+    if original:
+        out.append("Исходно: " + original)
+    return "\n".join(out + keep)
+
+
+def fmt_minutes_short(m):
+    if m < 60:
+        return "%d мин" % m
+    h = m / 60.0
+    return ("%d ч" % round(h)) if h >= 3 else ("%.1f ч" % h).replace(".0 ", " ").replace(".", ",")
+
+
+def due_obj(task):
+    if not task["due"]:
+        return None
+    o = {"date": task["due"]}
+    if task["time"]:
+        h, m = task["time"].split(":")
+        o["time"] = "%02d:%02d" % (int(h), int(m))
+    return o
+
+
+def rewritten(orig, new):
+    """True when the title changed beyond spelling — then the original goes into the notes."""
+    a, b = orig.lower().split(), new.lower().split()
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() < 0.5
+
+
+def sort_key(it):
+    p = it.get("priority") or 0
+    rank = {1: 0, 5: 1, 9: 2}.get(p, 1 if 2 <= p <= 8 else 3)
+    quick = 0 if "⚡" in (it.get("title") or "") else 1
+    due = (it.get("due") or {}).get("date") or "9999-99-99"
+    return (rank, due, quick, it.get("created") or "")
+
+
+def sorted_items(items):
+    return sorted(items, key=sort_key)
+
+
+def renumber():
+    """Optional strict order (VOICETODO_NUMBERING=1): 'NN ' in front of every open title."""
+    if not NUMBERING:
+        return
+    for i, it in enumerate(sorted_items(open_items())):
+        want = "%02d %s" % (i + 1, re.sub(r"^\s*\d{2}\s+(?=\S)", "", it["title"]))
+        if want != it["title"]:
+            bridge("/reminders/update", {"id": it["id"], "title": want})
+
+
+# --- actions ---------------------------------------------------------------------------
+
+def add_tasks(tasks, source):
+    created = []
+    for task in tasks:
+        body = {"list": LIST, "title": make_title(task), "notes": make_notes(task),
+                "priority": PRIO[task["urgency"]]}
+        d = due_obj(task)
+        if d:
+            body["due"] = d
+        with LOCK:
+            it = bridge("/reminders/create", body)
+            mark_processed(it["id"], it["title"], "added via " + source)
+            STATE["recent"].append({"id": it["id"], "ts": int(time.time()), "title": task["title"]})
+            STATE["recent"] = STATE["recent"][-20:]
+            save_state()
+        created.append(task)
+        log("added (%s): %s [urgency %d, %d min%s]" % (source, it["title"], task["urgency"], task["minutes"],
+                                                       ", due " + task["due"] if task["due"] else ""))
+    renumber()
+    return created
+
+
+def assess_entry(it):
+    """Post-processing of an entry made straight in Reminders (Siri, typing, family)."""
+    orig = base_title(it["title"])
+    r = ask(orig, [], "assess")
+    if not r["tasks"]:
+        raise ValueError("no task in the LLM reply")
+    task = r["tasks"][0]
+    upd = {"id": it["id"], "title": make_title(task),
+           "notes": make_notes(task, it.get("notes"), orig if rewritten(orig, task["title"]) else None)}
+    if (it.get("priority") or 0) == 0:
+        upd["priority"] = PRIO[task["urgency"]]
+    if not it.get("due") and due_obj(task):
+        upd["due"] = due_obj(task)
+    with LOCK:
+        bridge("/reminders/update", upd)
+        mark_processed(it["id"], upd["title"], "assessed")
+        save_state()
+    log("assessed: %r -> %r [urgency %d, %d min]" % (it["title"], upd["title"], task["urgency"], task["minutes"]))
+
+
+def scan():
+    items = open_items()
+    todo = []
+    with LOCK:
+        for it in items:
+            if it["id"] not in STATE["processed"] and (it.get("title") or "").strip():
+                todo.append(it)
+    changed = False
+    for it in todo:
+        with LOCK:
+            if it["id"] in STATE["processed"]:
+                continue
+        try:
+            assess_entry(it)
+            changed = True
+        except Transient:
+            raise
+        except Exception as e:
+            log("could not assess %r: %s — leaving it as it is" % (it.get("title"), e))
+            with LOCK:
+                mark_processed(it["id"], it.get("title") or "", "failed: %s" % str(e)[:120])
+                save_state()
+    # forget entries that are gone (done/deleted) for a month
+    with LOCK:
+        ids = {it["id"] for it in items}
+        cutoff = time.time() - 30 * 86400
+        before = len(STATE["processed"])
+        STATE["processed"] = {k: v for k, v in STATE["processed"].items() if k in ids or v.get("ts", 0) > cutoff}
+        if len(STATE["processed"]) != before:
+            save_state()
+    if changed:
+        renumber()
+
+
+def scanner():
+    last_seq, last_full = None, 0.0
+    while True:
+        try:
+            h = bridge("/health", timeout=10)
+            if h.get("access") != "granted":
+                time.sleep(10)
+                continue
+            seq = h.get("seq")
+            if seq != last_seq or time.time() - last_full >= SCAN_SEC:
+                last_seq, last_full = seq, time.time()
+                scan()
+        except Transient as e:
+            log("scan postponed: %s" % e)
+            time.sleep(20)
+        except Exception as e:
+            log("scan error: %s" % e)
+            traceback.print_exc()
+            time.sleep(30)
+        time.sleep(3)
+
+
+# --- spoken answers ---------------------------------------------------------------------
+
+def ru_plural(n, one, few, many):
+    n = abs(n)
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def about_minutes(m, lang):
+    if lang == "de":
+        if m < 60:
+            return "etwa %d Minuten" % m
+        h = round(m / 60.0)
+        return "etwa %d Stunde%s" % (h, "" if h == 1 else "n")
+    if m < 60:
+        return "около %d %s" % (m, ru_plural(m, "минуты", "минут", "минут"))
+    h = int(round(m / 60.0))
+    return "около %d %s" % (h, ru_plural(h, "часа", "часов", "часов"))
+
+
+def say_added(tasks, lang):
+    if not tasks:
+        return "Не поняла, что записать." if lang == "ru" else "Ich habe keine Aufgabe verstanden."
+    if len(tasks) == 1:
+        t = tasks[0]
+        if lang == "de":
+            return "Notiert: %s — %s, %s." % (t["title"], URG_WORD["de"][t["urgency"]], about_minutes(t["minutes"], "de"))
+        return "Записала: %s — %s, %s." % (t["title"], URG_WORD["ru"][t["urgency"]], about_minutes(t["minutes"], "ru"))
+    names = "; ".join(t["title"] for t in tasks)
+    if lang == "de":
+        return "%d Aufgaben notiert: %s." % (len(tasks), names)
+    return "Записала %d %s: %s." % (len(tasks), ru_plural(len(tasks), "задачу", "задачи", "задач"), names)
+
+
+def say_next(items, lang, n=3):
+    items = sorted_items(items)[:n]
+    if not items:
+        return "Список пуст." if lang == "ru" else "Die Liste ist leer."
+    names = [base_title(it["title"]) for it in items]
+    if lang == "de":
+        return "Zuerst: " + names[0] + "." + ("" if len(names) < 2 else " Danach: " + ", dann ".join(names[1:]) + ".")
+    return "Сначала: " + names[0] + "." + ("" if len(names) < 2 else " Потом: " + ", затем ".join(names[1:]) + ".")
+
+
+def say_list(items, lang):
+    n = len(items)
+    if not n:
+        return say_next(items, lang)
+    if lang == "de":
+        head = "Auf der Liste %s %d Aufgabe%s." % ("steht" if n == 1 else "stehen", n, "" if n == 1 else "n")
+    else:
+        head = "В списке %d %s." % (n, ru_plural(n, "задача", "задачи", "задач"))
+    return head + " " + say_next(items, lang, 5)
+
+
+def do_command(text, source, mode="command"):
+    items = sorted_items(open_items())
+    r = ask(text, items, mode)
+    intent, lang = r.get("intent"), r["lang"]
+    if intent == "add":
+        tasks = add_tasks(r["tasks"], source)
+        return {"intent": "add", "speech": say_added(tasks, lang), "tasks": tasks}
+    if intent == "next":
+        return {"intent": "next", "speech": say_next(items, lang), "items": public(items[:3])}
+    if intent == "list":
+        return {"intent": "list", "speech": say_list(items, lang), "items": public(items)}
+    if intent == "done":
+        hit = []
+        for n in r.get("done") or []:
+            try:
+                it = items[int(n) - 1]
+            except (ValueError, TypeError, IndexError):
+                continue
+            bridge("/reminders/update", {"id": it["id"], "completed": True})
+            hit.append(base_title(it["title"]))
+            log("done (%s): %s" % (source, it["title"]))
+        if not hit:
+            return {"intent": "done", "speech": "Не нашла такую задачу." if lang == "ru" else "Diese Aufgabe habe ich nicht gefunden."}
+        renumber()
+        return {"intent": "done", "speech": ("Отметила как сделано: " if lang == "ru" else "Erledigt: ") + ", ".join(hit) + "."}
+    if intent == "undo":
+        return do_undo(lang)
+    return {"intent": "none", "speech": ""}
+
+
+def do_undo(lang="ru"):
+    with LOCK:
+        recent = [r for r in STATE["recent"] if time.time() - r["ts"] < UNDO_MIN * 60]
+        last = recent[-1] if recent else None
+        if last:
+            STATE["recent"].remove(last)
+            save_state()
+    if not last:
+        return {"intent": "undo", "speech": "Нечего отменять." if lang == "ru" else "Es gibt nichts rückgängig zu machen."}
+    try:
+        bridge("/reminders/delete", {"id": last["id"]})
+    except RuntimeError as e:
+        log("undo: %s" % e)
+    log("undo: removed %r" % last["title"])
+    renumber()
+    return {"intent": "undo", "speech": ("Удалила: " if lang == "ru" else "Gelöscht: ") + last["title"] + "."}
+
+
+def public(items):
+    return [{"title": it["title"], "priority": it.get("priority"), "due": it.get("due"),
+             "notes": it.get("notes")} for it in items]
+
+
+# --- HTTP API --------------------------------------------------------------------------
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "voicetodo/1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def reply(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if not n:
+            return {}
+        try:
+            d = json.loads(self.rfile.read(n).decode("utf-8"))
+            return d if isinstance(d, dict) else {}
+        except ValueError:
+            return {}
+
+    def run(self, fn):
+        try:
+            self.reply(200, fn())
+        except Transient as e:
+            log("API: %s" % e)
+            self.reply(503, {"error": str(e), "speech": "Список сейчас недоступен, попробуй позже."})
+        except Exception as e:
+            log("API error: %s" % e)
+            traceback.print_exc()
+            self.reply(500, {"error": str(e), "speech": "Что-то пошло не так."})
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/health":
+            return self.run(health)
+        if path == "/api/next":
+            return self.run(lambda: {"speech": say_next(open_items(), "ru"), "items": public(sorted_items(open_items())[:3])})
+        if path == "/api/list":
+            return self.run(lambda: (lambda items: {"speech": say_list(items, "ru"), "items": public(items)})(sorted_items(open_items())))
+        self.reply(404, {"error": "unknown path"})
+
+    def do_POST(self):
+        # Same CSRF guard as the meeting recorder: a browser on another site cannot set this header.
+        if not self.headers.get("X-Requested-With"):
+            return self.reply(403, {"error": "missing X-Requested-With header"})
+        path, b = urlparse(self.path).path, self.body()
+        text, source = (b.get("text") or "").strip(), (b.get("source") or "api")[:40]
+        if path in ("/api/command", "/api/add", "/api/done"):
+            if not text:
+                return self.reply(400, {"error": "empty text", "speech": "Не расслышала."})
+            log("%s (%s): %s" % (path, source, text[:200]))
+            mode = {"/api/command": "command", "/api/add": "add", "/api/done": "command"}[path]
+            return self.run(lambda: do_command(text, source, mode))
+        if path == "/api/undo":
+            return self.run(do_undo)
+        if path == "/api/scan":
+            return self.run(lambda: (scan(), {"ok": True})[1])
+        self.reply(404, {"error": "unknown path"})
+
+
+def health():
+    h = bridge("/health", timeout=10)
+    lists = [l["title"] for l in h.get("lists") or []]
+    with LOCK:
+        n = len(STATE["processed"])
+    return {"ok": h.get("access") == "granted" and LIST in lists, "access": h.get("access"), "list": LIST,
+            "list_found": LIST in lists, "lists": lists, "processed": n, "numbering": NUMBERING}
+
+
+def main():
+    os.makedirs(DATA, exist_ok=True)
+    load_state()
+    log("starting: list %r, bridge %s, model %s, port %d" % (LIST, BRIDGE, AI_MODEL, PORT))
+    threading.Thread(target=scanner, name="scanner", daemon=True).start()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    srv.daemon_threads = True
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
