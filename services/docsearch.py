@@ -1064,8 +1064,14 @@ def clean_card(r):
     pairs = lambda v, a, b: [{a: " ".join(str(x.get(a) or "").split())[:60], b: " ".join(str(x.get(b) or "").split())[:120]}
                              for x in (v if isinstance(v, list) else []) if isinstance(x, dict) and x.get(a)][:6]
     # gemma sometimes packs all keywords into ONE string ("a, b, c") — split it, or the 60-char cap cuts it
-    kws = [p for x in (r.get("keywords") if isinstance(r.get("keywords"), list) else [])
-           if isinstance(x, (str, int, float)) for p in re.split(r"[,;]", str(x))]
+    kws, seen = [], set()
+    for x in (r.get("keywords") if isinstance(r.get("keywords"), list) else []):
+        if isinstance(x, (str, int, float)):
+            for p in re.split(r"[,;]", str(x)):
+                k = " ".join(p.split()).lower()
+                if k and k not in seen:
+                    seen.add(k)
+                    kws.append(p)
     return {"summary_de": " ".join(str(r.get("summary_de") or "").split())[:800],
             "summary_ru": " ".join(str(r.get("summary_ru") or "").split())[:600],
             "keywords": _strs(kws, 24, 60), "kind": " ".join(str(r.get("kind") or "").split())[:60],
@@ -1120,6 +1126,17 @@ def make_card(did):
     rebuild_doc(did, "")
 
 
+CONTEXT_TAIL = ('\n\nNow do TASK: CONTEXT for this passage, not a card. '
+                'Reply only {"context": "..."} with 1-2 German sentences.')
+
+
+def context_messages(prefix, passage):
+    """Seen live: with the task only BEFORE the passage gemma wrote a whole card instead and hit
+    max_tokens — the reminder after the passage fixes it. The prefix stays first for the cache."""
+    return [{"role": "system", "content": ENRICH_SYSTEM},
+            {"role": "user", "content": prefix + "\n\nTASK: CONTEXT\nPassage:\n" + passage + CONTEXT_TAIL}]
+
+
 def make_contexts(did):
     d = read_doc(did, with_content=True)
     rec, content = json.loads(d["rec"]), d["content"] or ""
@@ -1133,9 +1150,7 @@ def make_contexts(did):
     for r in todo:
         if not (in_window() and gpu_free()):
             return False
-        msgs = [{"role": "system", "content": ENRICH_SYSTEM},
-                {"role": "user", "content": prefix + "\n\nTASK: CONTEXT\nPassage:\n" + r["text"]}]
-        res = llm(msgs, 300, tag="")
+        res = llm(context_messages(prefix, r["text"]), 300, tag="")
         ctx = " ".join(str((res or {}).get("context") or "").split())[:500]
         WRITER.call(lambda c, k=r["ckey"], v=ctx: c.execute("INSERT OR REPLACE INTO ctx(k, v) VALUES(?, ?)", (k, v)))
     if todo:
