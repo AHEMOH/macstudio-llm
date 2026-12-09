@@ -57,7 +57,13 @@ MEETINGS_URL = ("http://127.0.0.1:%s/api/status" % (os.environ.get("MEETINGS_POR
                 if os.environ.get("INSTALL_MEETINGS") == "1" else "")
 FFMPEG = "/opt/homebrew/bin/ffmpeg"
 LIBUSB = "/opt/homebrew/lib/libusb-1.0.dylib"
-BEEP = "/System/Library/Sounds/Tink.aiff"
+_beep = os.environ.get("VOICETODO_BEEP") or "Glass"
+BEEP = _beep if "/" in _beep else "/System/Library/Sounds/%s.aiff" % _beep
+_end = os.environ.get("VOICETODO_BEEP_END", "Pop")
+BEEP_END = "" if not _end else (_end if "/" in _end else "/System/Library/Sounds/%s.aiff" % _end)
+BEEP_VOLUME = os.environ.get("VOICETODO_BEEP_VOLUME") or "5"
+OUTPUT_VOLUME = os.environ.get("VOICETODO_OUTPUT_VOLUME", "60")
+USB_CONTROL = os.environ.get("VOICETODO_USB_CONTROL", "1") == "1"
 
 CHUNK = 320                 # 10 ms of 16 kHz 16-bit mono
 WAIT_SPEECH_SEC = 4.0       # after the beep: give up when nobody speaks
@@ -86,12 +92,14 @@ def status(state, detail=""):
 class Array:
     """Vendor control requests of the ReSpeaker USB Mic Array v2.0 (XVF-3000). Works next to
     the macOS audio driver: only endpoint-0 control transfers, no interface is claimed."""
-    LED_TRACE, LED_LISTEN, LED_SPEAK, LED_THINK, LED_SPIN = 0, 2, 3, 4, 5
+    LED_TRACE, LED_MONO, LED_LISTEN, LED_SPEAK, LED_THINK, LED_SPIN = 0, 1, 2, 3, 4, 5
+    RECORDING = (0, 200, 0)     # solid green ring = "speak now"
 
     def __init__(self):
         self.dev = None
         self.lock = threading.Lock()
-        if os.environ.get("VOICETODO_USB_CONTROL", "1") != "1":
+        self.last_reset = 0.0
+        if not USB_CONTROL:
             log("USB control off (VOICETODO_USB_CONTROL=0) — no direction filter, no LED ring")
             return
         try:
@@ -122,15 +130,33 @@ class Array:
             except Exception:
                 return None
 
-    def led(self, cmd):
+    def led(self, cmd, data=None):
         if self.dev is None:
             return
         u = self.usb
         with self.lock:
             try:
-                self.dev.ctrl_transfer(u.CTRL_OUT | u.CTRL_TYPE_VENDOR | u.CTRL_RECIPIENT_DEVICE, 0, cmd, 0x1C, [0], 500)
+                self.dev.ctrl_transfer(u.CTRL_OUT | u.CTRL_TYPE_VENDOR | u.CTRL_RECIPIENT_DEVICE, 0, cmd, 0x1C,
+                                       data or [0], 500)
             except Exception:
                 pass
+
+    def mono(self, rgb):
+        self.led(self.LED_MONO, [rgb[0], rgb[1], rgb[2], 0])
+
+    def reset(self):
+        """USB re-enumeration — revives an audio stream that stopped delivering samples
+        (seen after an ffmpeg was killed mid-stream). At most once per minute."""
+        if self.dev is None or time.time() - self.last_reset < 60:
+            return False
+        self.last_reset = time.time()
+        with self.lock:
+            try:
+                self.dev.reset()
+                return True
+            except Exception as e:
+                log("USB reset failed: %s" % e)
+                return False
 
 
 def circ_mean(angles):
@@ -261,8 +287,26 @@ class Mic(threading.Thread):
 
 # --- out: beep, speech ------------------------------------------------------------------
 
-def beep():
-    subprocess.Popen(["/usr/bin/afplay", BEEP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def beep(sound=None):
+    sound = sound or BEEP
+    if sound:
+        subprocess.Popen(["/usr/bin/afplay", "-v", BEEP_VOLUME, sound], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def ensure_output_volume():
+    """A headless Mac may come up muted / at 0 — then every answer is silent."""
+    if not OUTPUT_VOLUME:
+        return
+    try:
+        r = subprocess.run(["/usr/bin/osascript", "-e", "get volume settings"], capture_output=True, text=True, timeout=10)
+        vol = re.search(r"output volume:(\d+)", r.stdout)
+        muted = "output muted:true" in r.stdout
+        if muted or (vol and int(vol.group(1)) == 0):
+            subprocess.run(["/usr/bin/osascript", "-e", "set volume output volume %d without output muted" % int(OUTPUT_VOLUME)],
+                           capture_output=True, timeout=10)
+            log("speakers were %s — set to %s%%" % ("muted" if muted else "at 0", OUTPUT_VOLUME))
+    except Exception as e:
+        log("cannot check the output volume: %s" % e)
 
 
 def say(text):
@@ -391,12 +435,13 @@ def handle(mic, arr, doa):
         log("wake word ignored: a call is being recorded")
         return
     log("wake word (direction %s)" % ("%d°" % here if here is not None else "?"))
-    arr.led(Array.LED_LISTEN)
+    arr.mono(Array.RECORDING)
     beep()
     pcm = record(mic)
     if not pcm:
         log("no command followed")
         return
+    beep(BEEP_END)                      # "got it" — the thinking pause is no longer silent
     arr.led(Array.LED_THINK)
     try:
         text = transcribe(pcm)
@@ -432,6 +477,7 @@ def main():
         status("error", "unknown wake word")
         time.sleep(3600)
         return
+    ensure_output_volume()
     arr = Array()
     doa = Doa(arr)
     doa.start()
@@ -486,7 +532,11 @@ def main():
                     quiet_until = time.time() + 1.0
                     status("listening", WAKEWORD.lower())
         except queue.Empty:
-            log("no audio for 5 s — restarting the input")
+            if arr.reset():
+                log("no audio for 5 s — USB reset of the microphone, restarting the input")
+                time.sleep(3)
+            else:
+                log("no audio for 5 s — restarting the input")
         except Exception as e:
             log("error: %s" % e)
             status("error", str(e)[:80])

@@ -131,7 +131,7 @@ intent:
 - none: anything else — TV or background talk, unclear fragments, questions that are not about the list. Never invent a task.
 
 Task fields:
-- title: a short task in the input's own language and wording, without filler ("нужно", "надо", "не забыть", "bitte", "muss"), without the date/time and without who must do it. German words in Latin script with correct German spelling (also when they were recognised in Cyrillic), Russian words in Cyrillic. Never translate. First letter capital.
+- title: a short task in the input's own language and wording, without filler ("нужно", "надо", "не забыть", "bitte", "muss"), without the date/time and without who must do it. German words in Latin script with correct German spelling (also when they were recognised in Cyrillic), Russian words in Cyrillic. Never translate. First letter capital. Write it out in full words so it reads well aloud: no abbreviations (only names such as ADAC or IKEA stay), no symbols, small numbers as words ("две банки", "zwei Dosen").
 - urgency: 1 = urgent (today or tomorrow, a deadline, health, safety, money penalty, someone is waiting), 2 = this week / normal, 3 = some day / nice to have.
 - minutes: a realistic effort estimate in minutes.
 - due / time: only when the input names a day or a time ("сегодня", "завтра", "в пятницу", "morgen", "um 9"). Take the date from the "Next days" calendar given below (never count weekdays yourself), format "YYYY-MM-DD" and "HH:MM". A period ("на следующей неделе", "до конца месяца", "bis Ende der Woche") means its last day. Otherwise null.
@@ -451,16 +451,112 @@ def ru_plural(n, one, few, many):
     return many
 
 
+# Spoken answers use whole words only: `say` reads digits, symbols and abbreviations badly.
+RU_ONES = ["ноль", "один", "два", "три", "четыре", "пять", "шесть", "семь", "восемь", "девять", "десять",
+           "одиннадцать", "двенадцать", "тринадцать", "четырнадцать", "пятнадцать", "шестнадцать",
+           "семнадцать", "восемнадцать", "девятнадцать"]
+RU_TENS = ["", "", "двадцать", "тридцать", "сорок", "пятьдесят", "шестьдесят", "семьдесят", "восемьдесят", "девяносто"]
+RU_HUNDREDS = ["", "сто", "двести", "триста", "четыреста", "пятьсот", "шестьсот", "семьсот", "восемьсот", "девятьсот"]
+DE_ONES = ["null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwölf",
+           "dreizehn", "vierzehn", "fünfzehn", "sechzehn", "siebzehn", "achtzehn", "neunzehn"]
+DE_TENS = ["", "", "zwanzig", "dreißig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig", "neunzig"]
+
+
+def ru_num(n, gender="m", acc=False):
+    """0…9999 in words, nominative (acc=True: accusative — 'одну' for feminine)."""
+    if n >= 10000 or n < 0:
+        return str(n)
+    words = []
+    if n >= 1000:
+        t = n // 1000
+        words.append(ru_num(t, "f") + " " + ru_plural(t, "тысяча", "тысячи", "тысяч"))
+        n %= 1000
+        if not n:
+            return " ".join(words)
+    if n >= 100:
+        words.append(RU_HUNDREDS[n // 100])
+        n %= 100
+        if not n:
+            return " ".join(words)
+    if n >= 20:
+        words.append(RU_TENS[n // 10])
+        n %= 10
+        if not n:
+            return " ".join(words)
+    w = RU_ONES[n]
+    if gender == "f" and n in (1, 2):
+        w = ("одну" if acc else "одна") if n == 1 else "две"
+    elif gender == "n" and n == 1:
+        w = "одно"
+    words.append(w)
+    return " ".join(words) if words != ["ноль"] or not words else "ноль"
+
+
+def de_num(n, before_noun=False):
+    """0…9999 in words; before_noun: 'eine' instead of 'eins'."""
+    if n >= 10000 or n < 0:
+        return str(n)
+    if n == 1:
+        return "eine" if before_noun else "eins"
+    out = ""
+    if n >= 1000:
+        out += ("ein" if n // 1000 == 1 else de_num(n // 1000)) + "tausend"
+        n %= 1000
+        if not n:
+            return out
+    if n >= 100:
+        out += ("ein" if n // 100 == 1 else de_num(n // 100)) + "hundert"
+        n %= 100
+        if not n:
+            return out
+    if n < 20:
+        return out + ("eins" if n == 1 else DE_ONES[n])
+    o, t = n % 10, n // 10
+    return out + (("ein" if o == 1 else DE_ONES[o]) + "und" if o else "") + DE_TENS[t]
+
+
+def count_words(n, lang, ru_forms, de_forms, acc=False):
+    """'две задачи' / 'zwei Aufgaben' (ru_forms one/few/many, feminine noun; de_forms singular/plural)."""
+    if lang == "de":
+        return "%s %s" % (de_num(n, True), de_forms[0] if n == 1 else de_forms[1])
+    return "%s %s" % (ru_num(n, "f", acc), ru_plural(n, *ru_forms))
+
+
 def about_minutes(m, lang):
     if lang == "de":
         if m < 60:
-            return "etwa %d Minuten" % m
-        h = round(m / 60.0)
-        return "etwa %d Stunde%s" % (h, "" if h == 1 else "n")
+            return "etwa " + count_words(m, "de", None, ("Minute", "Minuten"))
+        if 75 <= m < 105:
+            return "etwa anderthalb Stunden"
+        h = int(m / 60.0 + 0.5)
+        return "etwa " + count_words(h, "de", None, ("Stunde", "Stunden"))
     if m < 60:
-        return "около %d %s" % (m, ru_plural(m, "минуты", "минут", "минут"))
-    h = int(round(m / 60.0))
-    return "около %d %s" % (h, ru_plural(h, "часа", "часов", "часов"))
+        return "примерно " + count_words(m, "ru", ("минуту", "минуты", "минут"), None, acc=True)
+    if 75 <= m < 105:
+        return "примерно полтора часа"
+    h = int(m / 60.0 + 0.5)
+    if h == 1:
+        return "примерно час"
+    return "примерно %s %s" % (ru_num(h), ru_plural(h, "час", "часа", "часов"))
+
+
+def spoken(text, lang):
+    """Last pass before `say`: no marks, no digits, no ~ or → — whole words only."""
+    if not text:
+        return text
+    t = text.replace("⚡", " ")
+    t = re.sub(r"\s*→\s*", ", ", t)        # the name stays in its own form — no case ending to guess
+    t = t.replace("~", "примерно " if lang != "de" else "etwa ")
+
+    def clock(m):
+        h, mi = int(m.group(1)), int(m.group(2))
+        if lang == "de":
+            return "%s Uhr%s" % (de_num(h), "" if mi == 0 else " " + de_num(mi))
+        return "%s %s" % (ru_num(h), "ноль-ноль" if mi == 0 else ru_num(mi, "f"))
+
+    t = re.sub(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", clock, t)
+    t = re.sub(r"\b\d{1,4}\b", lambda m: de_num(int(m.group(0))) if lang == "de" else ru_num(int(m.group(0))), t)
+    return re.sub(r"\s{2,}", " ", t).strip()
 
 
 def say_added(tasks, lang):
@@ -473,8 +569,8 @@ def say_added(tasks, lang):
         return "Записала: %s — %s, %s." % (t["title"], URG_WORD["ru"][t["urgency"]], about_minutes(t["minutes"], "ru"))
     names = "; ".join(t["title"] for t in tasks)
     if lang == "de":
-        return "%d Aufgaben notiert: %s." % (len(tasks), names)
-    return "Записала %d %s: %s." % (len(tasks), ru_plural(len(tasks), "задачу", "задачи", "задач"), names)
+        return "%s notiert: %s." % (count_words(len(tasks), "de", None, ("Aufgabe", "Aufgaben")), names)
+    return "Записала %s: %s." % (count_words(len(tasks), "ru", ("задачу", "задачи", "задач"), None, acc=True), names)
 
 
 def say_next(items, lang, n=3):
@@ -492,16 +588,26 @@ def say_list(items, lang):
     if not n:
         return say_next(items, lang)
     if lang == "de":
-        head = "Auf der Liste %s %d Aufgabe%s." % ("steht" if n == 1 else "stehen", n, "" if n == 1 else "n")
+        head = "Auf der Liste %s %s." % ("steht" if n == 1 else "stehen", count_words(n, "de", None, ("Aufgabe", "Aufgaben")))
     else:
-        head = "В списке %d %s." % (n, ru_plural(n, "задача", "задачи", "задач"))
+        head = "В списке %s." % count_words(n, "ru", ("задача", "задачи", "задач"), None)
     return head + " " + say_next(items, lang, 5)
 
 
 def do_command(text, source, mode="command"):
+    r = _do_command(text, source, mode)
+    r.setdefault("lang", LAST_LANG[0])
+    return r
+
+
+LAST_LANG = ["ru"]
+
+
+def _do_command(text, source, mode):
     items = sorted_items(open_items())
     r = ask(text, items, mode)
     intent, lang = r.get("intent"), r["lang"]
+    LAST_LANG[0] = lang
     if intent == "add":
         tasks = add_tasks(r["tasks"], source)
         return {"intent": "add", "speech": say_added(tasks, lang), "tasks": tasks}
@@ -536,14 +642,14 @@ def do_undo(lang="ru"):
             STATE["recent"].remove(last)
             save_state()
     if not last:
-        return {"intent": "undo", "speech": "Нечего отменять." if lang == "ru" else "Es gibt nichts rückgängig zu machen."}
+        return {"intent": "undo", "lang": lang, "speech": "Нечего отменять." if lang == "ru" else "Es gibt nichts rückgängig zu machen."}
     try:
         bridge("/reminders/delete", {"id": last["id"]})
     except RuntimeError as e:
         log("undo: %s" % e)
     log("undo: removed %r" % last["title"])
     renumber()
-    return {"intent": "undo", "speech": ("Удалила: " if lang == "ru" else "Gelöscht: ") + last["title"] + "."}
+    return {"intent": "undo", "lang": lang, "speech": ("Удалила: " if lang == "ru" else "Gelöscht: ") + base_title(last["title"]) + "."}
 
 
 def public(items):
@@ -579,7 +685,10 @@ class Handler(BaseHTTPRequestHandler):
 
     def run(self, fn):
         try:
-            self.reply(200, fn())
+            r = fn()
+            if isinstance(r, dict) and r.get("speech"):
+                r["speech"] = spoken(r["speech"], r.get("lang") or "ru")
+            self.reply(200, r)
         except Transient as e:
             log("API: %s" % e)
             self.reply(503, {"error": str(e), "speech": "Список сейчас недоступен, попробуй позже."})
