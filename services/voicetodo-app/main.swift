@@ -21,6 +21,12 @@
 //   POST /lists/create                 {name, source: "icloud"|"local"}
 //   POST /refresh                      ask EventKit to sync its sources now
 // due = {"date": "YYYY-MM-DD", "time": "HH:MM"?} or null (= remove).
+//
+// With VOICETODO_LISTEN=1 the app also holds the microphone permission and runs the
+// living-room listener (wrappers/start-voicetodo-listener.sh → voicetodo-listener.py) as
+// its child, restarting it when it exits — the child's ffmpeg inherits the grant, same
+// mechanism as MeetingRecorder.app. The answer goes to run/mic_access.
+import AVFoundation
 import EventKit
 import Foundation
 import Network
@@ -29,6 +35,9 @@ let env = ProcessInfo.processInfo.environment
 let dataDir = env["VOICETODO_DATA_DIR"] ?? "/Users/Shared/voicetodo"
 let port = UInt16(env["VOICETODO_BRIDGE_PORT"] ?? "") ?? 18766
 let accessFile = dataDir + "/run/reminders_access"
+let micFile = dataDir + "/run/mic_access"
+let listen = env["VOICETODO_LISTEN"] == "1"
+let listenerScript = env["VOICETODO_LISTENER_SCRIPT"] ?? "/usr/local/libexec/start-voicetodo-listener.sh"
 
 setvbuf(stdout, nil, _IOLBF, 0)
 
@@ -54,14 +63,61 @@ func accessStatus() -> String {
     }
 }
 
+func micStatus() -> String {
+    switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    case .authorized: return "granted"
+    case .denied: return "denied"
+    case .restricted: return "restricted"
+    case .notDetermined: return "undetermined"
+    @unknown default: return "unknown"
+    }
+}
+
 var lastWritten = ""
+var lastMic = ""
 func writeStatus() {
-    let s = accessStatus()
-    if s == lastWritten { return }
     try? FileManager.default.createDirectory(atPath: dataDir + "/run", withIntermediateDirectories: true)
-    try? s.write(toFile: accessFile, atomically: true, encoding: .utf8)
-    lastWritten = s
-    log("reminders permission: \(s)")
+    let s = accessStatus()
+    if s != lastWritten {
+        try? s.write(toFile: accessFile, atomically: true, encoding: .utf8)
+        lastWritten = s
+        log("reminders permission: \(s)")
+    }
+    if listen {
+        let m = micStatus()
+        if m != lastMic {
+            try? m.write(toFile: micFile, atomically: true, encoding: .utf8)
+            lastMic = m
+            log("microphone permission: \(m)")
+        }
+    }
+}
+
+// --- living-room listener (child process) -------------------------------------------
+
+var child: Process?
+var childFails = 0
+func startListener() {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/bash")
+    p.arguments = [listenerScript]
+    p.terminationHandler = { proc in
+        log("listener exited with status \(proc.terminationStatus)")
+        DispatchQueue.main.async {
+            child = nil
+            childFails += 1
+            let delay = Double(min(60, 5 * childFails))
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { startListener() }
+        }
+    }
+    do {
+        try p.run()
+        child = p
+        log("listener started, pid \(p.processIdentifier)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 120) { if child === p { childFails = 0 } }
+    } catch {
+        log("cannot start \(listenerScript): \(error)")
+    }
 }
 
 // --- EventKit helpers ---------------------------------------------------------
@@ -295,6 +351,11 @@ signal(SIGTERM, SIG_IGN)
 let term = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
 term.setEventHandler {
     log("SIGTERM, exiting")
+    if let c = child, c.isRunning {
+        c.terminationHandler = nil
+        c.terminate()
+        c.waitUntilExit()
+    }
     exit(0)
 }
 term.resume()
@@ -310,6 +371,16 @@ if EKEventStore.authorizationStatus(for: .reminder) == .notDetermined {
         log("access request answered: \(ok)\(err.map { " (\($0))" } ?? "")")
         DispatchQueue.main.async { writeStatus() }
     }
+}
+if listen {
+    if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+        log("asking for microphone access — confirm the prompt on the Mac screen")
+        AVCaptureDevice.requestAccess(for: .audio) { ok in
+            log("microphone access request answered: \(ok)")
+            DispatchQueue.main.async { writeStatus() }
+        }
+    }
+    startListener()   // waits on its own until run/mic_access says "granted"
 }
 
 let params = NWParameters.tcp

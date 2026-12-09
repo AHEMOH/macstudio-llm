@@ -1,0 +1,452 @@
+#!/usr/bin/env python3
+"""Living-room listener of the voice to-do service (child of VoiceTodo.app, LaunchAgent
+com.local.voicetodo.bridge, auto-login session — that app holds the microphone permission).
+
+USB mic (ReSpeaker 4 Mic Array) → wake word (microWakeWord, CPU) → checks → beep →
+record until the pause (microVAD) → stt (Parakeet, :VOICESTT_PUBLIC_PORT) →
+com.local.voicetodo /api/command → spoken answer (say) on the Mac's own speakers.
+
+Nothing is stored: audio lives in memory only, one utterance at a time.
+
+The TV is the enemy (the array cannot cancel sound that does not go through it):
+  1. direction filter — the array reports where speech comes from (DoA over USB). After
+     "learn the TV direction" (POST /api/calibrate-tv on com.local.voicetodo → run/calibrate_tv)
+     a wake word from that direction ± VOICETODO_TV_SECTOR degrees is ignored;
+  2. the wake word must be followed by real speech (VAD), else nothing happens;
+  3. the LLM answers intent "none" for chatter → nothing is added, nothing is said;
+  4. "отмени" removes what was just added;
+  5. while a capture app records a call (meeting recorder), wake words are ignored.
+
+Runs in its own venv (pymicro-wakeword, pymicro-vad, pyusb) — not a launchd daemon.
+State line for the service/health: run/listener = "<epoch> <state> <detail>".
+"""
+import collections
+import io
+import json
+import math
+import os
+import queue
+import re
+import struct
+import subprocess
+import sys
+import threading
+import time
+import uuid
+import wave
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from pymicro_vad import MicroVad
+from pymicro_wakeword import MicroWakeWord, MicroWakeWordFeatures, Model
+
+DATA = os.environ.get("VOICETODO_DATA_DIR") or "/Users/Shared/voicetodo"
+RUN = os.path.join(DATA, "run")
+DEVICE = os.environ.get("VOICETODO_DEVICE") or "ReSpeaker"
+WAKEWORD = (os.environ.get("VOICETODO_WAKEWORD") or "okay_nabu").strip().upper()
+CUTOFF = os.environ.get("VOICETODO_WAKE_CUTOFF") or ""
+TV_SECTOR = float(os.environ.get("VOICETODO_TV_SECTOR") or 30)
+AUDIO_OUT = os.environ.get("VOICETODO_AUDIO_OUT") or "Mac Studio Speakers"
+VOICE = os.environ.get("VOICETODO_VOICE") or os.environ.get("VOICE_TTS_DEFAULT_VOICE") or "Milena"
+PAUSE_IN_CALLS = os.environ.get("VOICETODO_PAUSE_IN_CALLS", "1") == "1"
+API = "http://127.0.0.1:%s" % (os.environ.get("VOICETODO_PORT") or "8766")
+STT_URL = "http://127.0.0.1:%s/v1/audio/transcriptions" % (os.environ.get("VOICESTT_PUBLIC_PORT") or "5006")
+MEETINGS_URL = ("http://127.0.0.1:%s/api/status" % (os.environ.get("MEETINGS_PORT") or "8765")
+                if os.environ.get("INSTALL_MEETINGS") == "1" else "")
+FFMPEG = "/opt/homebrew/bin/ffmpeg"
+LIBUSB = "/opt/homebrew/lib/libusb-1.0.dylib"
+BEEP = "/System/Library/Sounds/Tink.aiff"
+
+CHUNK = 320                 # 10 ms of 16 kHz 16-bit mono
+WAIT_SPEECH_SEC = 4.0       # after the beep: give up when nobody speaks
+END_SILENCE_SEC = 0.9       # this much silence after speech ends the command
+MAX_COMMAND_SEC = 12.0
+VAD_ON = 0.5
+
+
+def log(msg):
+    sys.stdout.write("%s listener: %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    sys.stdout.flush()
+
+
+def status(state, detail=""):
+    try:
+        tmp = os.path.join(RUN, "listener.tmp")
+        with open(tmp, "w") as f:
+            f.write("%d %s %s\n" % (time.time(), state, detail))
+        os.replace(tmp, os.path.join(RUN, "listener"))
+    except OSError:
+        pass
+
+
+# --- ReSpeaker over USB: direction of arrival, its own VAD, LED ring --------------------
+
+class Array:
+    """Vendor control requests of the ReSpeaker USB Mic Array v2.0 (XVF-3000). Works next to
+    the macOS audio driver: only endpoint-0 control transfers, no interface is claimed."""
+    LED_TRACE, LED_LISTEN, LED_SPEAK, LED_THINK, LED_SPIN = 0, 2, 3, 4, 5
+
+    def __init__(self):
+        self.dev = None
+        self.lock = threading.Lock()
+        try:
+            import usb.backend.libusb1
+            import usb.core
+            import usb.util
+            self.usb = usb.util
+            be =usb.backend.libusb1.get_backend(find_library=lambda _x: LIBUSB)
+            self.dev = usb.core.find(idVendor=0x2886, idProduct=0x0018, backend=be)
+        except Exception as e:
+            log("USB control not available (%s) — no direction filter, no LED ring" % e)
+        if self.dev is None:
+            log("ReSpeaker USB control not found — no direction filter, no LED ring")
+
+    def _read(self, pid, off):
+        u = self.usb
+        r = self.dev.ctrl_transfer(u.CTRL_IN | u.CTRL_TYPE_VENDOR | u.CTRL_RECIPIENT_DEVICE,
+                                   0, 0x80 | 0x40 | off, pid, 8, 500)
+        return struct.unpack("ii", bytes(r))[0]
+
+    def sample(self):
+        """(angle 0-359, speech 0/1) or None."""
+        if self.dev is None:
+            return None
+        with self.lock:
+            try:
+                return self._read(21, 0), self._read(19, 22)
+            except Exception:
+                return None
+
+    def led(self, cmd):
+        if self.dev is None:
+            return
+        u = self.usb
+        with self.lock:
+            try:
+                self.dev.ctrl_transfer(u.CTRL_OUT | u.CTRL_TYPE_VENDOR | u.CTRL_RECIPIENT_DEVICE, 0, cmd, 0x1C, [0], 500)
+            except Exception:
+                pass
+
+
+def circ_mean(angles):
+    if not angles:
+        return None
+    s = sum(math.sin(math.radians(a)) for a in angles)
+    c = sum(math.cos(math.radians(a)) for a in angles)
+    return (math.degrees(math.atan2(s, c)) + 360) % 360
+
+
+def circ_dist(a, b):
+    d = abs(a - b) % 360
+    return min(d, 360 - d)
+
+
+class Doa(threading.Thread):
+    """Samples the direction 10× per second; keeps the last few seconds of voiced angles."""
+
+    def __init__(self, arr):
+        threading.Thread.__init__(self, daemon=True)
+        self.arr, self.hist = arr, collections.deque(maxlen=60)
+
+    def run(self):
+        while True:
+            s = self.arr.sample()
+            if s:
+                self.hist.append((time.time(), s[0], s[1]))
+            time.sleep(0.1)
+
+    def recent(self, sec):
+        t = time.time() - sec
+        return [a for ts, a, sp in list(self.hist) if ts >= t and sp]
+
+
+def tv_angle():
+    try:
+        with open(os.path.join(RUN, "tv.json")) as f:
+            return json.load(f).get("angle")
+    except (OSError, ValueError):
+        return None
+
+
+def calibrate(arr, doa):
+    """Learn where the TV is: 60 s of TV sound (nobody talking), voiced directions averaged."""
+    status("calibrating", "60 s")
+    log("learning the TV direction for 60 s")
+    arr.led(Array.LED_SPIN)
+    t0, angles = time.time(), []
+    while time.time() - t0 < 60:
+        s = arr.sample()
+        if s and s[1]:
+            angles.append(s[0])
+        time.sleep(0.1)
+    arr.led(Array.LED_TRACE)
+    m = circ_mean(angles)
+    if m is None or len(angles) < 30:
+        log("TV direction: too little sound (%d voiced samples) — nothing saved" % len(angles))
+        say("Не услышала телевизор. Включи звук погромче и попробуй ещё раз.")
+        return
+    spread = sum(circ_dist(a, m) for a in angles) / len(angles)
+    with open(os.path.join(RUN, "tv.json"), "w") as f:
+        json.dump({"angle": round(m), "spread": round(spread), "samples": len(angles), "ts": int(time.time())}, f)
+    log("TV direction saved: %d° (mean deviation %d°, %d samples)" % (m, spread, len(angles)))
+    say("Запомнила, где телевизор.")
+
+
+# --- audio in ---------------------------------------------------------------------------
+
+def device_index():
+    p = subprocess.run([FFMPEG, "-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                       capture_output=True, text=True)
+    audio = False
+    for line in p.stderr.splitlines():
+        if "AVFoundation audio devices" in line:
+            audio = True
+            continue
+        m = re.search(r"\] \[(\d+)\] (.*)$", line)
+        if audio and m and DEVICE.lower() in m.group(2).lower():
+            return m.group(1)
+    return None
+
+
+class Mic(threading.Thread):
+    """ffmpeg → 10 ms chunks into a queue; the main loop never blocks the pipe."""
+
+    def __init__(self, idx):
+        threading.Thread.__init__(self, daemon=True)
+        self.q = queue.Queue(maxsize=3000)
+        self.proc = subprocess.Popen([FFMPEG, "-hide_banner", "-loglevel", "error", "-f", "avfoundation",
+                                      "-i", ":" + idx, "-ac", "1", "-ar", "16000", "-f", "s16le", "-"],
+                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def run(self):
+        while True:
+            b = self.proc.stdout.read(CHUNK)
+            if not b or len(b) < CHUNK:
+                self.q.put(None)
+                return
+            try:
+                self.q.put_nowait(b)
+            except queue.Full:
+                pass
+
+    def read(self, timeout=2.0):
+        return self.q.get(timeout=timeout)
+
+    def drain(self):
+        while True:
+            try:
+                self.q.get_nowait()
+            except queue.Empty:
+                return
+
+    def stop(self):
+        try:
+            self.proc.terminate()
+        except OSError:
+            pass
+
+
+# --- out: beep, speech ------------------------------------------------------------------
+
+def beep():
+    subprocess.Popen(["/usr/bin/afplay", BEEP], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def say(text):
+    if not text:
+        return
+    args = ["/usr/bin/say", "-v", VOICE]
+    if AUDIO_OUT:
+        args += ["-a", AUDIO_OUT]
+    r = subprocess.run(args + [text], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 and AUDIO_OUT:   # unknown device name → default output
+        subprocess.run(["/usr/bin/say", "-v", VOICE, text], timeout=60)
+
+
+# --- remote calls -----------------------------------------------------------------------
+
+def http_json(url, body=None, timeout=60, headers=None):
+    data = None if body is None else json.dumps(body).encode("utf-8")
+    h = {"Content-Type": "application/json", "X-Requested-With": "voicetodo-listener"}
+    h.update(headers or {})
+    with urlopen(Request(url, data=data, headers=h), timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def in_call():
+    if not (PAUSE_IN_CALLS and MEETINGS_URL):
+        return False
+    try:
+        return any(c.get("active") for c in http_json(MEETINGS_URL, timeout=3).get("clients") or [])
+    except Exception:
+        return False
+
+
+def transcribe(pcm):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(pcm)
+    boundary = uuid.uuid4().hex
+    body = bytearray()
+    for k, v in (("model", "whisper-1"), ("response_format", "json")):
+        body += ('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n' % (boundary, k, v)).encode()
+    body += ('--%s\r\nContent-Disposition: form-data; name="file"; filename="command.wav"\r\n'
+             'Content-Type: audio/wav\r\n\r\n' % boundary).encode()
+    body += buf.getvalue() + ("\r\n--%s--\r\n" % boundary).encode()
+    req = Request(STT_URL, data=bytes(body), headers={"Content-Type": "multipart/form-data; boundary=" + boundary})
+    with urlopen(req, timeout=60) as r:
+        text = json.loads(r.read().decode("utf-8", "replace")).get("text") or ""
+    return re.sub(r"\s+", " ", re.sub(r"<unk>", " ", text)).strip()
+
+
+# --- main loop --------------------------------------------------------------------------
+
+def new_wakeword():
+    mww = MicroWakeWord.from_builtin(Model[WAKEWORD])
+    if CUTOFF:
+        mww.probability_cutoff = float(CUTOFF)
+    return mww, MicroWakeWordFeatures()
+
+
+def record(mic):
+    """After the beep: wait for speech, then record until the pause. → PCM bytes or None."""
+    vad = MicroVad()
+    pcm, started, silence, t0 = bytearray(), False, 0.0, time.time()
+    while True:
+        b = mic.read()
+        if b is None:
+            return None
+        pcm += b
+        p = vad.process_10ms(b)
+        if p >= VAD_ON:
+            started, silence = True, 0.0
+        elif p >= 0 and started:
+            silence += 0.01
+        el = time.time() - t0
+        if not started and el > WAIT_SPEECH_SEC:
+            return None
+        if started and silence >= END_SILENCE_SEC:
+            return bytes(pcm)
+        if el > MAX_COMMAND_SEC:
+            return bytes(pcm) if started else None
+
+
+def handle(mic, arr, doa):
+    """One wake word → one command. Returns after the answer was spoken."""
+    angles = doa.recent(1.5)
+    here = circ_mean(angles)
+    tv = tv_angle()
+    if tv is not None and here is not None and circ_dist(here, tv) <= TV_SECTOR:
+        log("wake word ignored: came from the TV direction (%d°, TV %d°)" % (here, tv))
+        return
+    if in_call():
+        log("wake word ignored: a call is being recorded")
+        return
+    log("wake word (direction %s)" % ("%d°" % here if here is not None else "?"))
+    arr.led(Array.LED_LISTEN)
+    beep()
+    pcm = record(mic)
+    if not pcm:
+        log("no command followed")
+        return
+    arr.led(Array.LED_THINK)
+    try:
+        text = transcribe(pcm)
+    except Exception as e:
+        log("stt failed: %s" % e)
+        say("Не расслышала.")
+        return
+    if not text:
+        log("empty transcript")
+        return
+    log("heard: %s" % text)
+    try:
+        r = http_json(API + "/api/command", {"text": text, "source": "wohnzimmer"}, timeout=120)
+    except HTTPError as e:
+        try:
+            r = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            r = {"speech": "Что-то пошло не так."}
+    except (URLError, OSError) as e:
+        log("voicetodo service not reachable: %s" % e)
+        r = {"speech": "Список дел сейчас недоступен."}
+    speech = r.get("speech") or ""
+    log("answer (%s): %s" % (r.get("intent"), speech))
+    if speech:
+        arr.led(Array.LED_SPEAK)
+        say(speech)
+
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    if WAKEWORD not in Model.__members__:
+        log("unknown VOICETODO_WAKEWORD %r — choose one of %s" % (WAKEWORD, ", ".join(m.lower() for m in Model.__members__)))
+        status("error", "unknown wake word")
+        time.sleep(3600)
+        return
+    arr = Array()
+    doa = Doa(arr)
+    doa.start()
+    arr.led(Array.LED_TRACE)
+    log("started: wake word %s, device %r, voice %r on %r, TV sector ±%d°%s"
+        % (WAKEWORD.lower(), DEVICE, VOICE, AUDIO_OUT, TV_SECTOR,
+           ", TV at %d°" % tv_angle() if tv_angle() is not None else ", TV direction not learned yet"))
+    while True:
+        perm = ""
+        try:
+            perm = open(os.path.join(RUN, "mic_access")).read().strip()
+        except OSError:
+            pass
+        if perm != "granted":
+            status("no-permission", perm or "unknown")
+            time.sleep(5)
+            continue
+        idx = device_index()
+        if idx is None:
+            status("no-mic", DEVICE)
+            time.sleep(5)
+            continue
+        mic = Mic(idx)
+        mic.start()
+        mww, feats = new_wakeword()
+        status("listening", WAKEWORD.lower())
+        log("listening on audio device %s" % idx)
+        quiet_until = 0.0
+        try:
+            while True:
+                if os.path.exists(os.path.join(RUN, "calibrate_tv")):
+                    os.remove(os.path.join(RUN, "calibrate_tv"))
+                    calibrate(arr, doa)
+                    status("listening", WAKEWORD.lower())
+                    mic.drain()
+                    mww, feats = new_wakeword()
+                b = mic.read(timeout=5.0)
+                if b is None:
+                    log("audio stream ended (unplugged?)")
+                    break
+                hit = False
+                for f in feats.process_streaming(b):
+                    if mww.process_streaming(f):
+                        hit = True
+                if hit and time.time() >= quiet_until:
+                    handle(mic, arr, doa)
+                    arr.led(Array.LED_TRACE)
+                    mic.drain()                       # what was said meanwhile is not a wake word
+                    mww, feats = new_wakeword()
+                    quiet_until = time.time() + 1.0
+                    status("listening", WAKEWORD.lower())
+        except queue.Empty:
+            log("no audio for 5 s — restarting the input")
+        except Exception as e:
+            log("error: %s" % e)
+            status("error", str(e)[:80])
+            time.sleep(3)
+        finally:
+            mic.stop()
+
+
+if __name__ == "__main__":
+    main()

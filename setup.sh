@@ -264,6 +264,14 @@ CONFIG_KEYS=(
   VOICETODO_QUICK_MIN
   VOICETODO_ASSIGNEE_TAG
   VOICETODO_NUMBERING
+  VOICETODO_LISTEN
+  VOICETODO_DEVICE
+  VOICETODO_WAKEWORD
+  VOICETODO_WAKE_CUTOFF
+  VOICETODO_TV_SECTOR
+  VOICETODO_AUDIO_OUT
+  VOICETODO_VOICE
+  VOICETODO_PAUSE_IN_CALLS
   AUTO_ACCEPT
 )
 # Bash-3.2 safe (macOS ships /bin/bash 3.2): lookup functions instead of
@@ -455,6 +463,14 @@ config_default() {
     VOICETODO_QUICK_MIN)         echo 15 ;;
     VOICETODO_ASSIGNEE_TAG)      echo 1 ;;
     VOICETODO_NUMBERING)         echo 0 ;;
+    VOICETODO_LISTEN)            echo 0 ;;
+    VOICETODO_DEVICE)            echo ReSpeaker ;;
+    VOICETODO_WAKEWORD)          echo okay_nabu ;;
+    VOICETODO_WAKE_CUTOFF)       echo "" ;;
+    VOICETODO_TV_SECTOR)         echo 30 ;;
+    VOICETODO_AUDIO_OUT)         echo "Mac Studio Speakers" ;;
+    VOICETODO_VOICE)             echo "" ;;
+    VOICETODO_PAUSE_IN_CALLS)    echo 1 ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
   esac
@@ -627,6 +643,14 @@ config_hint() {
     VOICETODO_AI_MODEL)          echo "Gateway alias for the assessment (default main-fast = the main model without thinking)" ;;
     VOICETODO_QUICK_MIN)         echo "Tasks estimated at up to this many minutes get a ⚡ in front of the title (default 15)" ;;
     VOICETODO_ASSIGNEE_TAG)      echo "1 = when a sentence names who should do it, the title ends with '→ Name' (Apple's own 'assign' can't be set through EventKit). 0 = off (default 1)" ;;
+    VOICETODO_LISTEN)            echo "1 = living-room listener: wake word on the USB mic (VOICETODO_DEVICE) → spoken command → answer on this Mac's speakers. Needs a second Allow click (microphone) for VoiceTodo.app. Nothing is recorded or stored (default 0)" ;;
+    VOICETODO_DEVICE)            echo "Part of the USB microphone's name (default ReSpeaker; see: ffmpeg -f avfoundation -list_devices true -i '')" ;;
+    VOICETODO_WAKEWORD)          echo "Wake word: okay_nabu, hey_jarvis, hey_mycroft or alexa (microWakeWord models, CPU). Pick a different one than a Voice PE in the same room (default okay_nabu)" ;;
+    VOICETODO_WAKE_CUTOFF)       echo "Wake word threshold 0-1; higher = fewer false triggers, may miss quiet speech. Empty = the model's own value" ;;
+    VOICETODO_TV_SECTOR)         echo "After 'learn the TV direction' (POST /api/calibrate-tv), wake words from the TV ± this many degrees are ignored (default 30)" ;;
+    VOICETODO_AUDIO_OUT)         echo "Output device for the spoken answers (say -a; list: say -a '?'; the short beep plays on the system default output). Default 'Mac Studio Speakers'; empty = system default" ;;
+    VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
+    VOICETODO_PAUSE_IN_CALLS)    echo "1 = ignore the wake word while a capture app records a call (meeting recorder), so nothing of a call ends up in iCloud (default 1)" ;;
     VOICETODO_NUMBERING)         echo "1 = strict order: 'NN ' in front of every open title, renumbered on every change (sort the list by title). 0 = order by priority only (default 0)" ;;
     *)                           echo "" ;;
   esac
@@ -1196,6 +1220,12 @@ ensure_formulas() {
   # The meeting recorder captures and concatenates audio with ffmpeg.
   if [ "${INSTALL_VOICE:-0}" = 1 ] || [ "${INSTALL_MEETINGS:-0}" = 1 ]; then
     ensure_formula ffmpeg
+  fi
+  # The voice to-do listener reads the USB mic with ffmpeg and the array's direction /
+  # LED ring through libusb (pyusb).
+  if [ "${INSTALL_VOICETODO:-0}" = 1 ] && [ "${VOICETODO_LISTEN:-0}" = 1 ]; then
+    ensure_formula ffmpeg
+    ensure_formula libusb
   fi
   # oMLX ≥ v0.7.1 builds its native Metal kernels via `make kernels` (CMake +
   # nanobind), no longer during `pip install -e` — see ensure_omlx_kernels().
@@ -3520,6 +3550,36 @@ meetings_apply_warnings() {
 #   - com.local.voicetodo: normal LaunchDaemon (TARGET_USER, stdlib python) — LLM
 #     assessment, ranking, spoken answers, LAN API :VOICETODO_PORT. In ALL_LABELS.
 # Both share VOICETODO_DATA_DIR (run/reminders_access, state.json) through group staff.
+# Living-room listener venv (VOICETODO_LISTEN=1): microWakeWord + microVAD (tflite on the
+# CPU — no GPU, so no main-model slowdown) + pyusb for the array's direction/LED ring.
+# Root-owned under LIBEXEC_DIR and world-readable: the listener runs as
+# VOICETODO_SESSION_USER, which must not depend on TARGET_USER's home permissions.
+VOICETODO_VENV="$LIBEXEC_DIR/voicetodo-venv"
+VOICETODO_PIP_PINS="pymicro-wakeword==2.5.0 pymicro-vad==2.1.0 pymicro-features==2.0.2 numpy==2.5.5 pyusb==1.3.1"
+ensure_voicetodo_venv() {
+  { [ "${INSTALL_VOICETODO:-0}" = 1 ] && [ "${VOICETODO_LISTEN:-0}" = 1 ]; } || return 0
+  local py="$VOICETODO_VENV/bin/python" stamp="$VOICETODO_VENV/.pins"
+  if [ -x "$py" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" = "$VOICETODO_PIP_PINS" ]      && "$py" -c 'import pymicro_wakeword, pymicro_vad, usb' >/dev/null 2>&1; then
+    ok "voice to-do listener venv up to date ($VOICETODO_VENV)"
+    return 0
+  fi
+  if [ ! -x /opt/homebrew/bin/python3.12 ]; then
+    warn "the voice to-do listener needs python@3.12 (Homebrew) — re-run --apply once it is installed"
+    return 1
+  fi
+  log "building the voice to-do listener venv at $VOICETODO_VENV"
+  [ -x "$py" ] || /opt/homebrew/bin/python3.12 -m venv "$VOICETODO_VENV"
+  # shellcheck disable=SC2086
+  if "$VOICETODO_VENV/bin/pip" install -q --upgrade pip >/dev/null 2>&1      && "$VOICETODO_VENV/bin/pip" install -q $VOICETODO_PIP_PINS >"$LOG_DIR/voicetodo-venv-install.log" 2>&1      && "$py" -c 'import pymicro_wakeword, pymicro_vad, usb' >/dev/null 2>&1; then
+    echo "$VOICETODO_PIP_PINS" >"$stamp"
+    /bin/chmod -R a+rX "$VOICETODO_VENV"
+    ok "voice to-do listener venv built"
+  else
+    warn "voice to-do listener venv install failed — see $LOG_DIR/voicetodo-venv-install.log"
+    return 1
+  fi
+}
+
 voicetodo_agent_plist() {
   echo "/Users/${VOICETODO_SESSION_USER:-colima-svc}/Library/LaunchAgents/$VOICETODO_AGENT_LABEL.plist"
 }
@@ -3541,6 +3601,8 @@ remove_voicetodo_bridge() {
   fi
   if [ -f "$plist" ]; then /bin/rm -f "$plist"; ok "removed $plist (disabled by config)"; fi
   if [ -d "$VOICETODO_APP" ]; then /bin/rm -rf "$VOICETODO_APP"; ok "removed $VOICETODO_APP"; fi
+  if [ -d "$VOICETODO_VENV" ]; then /bin/rm -rf "$VOICETODO_VENV"; ok "removed $VOICETODO_VENV"; fi
+  /bin/rm -f /var/macstudio/voicetodo-listener.sha256
 }
 
 # Builds VoiceTodo.app ONLY when its source changed (sha stamp inside the bundle,
@@ -3586,6 +3648,12 @@ ensure_voicetodo_bridge() {
   if render_template "$REPO_DIR/agents/$VOICETODO_AGENT_LABEL.plist" "$plist" 644 "$user:staff"; then
     changed=1; ok "agent plist updated: $plist"
   fi
+  # The listener is a child of the app: new listener code needs an agent restart.
+  local stamp=/var/macstudio/voicetodo-listener.sha256 sh_now sh_old
+  /bin/mkdir -p /var/macstudio
+  sh_now=$(/bin/cat "$LIBEXEC_DIR/start-voicetodo-listener.sh" "$LIBEXEC_DIR/voicetodo-listener.py" 2>/dev/null | /usr/bin/shasum -a 256 | awk '{print $1}')
+  sh_old=$(/bin/cat "$stamp" 2>/dev/null || true)
+  echo "$sh_now" >"$stamp"
   if ! /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then
     warn "no GUI session for '$user' (auto-login off, or nobody logged in since boot) — $VOICETODO_AGENT_LABEL starts at its next login"
     return 0
@@ -3595,9 +3663,9 @@ ensure_voicetodo_bridge() {
       /bin/launchctl bootout "gui/$uid/$VOICETODO_AGENT_LABEL" 2>/dev/null || true
       /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
         && ok "reloaded $VOICETODO_AGENT_LABEL" || warn "re-bootstrap of $VOICETODO_AGENT_LABEL into gui/$uid failed"
-    elif [ "$rebuilt" = 1 ]; then
+    elif [ "$rebuilt" = 1 ] || { [ "${VOICETODO_LISTEN:-0}" = 1 ] && [ "$sh_now" != "$sh_old" ]; }; then
       /bin/launchctl kickstart -k "gui/$uid/$VOICETODO_AGENT_LABEL" >/dev/null 2>&1 \
-        && ok "restarted $VOICETODO_AGENT_LABEL with the new build"
+        && ok "restarted $VOICETODO_AGENT_LABEL with updated code"
     fi
   else
     /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
@@ -3615,6 +3683,16 @@ voicetodo_apply_warnings() {
   if [ "$acc" != granted ]; then
     warn "voice to-do: Reminders permission is '$acc' — click Allow on the Mac screen (VNC, session '${VOICETODO_SESSION_USER:-colima-svc}'),"
     warn "  or System Settings → Privacy & Security → Reminders → VoiceTodo (full access)"
+  fi
+  if [ "${VOICETODO_LISTEN:-0}" = 1 ]; then
+    local mic; mic=$(/bin/cat "${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}/run/mic_access" 2>/dev/null || echo unknown)
+    if [ "$mic" != granted ]; then
+      warn "voice to-do: microphone permission is '$mic' — click Allow on the Mac screen (VNC, session '${VOICETODO_SESSION_USER:-colima-svc}'),"
+      warn "  or System Settings → Privacy & Security → Microphone → VoiceTodo"
+    fi
+    if [ "${INSTALL_MEETINGS:-0}" = 1 ] && [ "${MEETINGS_ROOM_CAPTURE:-1}" = 1 ]; then
+      warn "VOICETODO_LISTEN=1 and MEETINGS_ROOM_CAPTURE=1 — both would record from the USB microphone; set one of them to 0"
+    fi
   fi
 }
 
@@ -3668,6 +3746,7 @@ apply_everything() {
   dbg "step: ensure_omlx_api_key";     ensure_omlx_api_key || true
   dbg "step: ensure_meetings_dirs";    ensure_meetings_dirs || true
   dbg "step: ensure_voicetodo_dirs";   ensure_voicetodo_dirs || true
+  dbg "step: ensure_voicetodo_venv";   ensure_voicetodo_venv || true
   dbg "step: render_wrappers";        render_wrappers
   dbg "step: render_services";        render_services
   dbg "step: render_bin";             render_bin

@@ -21,6 +21,9 @@
   <dict>
     <key>VOICETODO_DATA_DIR</key><string>@VOICETODO_DATA_DIR@</string>
     <key>VOICETODO_BRIDGE_PORT</key><string>@VOICETODO_BRIDGE_PORT@</string>
+    <!-- 1 = also ask for the microphone and run the wake-word listener
+         (start-voicetodo-listener.sh) as a child, so it inherits the grant. -->
+    <key>VOICETODO_LISTEN</key><string>@VOICETODO_LISTEN@</string>
   </dict>
   <key>StandardOutPath</key><string>/var/log/macstudio/voicetodo-bridge.log</string>
   <key>StandardErrorPath</key><string>/var/log/macstudio/voicetodo-bridge.log</string>

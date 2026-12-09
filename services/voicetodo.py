@@ -614,6 +614,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.run(do_undo)
         if path == "/api/scan":
             return self.run(lambda: (scan(), {"ok": True})[1])
+        if path == "/api/calibrate-tv":
+            # The listener (child of VoiceTodo.app) polls for this file and then samples the
+            # direction of arrival for 60 s while the TV plays.
+            run = os.path.join(DATA, "run")
+            os.makedirs(run, exist_ok=True)
+            open(os.path.join(run, "calibrate_tv"), "w").close()
+            log("TV calibration requested (%s)" % source)
+            return self.reply(200, {"ok": True, "speech": "Включи телевизор на минуту, я запомню, откуда он говорит."})
         self.reply(404, {"error": "unknown path"})
 
 
@@ -623,7 +631,39 @@ def health():
     with LOCK:
         n = len(STATE["processed"])
     return {"ok": h.get("access") == "granted" and LIST in lists, "access": h.get("access"), "list": LIST,
-            "list_found": LIST in lists, "lists": lists, "processed": n, "numbering": NUMBERING}
+            "list_found": LIST in lists, "lists": lists, "processed": n, "numbering": NUMBERING,
+            "listener": listener_status()}
+
+
+def listener_status():
+    """Wake-word listener state from run/ (written by voicetodo-listener.py / VoiceTodo.app)."""
+    run = os.path.join(DATA, "run")
+
+    def read(name):
+        try:
+            with open(os.path.join(run, name)) as f:
+                return f.read().strip()
+        except OSError:
+            return None
+
+    out = {"mic_access": read("mic_access")}
+    line = read("listener")
+    if line:
+        parts = line.split(" ", 2)
+        try:
+            out["age_s"] = int(time.time() - float(parts[0]))
+        except ValueError:
+            pass
+        out["state"] = parts[1] if len(parts) > 1 else None
+        out["detail"] = parts[2] if len(parts) > 2 else ""
+    tv = read("tv.json")
+    if tv:
+        try:
+            out["tv"] = json.loads(tv)
+        except ValueError:
+            pass
+    out["calibrating"] = os.path.exists(os.path.join(run, "calibrate_tv"))
+    return out
 
 
 def main():
