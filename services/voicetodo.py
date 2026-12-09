@@ -237,7 +237,7 @@ def parse_json_reply(raw):
         raise ValueError("%s — reply: %r" % (first, raw[:200]))
 
 
-def llm(user, max_tokens=700, system=None):
+def llm(user, max_tokens=700, system=None, timeout=120):
     messages = [{"role": "system", "content": system or SYSTEM}, {"role": "user", "content": user}]
     for attempt in (1, 2):
         body = {"model": AI_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0.2,
@@ -245,7 +245,7 @@ def llm(user, max_tokens=700, system=None):
         req = Request(AI_URL, data=json.dumps(body).encode("utf-8"),
                       headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local"})
         try:
-            with urlopen(req, timeout=120) as r:
+            with urlopen(req, timeout=timeout) as r:
                 d = json.loads(r.read().decode("utf-8", "replace"))
         except HTTPError as e:
             msg = e.read()[:300].decode("utf-8", "replace")
@@ -765,6 +765,155 @@ def spoken(text, lang):
     return re.sub(r"\s{2,}", " ", t).strip()
 
 
+# --- pronunciation: Latin-script words inside a Russian answer ---------------------------------
+# The Russian voice reads "Reifenwechsel" or "EUROMASTER" letter by letter or the English way.
+# Every such word is written in Cyrillic the way a Russian speaker in Germany says it. Order:
+# own corrections (pronounce.json, edited by hand) → built-in → what the model wrote once
+# (pronounce-cache.json) → one model call for the new words of this answer → German rules.
+
+PRON_FILE = os.path.join(DATA, "pronounce.json")
+PRON_CACHE_FILE = os.path.join(DATA, "pronounce-cache.json")
+PRON_LOCK = threading.Lock()
+PRON_CACHE = {}
+PRON_TIMEOUT = 8
+LATIN_WORD = re.compile(r"[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’-][A-Za-zÀ-ÖØ-öø-ÿ]+)*")
+PRON_BUILTIN = {
+    "GmbH": "гэ эм бэ ха", "AG": "а гэ", "KG": "ка гэ", "e.V": "э фау", "Kfz": "ка эф цэт",
+    "IKEA": "Икеа", "REWE": "Реве", "ADAC": "адак", "TÜV": "тюф", "DHL": "дэ ха эль",
+    "PayPal": "Пэйпал", "Amazon": "Амазон", "Tesla": "Тесла", "OK": "окей", "Termin": "Термин",
+}
+PRON_SYSTEM = """You write foreign words in Cyrillic so that a Russian text-to-speech voice says them right.
+The words come from Russian sentences of a family living in Germany. Most are German: write them as they sound in German.
+German sounds: ei/ai = ай, eu/äu = ой, ie = и, sch = ш, tsch = ч, st/sp at the start of a word or word part = шт/шп, z/tz = ц, s before a vowel = з, ß/ss = с, w = в, v = ф, j = й, ch = х, chs = кс, ä = э, ö = ё, ü = ю, h after a vowel is silent, -ig at the end = их, -er at the end = ер.
+English words and international brands the usual Russian way (PayPal = Пэйпал, iPhone = Айфон, Google = Гугл).
+Abbreviations spoken letter by letter use German letter names, separated by spaces (GmbH = гэ эм бэ ха, Kfz = ка эф цэт); abbreviations said as a word stay a word (ADAC = адак, IKEA = Икеа).
+Names keep a capital first letter. Never translate a word, only spell it in Cyrillic.
+Reply with ONE JSON object that maps every given word exactly as given to its Cyrillic spelling."""
+
+_DE_RULES = [("tsch", "ч"), ("sch", "ш"), ("chs", "кс"), ("ch", "х"), ("ck", "к"), ("tz", "ц"), ("ph", "ф"),
+             ("th", "т"), ("qu", "кв"), ("ei", "ай"), ("ey", "ай"), ("ai", "ай"), ("eu", "ой"), ("äu", "ой"),
+             ("ie", "и"), ("ee", "е"), ("aa", "а"), ("oo", "о"), ("ss", "с"), ("ß", "с"), ("x", "кс"),
+             ("z", "ц"), ("w", "в"), ("v", "ф"), ("ä", "е"), ("ö", "ё"), ("ü", "ю"), ("y", "и"), ("a", "а"),
+             ("b", "б"), ("d", "д"), ("e", "е"), ("f", "ф"), ("g", "г"), ("h", "х"), ("i", "и"), ("k", "к"),
+             ("l", "л"), ("m", "м"), ("n", "н"), ("o", "о"), ("p", "п"), ("r", "р"), ("s", "с"), ("t", "т"),
+             ("u", "у"), ("j", "й"), ("é", "е"), ("è", "е"), ("ê", "е"), ("á", "а"), ("à", "а"), ("â", "а"),
+             ("ó", "о"), ("ô", "о"), ("í", "и"), ("ú", "у"), ("ç", "с"), ("ñ", "нь")]
+_DE_MULTI = [r for r in _DE_RULES if len(r[0]) > 1]
+_DE_SINGLE = dict(r for r in _DE_RULES if len(r[0]) == 1)
+_DE_LETTERS = {"a": "а", "b": "бэ", "c": "цэ", "d": "дэ", "e": "э", "f": "эф", "g": "гэ", "h": "ха", "i": "и",
+               "j": "йот", "k": "ка", "l": "эль", "m": "эм", "n": "эн", "o": "о", "p": "пэ", "q": "ку", "r": "эр",
+               "s": "эс", "t": "тэ", "u": "у", "v": "фау", "w": "вэ", "x": "икс", "y": "ипсилон", "z": "цэт",
+               "ä": "э", "ö": "ё", "ü": "ю"}
+_VOWELS = "aeiouäöüy"
+
+
+def de_to_cyrillic(word):
+    """German spelling rules — only the fallback when the model is not reachable."""
+    if "-" in word:
+        return "-".join(de_to_cyrillic(p) for p in word.split("-") if p)
+    w = word.lower().replace("’", "").replace("'", "")
+    if word.isupper() and (len(w) <= 3 or not any(ch in _VOWELS for ch in w)):
+        return " ".join(_DE_LETTERS.get(ch, ch) for ch in w)           # "AOK", "DB"
+    out, i = [], 0
+    while i < len(w):
+        ch = w[i]
+        nxt = w[i + 1] if i + 1 < len(w) else ""
+        multi = next(((k, v) for k, v in _DE_MULTI if w.startswith(k, i)), None)
+        if i == 0 and w[:2] in ("st", "sp"):
+            out.append("ш" + ("т" if w[1] == "t" else "п")); i += 2
+        elif multi:                                                    # sch, ch, ei, ie, ck, …
+            out.append(multi[1]); i += len(multi[0])
+        elif ch == "h" and i and w[i - 1] in _VOWELS and nxt not in _VOWELS:
+            i += 1                                                     # "Bahn", "Uhr"
+        elif ch == "s" and nxt and nxt in _VOWELS and (i == 0 or w[i - 1] in _VOWELS + "lmnr"):
+            out.append("з"); i += 1
+        elif ch == "j" and nxt and nxt in "aeouü":
+            out.append({"a": "я", "e": "е", "o": "ё", "u": "ю", "ü": "ю"}[nxt]); i += 2
+        elif ch == "c":
+            out.append("ц" if nxt and nxt in "eiäy" else "к"); i += 1
+        elif ch in "eä" and i == 0:
+            out.append("э"); i += 1
+        elif ch == "g" and i == len(w) - 1 and w.endswith("ig"):
+            out.append("х"); i += 1
+        elif ch == "l" and (not nxt or nxt not in _VOWELS + "l"):      # "Wechsel", "Helmut": light German l
+            out.append("ль"); i += 1
+        else:
+            out.append(_DE_SINGLE.get(ch, ch)); i += 1
+        if len(out) > 1 and out[-1] == out[-2] and out[-1] in "бвгдзклмнпрстфхц":
+            out.pop()                                                   # double consonants: "Mutter"
+    s = "".join(out)
+    return s[:1].upper() + s[1:] if word[:1].isupper() else s
+
+
+def _pron_load():
+    for path in (PRON_CACHE_FILE,):
+        try:
+            with open(path, encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                PRON_CACHE.update({k: v for k, v in d.items() if isinstance(v, str)})
+        except (OSError, ValueError):
+            pass
+
+
+def _pron_own():
+    """Own corrections, read on every answer — an edit needs no restart."""
+    try:
+        with open(PRON_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return {k: v for k, v in d.items() if isinstance(v, str)} if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _pron_ask(words):
+    """One model call for the new words → {word: cyrillic}; {} when the model fails."""
+    try:
+        r = llm(json.dumps(words, ensure_ascii=False), max_tokens=40 + 30 * len(words), system=PRON_SYSTEM,
+                timeout=PRON_TIMEOUT)
+    except Exception as e:
+        log("pronunciation: model failed (%s) — German rules used" % e)
+        return {}
+    out = {}
+    for w in words:
+        v = r.get(w) if isinstance(r, dict) else None
+        if isinstance(v, str) and v.strip() and not re.search(r"[A-Za-z]", v) and len(v) <= 4 * len(w) + 20:
+            out[w] = " ".join(v.split())
+    return out
+
+
+def pronounce(text, lang):
+    """Russian answer → the same with every Latin-script word in Cyrillic. German answers are read
+    by the German voice (the listener picks it by "lang") and stay as they are."""
+    if not text or lang == "de" or not LATIN_WORD.search(text):
+        return text
+    own = _pron_own()
+    words = list(dict.fromkeys(m.group(0) for m in LATIN_WORD.finditer(text)))
+    with PRON_LOCK:
+        new = [w for w in words if w not in own and w not in PRON_BUILTIN and w not in PRON_CACHE]
+        if new:
+            got = _pron_ask(new[:20])
+            if got:
+                PRON_CACHE.update(got)
+                try:
+                    tmp = PRON_CACHE_FILE + ".tmp"
+                    with open(tmp, "w", encoding="utf-8") as f:
+                        json.dump(PRON_CACHE, f, ensure_ascii=False, indent=0, sort_keys=True)
+                    os.replace(tmp, PRON_CACHE_FILE)
+                except OSError as e:
+                    log("pronunciation: cannot save the cache: %s" % e)
+                log("pronunciation learned: %s" % ", ".join("%s = %s" % kv for kv in sorted(got.items())))
+        table = dict(PRON_BUILTIN)
+        table.update(PRON_CACHE)
+    table.update(own)
+
+    def one(m):
+        w = m.group(0)
+        return table.get(w) or table.get(w.lower()) or de_to_cyrillic(w)
+
+    return LATIN_WORD.sub(one, text)
+
+
 def say_added(tasks, lang):
     if not tasks:
         return "Не поняла, что записать." if lang == "ru" else "Ich habe keine Aufgabe verstanden."
@@ -953,6 +1102,7 @@ def _do_command(text, source, mode, forced, volume=None):
     out["expect_reply"] = bool(c["pending"]) or out.get("intent") == "ask"
     if intent != "none":
         c["turns"].append({"ts": time.time(), "user": text, "said": out.get("speech") or "", "acts": acts})
+        conv_save()
     return out
 
 
@@ -988,7 +1138,9 @@ def run_intent(r, text, items, trash, c, lang, source, acts):
         return say_agenda(r.get("from"), r.get("to"), items, lang)
     if intent == "docs":
         kws = r.get("keywords") or r.get("queries") or []
-        return answer_from_documents(r.get("question") or text, kws if isinstance(kws, list) else [], lang)
+        out = answer_from_documents(r.get("question") or text, kws if isinstance(kws, list) else [], lang)
+        acts += [{"op": "answered from document %s" % d["id"], "title": d["title"]} for d in (out.get("docs") or [])[:2]]
+        return out
     if intent == "list":
         return {"intent": "list", "speech": say_list(items, lang), "items": public(items)}
     if intent == "done":
@@ -1055,6 +1207,33 @@ def yes_no(text):
     if any(w in NO for w in words):
         return "no"
     return "yes" if any(w in YES for w in words) else None
+
+
+CONV_FILE = os.path.join(DATA, "conversation.json")
+
+
+def conv_save():
+    """The last minutes of every place, so a restart (update) does not cut a conversation."""
+    try:
+        keep = {k: {"turns": v["turns"]} for k, v in CONV.items() if v["turns"]}
+        tmp = CONV_FILE + ".tmp"
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            json.dump(keep, f, ensure_ascii=False)
+        os.replace(tmp, CONV_FILE)
+    except (OSError, TypeError, ValueError) as e:
+        log("cannot save the conversation: %s" % e)
+
+
+def conv_load():
+    try:
+        with open(CONV_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        for k, v in (d.items() if isinstance(d, dict) else []):
+            turns = [t for t in v.get("turns") or [] if isinstance(t, dict) and time.time() - t.get("ts", 0) < CONV_SEC]
+            if turns:
+                CONV[k] = {"turns": turns, "pending": None}
+    except (OSError, ValueError, AttributeError):
+        pass
 
 
 def conv(source):
@@ -1284,6 +1463,8 @@ Reply with ONE JSON object: {"answer": "...", "found": true, "docs": [ids of the
 
 answer: in the language given (ru or de), one to three short sentences, at most about 40 words, that a speech synthesizer reads aloud.
 Several prices or items: give the range or the total, not each one ("от ста двадцати двух до ста тридцати шести евро за штуку").
+When the total also contains other positions (mounting, delivery, service, discounts), say what the asked thing cost and what the total includes.
+Example: "шины стоили пятьсот восемьдесят четыре евро, вместе с монтажом и скидкой — шестьсот шестнадцать евро".
 Write EVERY number, amount, date, unit and abbreviation out in full words with correct grammar (Russian: "шестьсот сорок девять евро девяносто центов", "в марте две тысячи двадцать пятого года"; German: "sechshundertneunundvierzig Euro", "im März zweitausendfünfundzwanzig").
 No digits, no symbols, no lists.
 Name the shop or sender and the date when it helps. If several documents fit, answer from the most likely one and say briefly that there are more. If the documents answer only part of it (an offer or a credit note instead of an invoice, a price without a date), still give what they say and name the kind of document ("по предложению автосервиса … стоили бы …"). Ignore documents that only match a word by accident (general terms and conditions, manuals) unless they are the answer. If nothing answers the question: found false and say in one sentence that you did not find it in the documents."""
@@ -1380,6 +1561,11 @@ class Handler(BaseHTTPRequestHandler):
             r = fn()
             if isinstance(r, dict) and r.get("speech"):
                 r["speech"] = spoken(r["speech"], r.get("lang") or "ru")
+                r["text"] = r["speech"]
+                try:
+                    r["speech"] = pronounce(r["speech"], r.get("lang") or "ru")
+                except Exception as e:
+                    log("pronunciation skipped: %s" % e)
             self.reply(200, r)
         except Transient as e:
             log("API: %s" % e)
@@ -1480,6 +1666,8 @@ def listener_status():
 def main():
     os.makedirs(DATA, exist_ok=True)
     load_state()
+    _pron_load()
+    conv_load()
     log("starting: list %r, bridge %s, model %s, port %d" % (LIST, BRIDGE, AI_MODEL, PORT))
     threading.Thread(target=scanner, name="scanner", daemon=True).start()
     srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)

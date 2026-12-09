@@ -272,6 +272,7 @@ CONFIG_KEYS=(
   VOICETODO_TV_SECTOR
   VOICETODO_AUDIO_OUT
   VOICETODO_VOICE
+  VOICETODO_VOICE_DE
   VOICETODO_PAUSE_IN_CALLS
   VOICETODO_CALENDARS
   VOICETODO_PAPERLESS
@@ -485,6 +486,7 @@ config_default() {
     VOICETODO_TV_SECTOR)         echo 30 ;;
     VOICETODO_AUDIO_OUT)         echo "Mac Studio Speakers" ;;
     VOICETODO_VOICE)             echo "" ;;
+    VOICETODO_VOICE_DE)          echo "Anna (Premium)" ;;
     VOICETODO_PAUSE_IN_CALLS)    echo 1 ;;
     VOICETODO_CALENDARS)         echo "" ;;
     VOICETODO_PAPERLESS)         echo 1 ;;
@@ -679,6 +681,7 @@ config_hint() {
     VOICETODO_TV_SECTOR)         echo "After 'learn the TV direction' (POST /api/calibrate-tv), wake words from the TV ± this many degrees are ignored (default 30)" ;;
     VOICETODO_AUDIO_OUT)         echo "Output device for the spoken answers (say -a; list: say -a '?'; the short beep plays on the system default output). Default 'Mac Studio Speakers'; empty = system default" ;;
     VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
+    VOICETODO_VOICE_DE)          echo "Voice for answers in German (the Russian voice mangles whole German sentences; German words inside Russian answers are written in Cyrillic instead). Must be installed: say -v '?' | grep de_DE. Empty = always VOICETODO_VOICE" ;;
     VOICETODO_PAUSE_IN_CALLS)    echo "1 = ignore the wake word while a capture app records a call (meeting recorder), so nothing of a call ends up in iCloud (default 1)" ;;
     VOICETODO_CALENDARS)         echo "Calendars read for 'what is planned this weekend / next week' (comma-separated names, see /health). Empty = all except subscribed ones (holidays); '-' = no calendar (default empty)" ;;
     VOICETODO_PAPERLESS)         echo "1 = answer questions from the paperless-ngx documents ('сколько стоил матрас') through the document search index (needs INSTALL_DOCSEARCH); answers are spoken aloud in the room. 0 = off (default 1)" ;;

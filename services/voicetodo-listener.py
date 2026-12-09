@@ -52,6 +52,8 @@ DEBUG = os.environ.get("VOICETODO_DEBUG") == "1"
 TV_SECTOR = float(os.environ.get("VOICETODO_TV_SECTOR") or 30)
 AUDIO_OUT = os.environ.get("VOICETODO_AUDIO_OUT") or "Mac Studio Speakers"
 VOICE = os.environ.get("VOICETODO_VOICE") or os.environ.get("VOICE_TTS_DEFAULT_VOICE") or "Milena"
+# German answers ("lang": "de") get a German voice — the Russian one mangles whole German sentences.
+VOICE_DE = os.environ.get("VOICETODO_VOICE_DE", "Anna (Premium)")
 PAUSE_IN_CALLS = os.environ.get("VOICETODO_PAUSE_IN_CALLS", "1") == "1"
 API = "http://127.0.0.1:%s" % (os.environ.get("VOICETODO_PORT") or "8766")
 STT_URL = "http://127.0.0.1:%s/v1/audio/transcriptions" % (os.environ.get("VOICESTT_PUBLIC_PORT") or "5006")
@@ -363,20 +365,24 @@ def ensure_output_volume():
 SAY_LOCK = threading.Lock()
 
 
-def say(text):
+def say(text, lang="ru"):
     if not text:
         return
     with SAY_LOCK:
-        _say(text)
+        _say(text, VOICE_DE if lang == "de" and VOICE_DE else VOICE)
 
 
-def _say(text):
-    args = ["/usr/bin/say", "-v", VOICE]
-    if AUDIO_OUT:
-        args += ["-a", AUDIO_OUT]
-    r = subprocess.run(args + [text], capture_output=True, text=True, timeout=60)
-    if r.returncode != 0 and AUDIO_OUT:   # unknown device name → default output
-        subprocess.run(["/usr/bin/say", "-v", VOICE, text], timeout=60)
+def _say(text, voice):
+    """Falls back to the default voice (a voice not installed) and to the default output device."""
+    tries = [(voice, AUDIO_OUT), (VOICE, AUDIO_OUT), (VOICE, "")]
+    for i, (v, dev) in enumerate(tries):
+        if (v, dev) in tries[:i]:
+            continue
+        r = subprocess.run(["/usr/bin/say", "-v", v] + (["-a", dev] if dev else []) + [text],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode == 0:
+            return
+        log("say failed with voice %r%s: %s" % (v, " on %r" % dev if dev else "", (r.stderr or "").strip()[:120]))
 
 
 # --- remote calls -----------------------------------------------------------------------
@@ -567,7 +573,7 @@ def command(pcm, arr):
     log("answer (%s%s): %s" % (r.get("intent"), ", waits for a reply" if r.get("expect_reply") else "", speech))
     if speech:
         arr.led(Array.LED_SPEAK)
-        say(speech)
+        say(speech, r.get("lang") or "ru")
     return r
 
 
