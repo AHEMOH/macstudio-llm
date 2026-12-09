@@ -407,20 +407,32 @@ def scan():
 
 
 def scanner():
-    last_seq, last_full = None, 0.0
+    last_seq, last_full, last_msg = None, 0.0, ""
+
+    def once(msg):   # the same problem is logged once, not every 30 s
+        nonlocal last_msg
+        if msg != last_msg:
+            log(msg)
+            last_msg = msg
+
     while True:
         try:
             h = bridge("/health", timeout=10)
             if h.get("access") != "granted":
+                once("waiting for the Reminders permission (%s) — click Allow on the Mac screen" % h.get("access"))
                 time.sleep(10)
                 continue
             seq = h.get("seq")
             if seq != last_seq or time.time() - last_full >= SCAN_SEC:
                 last_seq, last_full = seq, time.time()
                 scan()
+                last_msg = ""
         except Transient as e:
-            log("scan postponed: %s" % e)
+            once("scan postponed: %s" % e)
             time.sleep(20)
+        except RuntimeError as e:   # e.g. the list does not exist (yet)
+            once("scan error: %s" % e)
+            time.sleep(30)
         except Exception as e:
             log("scan error: %s" % e)
             traceback.print_exc()
