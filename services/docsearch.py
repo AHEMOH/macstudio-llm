@@ -79,7 +79,10 @@ DOC_MAX_CHARS = 2000000
 PREFIX_CHARS = 6000               # document text shown to the enrichment model
 RERANK_CHARS = 1500
 POOL = int(os.environ.get("DOCSEARCH_POOL") or 30)
-MIN_SCORE = float(os.environ.get("DOCSEARCH_MIN_SCORE") or 0.2)
+# low_confidence = "probably nothing in the archive". Calibrated 2026-12-09 on 104 frozen + 8
+# no-answer questions: bge-reranker scores do not separate right from wrong top hits (right RU
+# answers scored 0.0014-0.97, a no-answer question 0.016); only the very bottom is reliable.
+MIN_SCORE = float(os.environ.get("DOCSEARCH_MIN_SCORE") or 0.0005)
 CHUNKER_V, CARD_V, CTX_V = 1, 1, 1
 SCHEMA_V = 1
 

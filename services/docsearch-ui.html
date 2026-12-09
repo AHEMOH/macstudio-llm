@@ -132,7 +132,7 @@ $("#f").onsubmit = async e => {
     } else {
       const r = await api("/api/search", {query: q, limit: 10});
       const words = q.split(/\s+/).concat(r.keywords || []);
-      out.innerHTML = (r.low_confidence ? `<p class="low">Keine sicheren Treffer – die Ergebnisse passen vielleicht nur ungefähr.</p>` : "") +
+      out.innerHTML = (r.low_confidence ? `<p class="low">Dazu steht wahrscheinlich nichts im Archiv – die Treffer passen vermutlich nicht.</p>` : "") +
         `<p class="note">${r.hits.length} Dokumente · ${(r.took_ms / 1000).toFixed(1)} s${r.keywords && r.keywords.length ? " · Stichwörter: " + esc(r.keywords.join(", ")) : ""}</p>` +
         renderHits(r.hits, words);
     }
