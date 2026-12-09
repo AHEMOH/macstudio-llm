@@ -1164,7 +1164,15 @@ raw text):
 ```bash
 /usr/local/libexec/start-docsearch.sh --eval-make 50   # 50 documents → one German + one Russian question each
 /usr/local/libexec/start-docsearch.sh --eval           # Recall@1/@5 and MRR: paperless full text, BM25, vectors, hybrid, rerank
+/usr/local/libexec/start-docsearch.sh --eval tune      # only the rerank tuning variants (pool size, passages per document)
 ```
+
+The query analysis of each question is stored in `eval/analysis.json` on the first run and
+reused after that, so two runs differ only in the search itself (`--fresh-analysis` asks the
+model again). `R@5~` also counts a document of the same kind from the same sender: a generic
+question like "how much did I spend at the supermarket?" is answered by another receipt too.
+The eval pauses the enrichment while it runs and uses the GPU for about 2–3 s per question
+and variant: run it inside the work hours.
 
 **Check it:**
 

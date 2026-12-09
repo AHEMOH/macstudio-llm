@@ -1140,6 +1140,51 @@ def context_messages(prefix, passage):
             {"role": "user", "content": prefix + "\n\nTASK: CONTEXT\nPassage:\n" + passage + CONTEXT_TAIL}]
 
 
+CTX_MAX_TOKENS = 160   # 1-2 sentences are 40-110 tokens; a longer reply is a runaway anyway
+
+
+def _salvage_context(raw):
+    """The "context" string of a cut-off reply, trimmed to whole sentences (None if too little)."""
+    m = re.search(r'"context"\s*:\s*"((?:[^"\\]|\\.)*)', raw or "")
+    if not m:
+        return None
+    s = m.group(1)
+    try:
+        s = json.loads('"%s"' % s.rstrip("\\"))
+    except ValueError:
+        pass
+    parts = re.split(r"(?<=[.!?])\s+", " ".join(s.split()))
+    whole = [p for p in parts[:2] if p.endswith((".", "!", "?"))]
+    out = " ".join(whole)
+    return out if len(out) >= 40 else None
+
+
+def context_for(prefix, passage):
+    """One passage -> (context, how). Never raises on a bad reply. Seen live 2026-12-09 on letter
+    footers (signature, board, address): gemma answered with a keyword LIST and ran to max_tokens,
+    which failed the whole document twice — and kept the contexts of its other passages unused.
+    Now: a cut-off "context" is trimmed to whole sentences, else one warmer retry, else "" (the
+    passage then embeds with the summary field like before enrichment)."""
+    for temp in (0.2, 0.7):
+        body = {"model": AI_MODEL, "messages": context_messages(prefix, passage), "max_tokens": CTX_MAX_TOKENS,
+                "temperature": temp, "response_format": {"type": "json_object"}}
+        d = gw_post("/v1/chat/completions", body, timeout=120)
+        choice = (d.get("choices") or [{}])[0]
+        raw = ((choice.get("message") or {}).get("content") or "").strip()
+        if choice.get("finish_reason") != "length":
+            try:
+                res = parse_json_reply(raw)
+                ctx = " ".join(str(res.get("context") or "").split()) if isinstance(res, dict) else ""
+                if ctx:
+                    return ctx[:500], "ok"
+            except ValueError:
+                pass
+        ctx = _salvage_context(raw)
+        if ctx:
+            return ctx[:500], "trimmed"
+    return "", "empty"
+
+
 def make_contexts(did):
     d = read_doc(did, with_content=True)
     rec, content = json.loads(d["rec"]), d["content"] or ""
@@ -1150,16 +1195,18 @@ def make_contexts(did):
                                         [r["ckey"] for r in rows])} if rows else set()
     prefix = doc_block(did, rec, content, card)
     todo = [r for r in rows if r["ckey"] not in have]
+    odd = {}
     for r in todo:
         if not (in_window() and gpu_free()):
             return False
-        res = llm(context_messages(prefix, r["text"]), 300, tag="")
-        ctx = " ".join(str((res or {}).get("context") or "").split())[:500]
+        ctx, how = context_for(prefix, r["text"])
+        if how != "ok":
+            odd[how] = odd.get(how, 0) + 1
         WRITER.call(lambda c, k=r["ckey"], v=ctx: c.execute("INSERT OR REPLACE INTO ctx(k, v) VALUES(?, ?)", (k, v)))
     if todo:
         rebuild_doc(did, "")
     WRITER.call(lambda c: c.execute("UPDATE docs SET ctx_v=? WHERE id=? AND content_hash=?", (CTX_V, did, d["content_hash"])))
-    log("contexts %d: %d passages" % (did, len(todo)))
+    log("contexts %d: %d passages%s" % (did, len(todo), "".join(" (%d %s)" % (n, k) for k, n in sorted(odd.items()))))
     return True
 
 
@@ -1306,8 +1353,11 @@ def clean_filters(f):
     return out
 
 
-def search(query, keywords=None, limit=8, filters=None, fast=False, pool=None, mode="rerank", analysis=None):
-    """mode: rerank (default) | hybrid | dense | bm25 — the last three for --eval."""
+def search(query, keywords=None, limit=8, filters=None, fast=False, pool=None, mode="rerank", analysis=None,
+           per_doc=3, kw_dense=False, debug=False):
+    """mode: rerank (default) | hybrid | dense | bm25 — the last three for --eval. per_doc caps the
+    passages of one document in the rerank pool; kw_dense adds the keywords as a third dense query;
+    debug returns the pool's document ids (--eval tuning)."""
     t0 = time.time()
     mark_busy()
     query = " ".join(str(query or "").split())[:1000]
@@ -1324,6 +1374,8 @@ def search(query, keywords=None, limit=8, filters=None, fast=False, pool=None, m
         lists = []
         if mode in ("rerank", "hybrid", "dense"):
             qs = [query] + ([analysis["de"]] if analysis.get("de") and analysis["de"].lower() != query.lower() else [])
+            if kw_dense and kws:
+                qs.append(", ".join(kws[:12]))
             for qv in embed_texts(qs):
                 lists.append([cid for cid, _s in VEC.search(qv, 100, allowed)])
         if mode in ("rerank", "hybrid", "bm25"):
@@ -1352,13 +1404,13 @@ def search(query, keywords=None, limit=8, filters=None, fast=False, pool=None, m
                     and (not hint.get("document_type") or hint["document_type"].lower() in (r["dtype"] or "").lower()):
                 fused[cid] = fused.get(cid, 0) + 1.0 / 61
     order = sorted((cid for cid in fused if cid in rows), key=lambda cid: -fused[cid])
-    per_doc, cand = {}, []
+    n_doc, cand = {}, []
     size = pool or POOL
     for cid in order:
         did = rows[cid]["doc_id"]
-        if per_doc.get(did, 0) >= 3:
+        if n_doc.get(did, 0) >= per_doc:
             continue
-        per_doc[did] = per_doc.get(did, 0) + 1
+        n_doc[did] = n_doc.get(did, 0) + 1
         cand.append(cid)
         if len(cand) >= (size if mode == "rerank" else limit * 3):
             break
@@ -1391,8 +1443,11 @@ def search(query, keywords=None, limit=8, filters=None, fast=False, pool=None, m
         if len(h["passages"]) < 2:
             h["passages"].append({"kind": r["kind"], "text": r["text"][:1200], "context": r["ctx"]})
     top = hits[0]["score"] if hits else 0
-    return {"hits": hits, "low_confidence": (not hits) or (reranked and top < MIN_SCORE),
-            "keywords": kws, "took_ms": int((time.time() - t0) * 1000)}
+    out = {"hits": hits, "low_confidence": (not hits) or (reranked and top < MIN_SCORE),
+           "keywords": kws, "took_ms": int((time.time() - t0) * 1000)}
+    if debug:
+        out["pool"] = list(dict.fromkeys(rows[cid]["doc_id"] for cid in cand))
+    return out
 
 
 ASK_SYSTEM = """You answer questions about a family's own documents (paperless-ngx archive: letters, invoices, contracts; mostly German, some Russian). Use ONLY the numbered passages given; never use outside knowledge for facts and never guess.
@@ -1759,7 +1814,58 @@ def pause_daemon():
         pass
 
 
-def eval_run():
+EVAL_DEFAULT = ["paperless", "bm25", "dense", "hybrid", "rerank20", "rerank30", "rerank40"]
+EVAL_TUNE = ["rerank30", "rerank30-cap2", "rerank30-cap1", "rerank30-kw", "rerank40-cap2", "rerank40-cap1"]
+
+
+def _variant(v):
+    """"rerank30-cap2-kw" -> search kwargs; plain names: paperless | bm25 | dense | hybrid."""
+    if not v.startswith("rerank"):
+        return {"mode": v}
+    m = re.match(r"rerank(\d+)((?:-cap\d+|-kw)*)$", v)
+    if not m:
+        raise ValueError("unknown variant %r" % v)
+    cap = re.search(r"-cap(\d+)", m.group(2))
+    return {"mode": "rerank", "pool": int(m.group(1)), "per_doc": int(cap.group(1)) if cap else 3,
+            "kw_dense": "-kw" in m.group(2)}
+
+
+def _frozen_analysis(qs, fresh=False):
+    """The query analysis is an LLM call and varies run to run; freezing it per question makes two
+    runs comparable (only the retrieval changes). Failed analyses are not stored."""
+    path = os.path.join(EVAL_DIR, "analysis.json")
+    cache = {}
+    if os.path.exists(path) and not fresh:
+        with open(path, encoding="utf-8") as f:
+            cache = json.load(f)
+    new = 0
+    for x in qs:
+        if not cache.get(x["q"]):
+            pause_daemon()
+            a = analyze(x["q"])
+            if a:
+                cache[x["q"]] = a
+                new += 1
+    if new:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cache, f, ensure_ascii=False)
+    print("query analysis: %d frozen, %d new, %d failed" % (len(qs) - new, new, sum(not cache.get(x["q"]) for x in qs)))
+    return cache
+
+
+def _siblings():
+    """doc -> documents of the same kind from the same sender (another REWE receipt, another year's
+    bill): a generic generated question is answered by them too — counted separately as "R@5~"."""
+    groups, of = {}, {}
+    with ro() as c:
+        for did, corr, dtype in c.execute("SELECT id, corr, dtype FROM docs"):
+            if corr and dtype and corr.lower() not in ("unknown", "unbekannt"):
+                groups.setdefault((corr, dtype), set()).add(did)
+                of[did] = (corr, dtype)
+    return lambda did: groups.get(of.get(did), {did}) | {did}
+
+
+def eval_run(args=()):
     qs = []
     for name in ("questions.jsonl", "real.jsonl"):
         p = os.path.join(EVAL_DIR, name)
@@ -1769,34 +1875,42 @@ def eval_run():
     if not qs:
         print("no questions — run --eval-make first")
         return
-    variants = ["paperless", "bm25", "dense", "hybrid", "rerank20", "rerank30", "rerank40"]
-    stat = {v: {"r1": 0, "r5": 0, "mrr": 0.0, "ms": 0, "n": 0} for v in variants}
+    args = [a for a in args if not a.startswith("--")]
+    variants = EVAL_TUNE if args[:1] == ["tune"] else (args[0].split(",") if args else EVAL_DEFAULT)
+    specs = {v: _variant(v) for v in variants}
+    frozen = _frozen_analysis(qs, fresh="--fresh-analysis" in sys.argv)
+    sib = _siblings()
+    stat = {v: {"r1": 0, "r5": 0, "r1s": 0, "r5s": 0, "mrr": 0.0, "ms": 0, "n": 0, "pool": 0} for v in variants}
     per = {v: {"ru": [0, 0], "de": [0, 0]} for v in variants}
     misses = []
     real = []   # (question, doc, {variant: rank}) for the hand-written questions
-    for x in qs:
-        pause_daemon()   # else the running daemon keeps enriching and the analysis calls time out
-        a = analyze(x["q"])
+    base = "rerank30" if "rerank30" in variants else variants[-1]
+    for i, x in enumerate(qs):
+        pause_daemon()   # else the running daemon keeps enriching and competes for the GPU
+        a = frozen.get(x["q"]) or {}
+        ok = sib(x["doc"])
         if x.get("real"):
             real.append((x["q"], x["doc"], {}))
         for v in variants:
             t0 = time.time()
+            pool = []
             try:
                 if v == "paperless":
                     docs = paperless_baseline(a.get("keywords") or [], x["q"])
                 else:
-                    mode = "rerank" if v.startswith("rerank") else v
-                    pool = int(v[6:]) if v.startswith("rerank") else None
-                    docs = [h["doc_id"] for h in search(x["q"], limit=10, mode=mode, pool=pool, analysis=a)["hits"]]
+                    r = search(x["q"], limit=10, analysis=a, debug=True, **specs[v])
+                    docs, pool = [h["doc_id"] for h in r["hits"]], r.get("pool") or []
             except Exception as e:
                 print("%s: %s" % (v, e))
                 docs = []
             s = stat[v]
             s["n"] += 1
             s["ms"] += int((time.time() - t0) * 1000)
+            s["pool"] += x["doc"] in pool
             rank = docs.index(x["doc"]) + 1 if x["doc"] in docs else 0
-            if rank == 1:
-                s["r1"] += 1
+            s["r1"] += rank == 1
+            s["r1s"] += bool(docs) and docs[0] in ok
+            s["r5s"] += any(d in ok for d in docs[:5])
             if 1 <= rank <= 5:
                 s["r5"] += 1
                 per[v][x.get("lang", "de")][0] += 1
@@ -1805,33 +1919,40 @@ def eval_run():
                 s["mrr"] += 1.0 / rank
             if x.get("real"):
                 real[-1][2][v] = rank
-            if v == "rerank30" and not 1 <= rank <= 5:
+            if v == base and not any(d in ok for d in docs[:5]):
                 misses.append((x["q"], x["doc"], docs[:5]))
+        if i % 20 == 19:
+            print("  %d/%d questions" % (i + 1, len(qs)), flush=True)
     with ro() as c:
         stage = {"cards": c.execute("SELECT count(*) FROM docs WHERE card_hash IS NOT NULL").fetchone()[0],
-                 "contexts": c.execute("SELECT count(*) FROM docs WHERE ctx_v = ?", (CTX_V,)).fetchone()[0],
+                 "contexts": c.execute("SELECT count(*) FROM docs WHERE ctx_v = ? AND nchunks > 1", (CTX_V,)).fetchone()[0],
                  "docs": c.execute("SELECT count(*) FROM docs").fetchone()[0]}
-    print("\n%d questions · %s" % (len(qs), stage))
-    print("%-10s %7s %7s %7s %8s %8s %8s" % ("variant", "R@1", "R@5", "MRR@10", "R@5 ru", "R@5 de", "ms"))
-    res = {"ts": time.strftime("%Y-%m-%d %H:%M"), "stage": stage, "n": len(qs), "variants": {}}
+    print("\n%d questions · %s · analysis frozen" % (len(qs), stage))
+    print("R@5~ / R@1~ also count a document of the same kind from the same sender; pool = right doc reached the rerank")
+    print("%-15s %6s %6s %6s %7s %7s %7s %6s %6s %6s" % ("variant", "R@1", "R@5", "MRR", "R@5 ru", "R@5 de", "R@1~",
+                                                       "R@5~", "pool", "ms"))
+    res = {"ts": time.strftime("%Y-%m-%d %H:%M"), "stage": stage, "n": len(qs), "frozen": True, "variants": {}}
     for v in variants:
         s, n = stat[v], max(1, stat[v]["n"])
         ru, de = per[v]["ru"], per[v]["de"]
         row = {"r1": round(s["r1"] / n, 3), "r5": round(s["r5"] / n, 3), "mrr": round(s["mrr"] / n, 3),
-               "r5_ru": round(ru[0] / max(1, ru[1]), 3), "r5_de": round(de[0] / max(1, de[1]), 3), "ms": s["ms"] // n}
+               "r5_ru": round(ru[0] / max(1, ru[1]), 3), "r5_de": round(de[0] / max(1, de[1]), 3),
+               "r1s": round(s["r1s"] / n, 3), "r5s": round(s["r5s"] / n, 3),
+               "pool": round(s["pool"] / n, 3) if v != "paperless" else None, "ms": s["ms"] // n}
         res["variants"][v] = row
-        print("%-10s %7.3f %7.3f %7.3f %8.3f %8.3f %8d" % (v, row["r1"], row["r5"], row["mrr"], row["r5_ru"],
-                                                         row["r5_de"], row["ms"]))
+        print("%-15s %6.3f %6.3f %6.3f %7.3f %7.3f %7.3f %6.3f %6s %6d" % (
+            v, row["r1"], row["r5"], row["mrr"], row["r5_ru"], row["r5_de"], row["r1s"], row["r5s"],
+            "-" if row["pool"] is None else "%.3f" % row["pool"], row["ms"]))
     with open(os.path.join(EVAL_DIR, "results.jsonl"), "a", encoding="utf-8") as f:
         f.write(json.dumps(res, ensure_ascii=False) + "\n")
     if real:
         print("\nreal questions, rank of the right document (0 = not in the top 10):")
-        print("  %-6s %s" % ("doc", " ".join("%-9s" % v for v in variants)))
+        print("  %-6s %s" % ("doc", " ".join("%-14s" % v for v in variants)))
         for q, d, ranks in real:
-            print("  %-6d %s %s" % (d, " ".join("%-9d" % ranks.get(v, 0) for v in variants), q))
+            print("  %-6d %s %s" % (d, " ".join("%-14d" % ranks.get(v, 0) for v in variants), q))
     if misses:
-        print("\nmisses (rerank30, top 5):")
-        for q, d, got in misses[:25]:
+        print("\nmisses (%s: neither the document nor a sibling in the top 5):" % base)
+        for q, d, got in misses[:30]:
             print("  doc %d: %s → %s" % (d, q, got))
 
 
@@ -1851,7 +1972,7 @@ def main():
             i = sys.argv.index("--eval-make")
             n = int(sys.argv[i + 1]) if len(sys.argv) > i + 1 and sys.argv[i + 1].isdigit() else 50
             return eval_make(n)
-        return eval_run()
+        return eval_run(sys.argv[sys.argv.index("--eval") + 1:])
     log("starting: paperless %s, model %s/%s, work hours %s, port %d" % (PL_URL or "-", AI_MODEL, EMBED_ID,
                                                                           WORK_HOURS, PORT))
     WRITER.start()
