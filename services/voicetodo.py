@@ -40,6 +40,8 @@ LIST = os.environ.get("VOICETODO_LIST") or "Дела"
 DATA = os.environ.get("VOICETODO_DATA_DIR") or "/Users/Shared/voicetodo"
 AI_URL = os.environ.get("VOICETODO_AI_URL") or "http://127.0.0.1:11434/v1/chat/completions"
 AI_MODEL = os.environ.get("VOICETODO_AI_MODEL") or "main-fast"
+# General questions: "main" (thinking) knows facts more reliably but takes ~4-6 s longer.
+CHAT_MODEL = os.environ.get("VOICETODO_CHAT_MODEL") or AI_MODEL
 NUMBERING = os.environ.get("VOICETODO_NUMBERING", "0") == "1"
 ASSIGNEE_TAG = os.environ.get("VOICETODO_ASSIGNEE_TAG", "1") == "1"
 QUICK_MIN = int(os.environ.get("VOICETODO_QUICK_MIN") or 15)
@@ -252,10 +254,10 @@ def parse_json_reply(raw):
         raise ValueError("%s — reply: %r" % (first, raw[:200]))
 
 
-def llm(user, max_tokens=700, system=None, timeout=120, temperature=0.2):
+def llm(user, max_tokens=700, system=None, timeout=120, temperature=0.2, model=None):
     messages = [{"role": "system", "content": system or SYSTEM}, {"role": "user", "content": user}]
     for attempt in (1, 2):
-        body = {"model": AI_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
+        body = {"model": model or AI_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
                 "response_format": {"type": "json_object"}}
         req = Request(AI_URL, data=json.dumps(body).encode("utf-8"),
                       headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local"})
@@ -1679,7 +1681,8 @@ def answer_chat(question, lang, c, acts):
     """General question: the local model; one web search when it asks for current facts."""
     ru = lang == "ru"
     base = "%s\nLanguage: %s\n%s\n\nQuestion: %s" % (now_line().split("\n")[0], lang, conv_text(c), question)
-    r = llm(base, max_tokens=500, system=CHAT_SYSTEM, temperature=0.3)
+    tokens = 500 if CHAT_MODEL == AI_MODEL else 2500      # a thinking model needs room to reason
+    r = llm(base, max_tokens=tokens, system=CHAT_SYSTEM, temperature=0.3, model=CHAT_MODEL)
     r = r if isinstance(r, dict) else {}
     query = r.get("search")
     if isinstance(query, str) and query.strip() and not r.get("ask_back"):
@@ -1691,7 +1694,7 @@ def answer_chat(question, lang, c, acts):
                               for i, h in enumerate(hits))
             r = llm("%s\n\nWeb search results for \"%s\", found just now:\n%s\n\nAnswer from these results and name the "
                     "source site briefly. If they do not answer it, say so. search must be null now."
-                    % (base, query, found), max_tokens=500, system=CHAT_SYSTEM, temperature=0.3)
+                    % (base, query, found), max_tokens=tokens, system=CHAT_SYSTEM, temperature=0.3, model=CHAT_MODEL)
             r = r if isinstance(r, dict) else {}
         else:
             if not SEARCH_URL:

@@ -281,6 +281,7 @@ CONFIG_KEYS=(
   VOICETODO_HA_URL
   VOICETODO_HA_TOKEN
   VOICETODO_SEARCH_URL
+  VOICETODO_CHAT_MODEL
   VOICETODO_BEEP
   VOICETODO_BEEP_END
   VOICETODO_BEEP_VOLUME
@@ -494,6 +495,7 @@ config_default() {
     VOICETODO_HA_URL)            echo "" ;;
     VOICETODO_HA_TOKEN)          echo "" ;;
     VOICETODO_SEARCH_URL)        echo "" ;;
+    VOICETODO_CHAT_MODEL)        echo "" ;;
     VOICETODO_AUDIO_OUT)         echo "Mac Studio Speakers" ;;
     VOICETODO_VOICE)             echo "" ;;
     VOICETODO_VOICE_DE)          echo "Anna (Premium)" ;;
@@ -694,6 +696,7 @@ config_hint() {
     VOICETODO_HA_URL)            echo "Home Assistant base URL for home questions (car, energy, appliances, weather), e.g. http://homeassistant.home.arpa:8123. Read only: states of the entities listed in VOICETODO_DATA_DIR/ha-entities.txt; the only service call is weather.get_forecasts (response only). Empty = no home questions" ;;
     VOICETODO_HA_TOKEN)          echo "Long-lived access token of a NON-admin Home Assistant user made for the assistant (Profile -> Security). Created by you in HA, never by setup.sh" ;;
     VOICETODO_SEARCH_URL)        echo "Own SearXNG base URL (JSON format enabled) for current facts in general questions, e.g. http://vm.home.arpa:8888. Only the short search query leaves the house, every one is logged (web search: ...). Empty = no web search" ;;
+    VOICETODO_CHAT_MODEL)        echo "Gateway model for general questions. Empty = VOICETODO_AI_MODEL (main-fast: about 3 s, now and then a wrong fact); main = thinking, about 4-6 s longer per answer, more reliable facts" ;;
     VOICETODO_AUDIO_OUT)         echo "Output device for the spoken answers (say -a; list: say -a '?'; the short beep plays on the system default output). Default 'Mac Studio Speakers'; empty = system default" ;;
     VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
     VOICETODO_VOICE_DE)          echo "Voice for answers in German (the Russian voice mangles whole German sentences; German words inside Russian answers are written in Cyrillic instead). Must be installed: say -v '?' | grep de_DE. Empty = always VOICETODO_VOICE" ;;

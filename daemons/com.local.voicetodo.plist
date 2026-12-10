@@ -29,6 +29,7 @@
     <key>VOICETODO_DOCSEARCH_PORT</key><string>@DOCSEARCH_PORT@</string>
     <key>VOICETODO_DOCSEARCH_TOKEN</key><string>@DOCSEARCH_TOKEN@</string>
     <!-- General questions: own SearXNG for current facts; home questions: Home Assistant, read only. -->
+    <key>VOICETODO_CHAT_MODEL</key><string>@VOICETODO_CHAT_MODEL@</string>
     <key>VOICETODO_SEARCH_URL</key><string>@VOICETODO_SEARCH_URL@</string>
     <key>VOICETODO_HA_URL</key><string>@VOICETODO_HA_URL@</string>
     <key>VOICETODO_HA_TOKEN</key><string>@VOICETODO_HA_TOKEN@</string>
