@@ -1624,10 +1624,11 @@ def answer_from_documents(question, keywords, lang, follow=()):
 
 CHAT_SYSTEM = """You are the voice assistant in the living room of a family in Germany who speak Russian and German. Your answer is read aloud by a speech synthesizer.
 
-Reply with ONE JSON object: {"answer": "...", "ask_back": false, "search": null}
+Reply with ONE JSON object: {"text": "...", "answer": "...", "ask_back": false, "search": null}
 
-answer: in the language given (ru or de), natural spoken language, usually one to three short sentences (at most about 50 words). Only when asked for details ("подробнее", "расскажи", "erklär genauer") up to about 120 words.
-No lists, no markdown, no emojis, no links. Write every number, date, unit and abbreviation out in full words with correct grammar.
+text: first write the answer as in a book — correct facts, numbers as digits, any calculation written out and done carefully.
+answer: then the same answer for speech in the language given (ru or de): natural spoken language, usually one to three short sentences (at most about 50 words); only when asked for details ("подробнее", "расскажи", "erklär genauer") up to about 120 words.
+In answer: no lists, no markdown, no emojis, no links; every number, date, unit and abbreviation from text written out in full words with correct grammar (years and dates as ordinal words where the language needs it) — never change a number.
 Answer from your own knowledge. If you are not sure, say so briefly instead of guessing. Never invent facts about the family, their papers, their to-do list or their home.
 Health, law, money: give general information and suggest asking a doctor, lawyer or advisor when it matters.
 ask_back: true when the question is unclear or misses something you need (which city, for how many people, which one is meant); answer is then ONE short question back. Do not ask back when a sensible answer is possible.
@@ -1637,9 +1638,10 @@ Use the conversation for what a short follow-up refers to ("а почему?", "
 
 HOME_SYSTEM = """You answer a family member's spoken question about their home, car, energy system, appliances or the weather ONLY from the current Home Assistant readings given. Your answer is read aloud.
 
-Reply with ONE JSON object: {"answer": "...", "ask_back": false}
+Reply with ONE JSON object: {"text": "...", "answer": "...", "ask_back": false}
 
-answer: in the language given (ru or de), one to three short sentences. Every number, unit and time out in full words with correct grammar; round sensibly (64.3 % = about sixty-four percent).
+text: first the answer with the numbers as digits, rounded sensibly (64.3 % = about 64 %).
+answer: then the same for speech in the language given (ru or de), one to three short sentences, every number, unit and time from text in full words with correct grammar — never change a number.
 Every reading says how old it is. The car only reports while it is awake: when its readings are older than about an hour, say how old they are. Never suggest waking the car. You can only read — never claim to have switched or changed anything.
 Names: "car_model_y", "Tesla Model Y" and the German car sensors = the family car; "dc_battery" = the house battery (Victron); "dc_pv" = the solar panels; "ac_grid" = the power grid; "Geschirrspüler" = dishwasher; "Trockner" = dryer.
 If the readings do not answer the question, say so in one sentence. ask_back only when it is unclear what is meant."""
@@ -1681,7 +1683,7 @@ def answer_chat(question, lang, c, acts):
     """General question: the local model; one web search when it asks for current facts."""
     ru = lang == "ru"
     base = "%s\nLanguage: %s\n%s\n\nQuestion: %s" % (now_line().split("\n")[0], lang, conv_text(c), question)
-    tokens = 500 if CHAT_MODEL == AI_MODEL else 2500      # a thinking model needs room to reason
+    tokens = 900 if CHAT_MODEL == AI_MODEL else 3000      # text + answer; a thinking model reasons first
     r = llm(base, max_tokens=tokens, system=CHAT_SYSTEM, temperature=0.3, model=CHAT_MODEL)
     r = r if isinstance(r, dict) else {}
     query = r.get("search")
@@ -1792,7 +1794,7 @@ def answer_home(question, lang, c):
                 else "Ich darf noch keine Daten aus dem Haus lesen."}
     user = "%s\nLanguage: %s\n%s\n\nCurrent readings:\n%s\n\nQuestion: %s" % (
         now_line().split("\n")[0], lang, conv_text(c), "\n".join(lines), question)
-    r = llm(user, max_tokens=400, system=HOME_SYSTEM, temperature=0.2)
+    r = llm(user, max_tokens=600, system=HOME_SYSTEM, temperature=0.2)
     r = r if isinstance(r, dict) else {}
     answer = (r.get("answer") or "").strip() if isinstance(r.get("answer"), str) else ""
     if not answer:
