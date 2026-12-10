@@ -278,6 +278,9 @@ CONFIG_KEYS=(
   VOICETODO_PAUSE_IN_CALLS
   VOICETODO_CALENDARS
   VOICETODO_PAPERLESS
+  VOICETODO_HA_URL
+  VOICETODO_HA_TOKEN
+  VOICETODO_SEARCH_URL
   VOICETODO_BEEP
   VOICETODO_BEEP_END
   VOICETODO_BEEP_VOLUME
@@ -488,6 +491,9 @@ config_default() {
     VOICETODO_TV_SECTOR)         echo 30 ;;
     VOICETODO_DIR_TOL)           echo 50 ;;
     VOICETODO_VOICE_SAME)        echo 0.25 ;;
+    VOICETODO_HA_URL)            echo "" ;;
+    VOICETODO_HA_TOKEN)          echo "" ;;
+    VOICETODO_SEARCH_URL)        echo "" ;;
     VOICETODO_AUDIO_OUT)         echo "Mac Studio Speakers" ;;
     VOICETODO_VOICE)             echo "" ;;
     VOICETODO_VOICE_DE)          echo "Anna (Premium)" ;;
@@ -685,6 +691,9 @@ config_hint() {
     VOICETODO_TV_SECTOR)         echo "After 'learn the TV direction' (POST /api/calibrate-tv), wake words from the TV ± this many degrees are ignored (default 30)" ;;
     VOICETODO_DIR_TOL)           echo "During a command, speech more than this many degrees away from the wake-word speaker is checked against the speaker's voice; another voice there (TV, someone else) counts as a pause, so the command ends; 0 = off (default 50)" ;;
     VOICETODO_VOICE_SAME)        echo "Voice check: speaker-embedding similarity at or above this = the same person (who just moved); lower = more of the own voice kept, more TV let through; 0 = no voice check, then only the learned TV direction cuts (default 0.25)" ;;
+    VOICETODO_HA_URL)            echo "Home Assistant base URL for home questions (car, energy, appliances, weather), e.g. http://homeassistant.home.arpa:8123. Read only: states of the entities listed in VOICETODO_DATA_DIR/ha-entities.txt; the only service call is weather.get_forecasts (response only). Empty = no home questions" ;;
+    VOICETODO_HA_TOKEN)          echo "Long-lived access token of a NON-admin Home Assistant user made for the assistant (Profile -> Security). Created by you in HA, never by setup.sh" ;;
+    VOICETODO_SEARCH_URL)        echo "Own SearXNG base URL (JSON format enabled) for current facts in general questions, e.g. http://vm.home.arpa:8888. Only the short search query leaves the house, every one is logged (web search: ...). Empty = no web search" ;;
     VOICETODO_AUDIO_OUT)         echo "Output device for the spoken answers (say -a; list: say -a '?'; the short beep plays on the system default output). Default 'Mac Studio Speakers'; empty = system default" ;;
     VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
     VOICETODO_VOICE_DE)          echo "Voice for answers in German (the Russian voice mangles whole German sentences; German words inside Russian answers are written in Cyrillic instead). Must be installed: say -v '?' | grep de_DE. Empty = always VOICETODO_VOICE" ;;
@@ -3701,6 +3710,15 @@ ensure_voicetodo_dirs() {
   /bin/chmod 2775 "$d" "$d/run"
   # launchd opens the agent's log as the session user — it has to exist and be writable.
   [ -f "$LOG_DIR/voicetodo-bridge.log" ] || /usr/bin/install -m 660 -o "${VOICETODO_SESSION_USER:-colima-svc}" -g staff /dev/null "$LOG_DIR/voicetodo-bridge.log"
+  # Which Home Assistant entities the assistant may read (home questions). Created once,
+  # never overwritten: the list is yours to edit, it is read on every question.
+  if [ ! -f "$d/ha-entities.txt" ]; then
+    printf '%s\n' "# Home Assistant entity ids the voice assistant may READ, one per line (# = comment)." \
+      "# Only state + unit go to the model (weather: temperature, humidity, wind, clouds) - never" \
+      "# other attributes. Changes apply to the next question, no restart." >"$d/ha-entities.txt"
+    /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d/ha-entities.txt"
+    /bin/chmod 664 "$d/ha-entities.txt"
+  fi
 }
 
 remove_voicetodo_bridge() {

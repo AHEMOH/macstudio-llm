@@ -82,8 +82,8 @@ CHUNK = 320                 # 10 ms of 16 kHz 16-bit mono
 WAIT_SPEECH_SEC = 4.0       # after the beep: give up when nobody speaks
 END_SILENCE_SEC = 0.9       # this much silence after speech ends the command
 MAX_COMMAND_SEC = 12.0
-FOLLOW_WAIT_SEC = 7.0       # after a question of the assistant: wait this long for the reply
-MAX_FOLLOW = 3              # questions in a row answered without the wake word
+FOLLOW_WAIT_SEC = 7.0       # after every answer: wait this long for a reply / follow-up
+MAX_FOLLOW = 6              # turns in a row without the wake word
 VAD_ON = 0.5
 
 
@@ -543,8 +543,17 @@ class Voice:
 SPK = None          # Voice, set in main()
 
 
-def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
+def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None, speaker=None, follow=False):
     """After the beep: wait for speech, then record until the pause. → PCM bytes or None.
+
+    speaker: a dict carried through one conversation. The wake-word turn fills it (the
+    speaker's voice, direction and the places they moved to); a follow-up turn (follow=True,
+    no wake word) starts with it, so direction and voice are checked from the first word, and
+    is dropped (None) when it was not the speaker — after an answer people often go on talking
+    in the room (user, 2026-12-10): the kept speech (>= 0.6 s) is another voice, or another
+    voice was heard elsewhere and less than 0.6 s of the speaker's. When the speaker talks
+    first and someone joins, only the speaker's part is kept; the service then decides whether
+    it was meant for the assistant.
 
     Seen 2026-12-09 13:36: "что мне сегодня нужно сделать?", then the TV talked on, no pause
     came, the recording ran to MAX_COMMAND_SEC and the TV lines went to the model. Now:
@@ -566,10 +575,18 @@ def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
     t_start, head, own_end, first = None, 0, 0, []
     own, held, ref = bytearray(), bytearray(), None      # own voiced audio, unchecked other-direction audio
     foreign, foreign_at, held_at, homes = 0.0, None, None, []   # homes: where the speaker moved to
+    others, voiced = 0.0, []            # other voices outside the TV sector; offsets of voiced frames
     wake = wake_angles or []
     who = circ_mode(wake) if len(wake) >= 3 else None
     tv = tv_angle()
     spk = SPK if SPK is not None and SPK.ex is not None else None
+    speaker = speaker if speaker is not None else {}
+    known = speaker.get("emb") if spk is not None else None    # the speaker's voice from an earlier turn
+    if known is not None:
+        ref = (200 * CHUNK, known)      # never recomputed from this turn's audio
+    if speaker.get("who") is not None:
+        who = speaker["who"]
+    homes += speaker.get("homes") or []
 
     def speech():
         nonlocal silence, own_end
@@ -595,13 +612,15 @@ def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
 
     def settle():
         """Decide the held audio; True = it was the speaker (keep listening)."""
-        nonlocal foreign, foreign_at
+        nonlocal foreign, foreign_at, others
         verdict = check()
         if verdict is None or verdict:
             speech()
         else:
             foreign += len(held) / (100.0 * CHUNK)
             foreign_at = held_at if foreign_at is None else foreign_at
+            if held_at is None or tv is None or circ_dist(held_at, tv) > TV_SECTOR:
+                others += len(held) / (100.0 * CHUNK)
         del held[:]
         return verdict is None or verdict
 
@@ -613,6 +632,7 @@ def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
         p = vad.process_10ms(b)
         now = time.time()
         if p >= VAD_ON:
+            voiced.append((len(pcm) - len(b), len(b)))
             a = latest_angle(doa)
             if started and who is None:
                 if now - t_start < 1.0:
@@ -623,7 +643,7 @@ def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
             in_tv = a is not None and tv is not None and circ_dist(a, tv) <= TV_SECTOR
             off = (a is not None and DIR_TOL > 0 and who is not None and circ_dist(a, who) > DIR_TOL
                    and all(circ_dist(a, h) > DIR_TOL for h in homes))
-            can_check = spk is not None and len(own) >= 50 * CHUNK
+            can_check = spk is not None and (known is not None or len(own) >= 50 * CHUNK)
             if not started:
                 if in_tv:                   # the TV talking after the beep does not start a command
                     foreign += 0.01
@@ -672,12 +692,33 @@ def record(mic, wait=WAIT_SPEECH_SEC, doa=None, wake_angles=None):
                 log("command: no pause within %d s (speaker at %s°)" % (
                     MAX_COMMAND_SEC, "?" if who is None else "%d" % who))
             tail = min(len(pcm), own_end + 25 * CHUNK) if foreign >= 0.3 else len(pcm)   # + 0.25 s
+            v = b"".join(pcm[o:o + n] for o, n in voiced if head <= o < tail)[:300 * CHUNK] if follow else b""
+            if follow and others >= 0.3 and len(v) < 60 * CHUNK:
+                log("follow-up ignored: %.1f s of another voice in the room, too little of the speaker's" % others)
+                return None
+            if follow and known is not None:
+                e = spk.emb(v) if len(v) >= 60 * CHUNK else None
+                if e is not None:
+                    sim = spk.similarity(known, e)
+                    if sim < VOICE_SAME:
+                        log("follow-up ignored: another voice (similarity %.2f, %.1f s of speech)" % (
+                            sim, len(v) / (100.0 * CHUNK)))
+                        return None
+                    log("follow-up: the speaker's voice (similarity %.2f)" % sim)
+            if spk is not None and len(own) >= 50 * CHUNK and len(own) > speaker.get("n", 0) and \
+                    speaker.get("n", 0) < 150 * CHUNK:
+                e = spk.emb(bytes(own[:200 * CHUNK]))      # the reference for the next turns
+                if e is not None:
+                    speaker["emb"], speaker["n"] = e, len(own)
+            speaker["who"], speaker["homes"] = who, homes
             return bytes(pcm[head:tail])
 
 
 def handle(mic, arr, doa):
-    """One wake word → one command, plus the replies to the assistant's questions ("Удалить
-    …?") without the wake word. Returns after the last answer was spoken."""
+    """One wake word → one command, then a conversation without the wake word: after every
+    answer FOLLOW_WAIT_SEC for a reply or a follow-up question, at most MAX_FOLLOW turns. Only
+    the speaker's own voice counts there (record), and the service drops what is not meant for
+    the assistant. Returns after the last answer was spoken."""
     angles = doa.recent(1.5)
     here = circ_mean(angles)
     tv = tv_angle()
@@ -689,24 +730,30 @@ def handle(mic, arr, doa):
         return
     log("wake word (direction %s)" % ("%d°" % here if here is not None else "?"))
     docsearch_busy()
+    speaker, asked = {}, False
     for turn in range(MAX_FOLLOW + 1):
         if turn:
-            mic.drain()                     # the spoken question itself is not the reply
-            log("question asked: listening for the reply without the wake word")
+            mic.drain()                     # the spoken answer itself is not the reply
+            docsearch_busy()
+            log(("question asked: listening for the reply" if asked else "answer given: listening for a follow-up")
+                + " without the wake word")
         arr.mono(Array.RECORDING)
         beep()
-        pcm = record(mic, FOLLOW_WAIT_SEC if turn else WAIT_SPEECH_SEC, doa, angles)
+        pcm = record(mic, FOLLOW_WAIT_SEC if turn else WAIT_SPEECH_SEC, doa, angles, speaker, follow=bool(turn))
         if not pcm:
-            log("no reply" if turn else "no command followed")
+            log(("no reply" if asked else "no follow-up") if turn else "no command followed")
             return
-        r = command(pcm, arr)
+        r = command(pcm, arr, follow=bool(turn))
         if not (r and r.get("expect_reply")):
             return
+        asked = r.get("listen") == "question"
 
 
-def command(pcm, arr):
-    """Recorded speech → transcript → voicetodo service → spoken answer. → the reply or None."""
-    beep(BEEP_END)                      # "got it" — the thinking pause is no longer silent
+def command(pcm, arr, follow=False):
+    """Recorded speech → transcript → voicetodo service → spoken answer. → the reply or None.
+    follow: heard without the wake word after an answer; the service may drop it silently."""
+    if not follow:
+        beep(BEEP_END)                  # "got it" — the thinking pause is no longer silent
     arr.led(Array.LED_THINK)
     try:
         text = transcribe(pcm)
@@ -718,11 +765,13 @@ def command(pcm, arr):
         log("empty transcript")
         return None
     log("heard: %s" % text)
-    # Document questions take a while: say so instead of leaving a long silence.
-    waiting = threading.Timer(4.0, lambda: say("Секунду, ищу."))
+    # Document and web questions take a while: say so instead of leaving a long silence.
+    waiting = threading.Timer(4.0, lambda: say("Секунду."))
     waiting.daemon = True
     waiting.start()
     body = {"text": text, "source": "wohnzimmer"}
+    if follow:
+        body["follow"] = True
     vol = get_volume()
     if vol is not None:
         body["volume"] = vol              # lets the service answer "громче" / "какая громкость"

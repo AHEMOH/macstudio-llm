@@ -53,6 +53,12 @@ DOCSEARCH = os.environ.get("VOICETODO_DOCSEARCH", "0") == "1"
 DOCSEARCH_URL = "http://127.0.0.1:%s" % (os.environ.get("VOICETODO_DOCSEARCH_PORT") or "8767")
 DOCSEARCH_TOKEN = os.environ.get("VOICETODO_DOCSEARCH_TOKEN") or ""
 DOC_MAX = 6          # documents per answer
+# General questions: the local model first; only when current facts are needed one short query
+# goes to the own SearXNG (empty = no web search). Home questions read Home Assistant states
+# (entities listed in DATA/ha-entities.txt) — never a service call except weather.get_forecasts.
+SEARCH_URL = (os.environ.get("VOICETODO_SEARCH_URL") or "").strip().rstrip("/")
+HA_URL = (os.environ.get("VOICETODO_HA_URL") or "").strip().rstrip("/")
+HA_TOKEN = (os.environ.get("VOICETODO_HA_TOKEN") or "").strip()
 SCAN_SEC = 60          # full scan at least this often, besides the bridge's change counter
 UNDO_MIN = 15          # "undo" only reaches entries added within this many minutes
 CONV_SEC = 300         # conversation memory per place: follow-ups within 5 minutes
@@ -154,7 +160,7 @@ def events(day_from, day_to):
 SYSTEM = """You keep a family's shared to-do list (Apple Reminders). People speak Russian, German or both mixed in one sentence. Speech recognition often writes German words in Cyrillic letters ("рейфенвексель" = "Reifenwechsel", "термин" = "Termin", "штойерэрклерунг" = "Steuererklärung") and sometimes mishears words.
 
 Reply with ONE JSON object only:
-{"intent": "add|update|next|agenda|docs|list|done|delete|undo|restore|yes|no|ask|volume|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "delete": [], "restore": [], "from": null, "to": null, "keywords": [], "question": null, "reply": null, "volume": null}
+{"intent": "add|update|next|agenda|docs|list|done|delete|undo|restore|yes|no|ask|volume|home|chat|none", "lang": "ru|de", "tasks": [{"title": "...", "urgency": 1, "minutes": 10, "due": null, "time": null, "assignee": null, "why": "..."}], "update": [], "done": [], "delete": [], "restore": [], "from": null, "to": null, "keywords": [], "question": null, "reply": null, "volume": null}
 
 intent:
 - add: the input names one or more things to do, remember or buy. Every separate task is one entry in "tasks".
@@ -172,7 +178,10 @@ intent:
 - ask: the input is about the list, but which task or what is meant stays unclear also with the conversation (e.g. "удали напоминание" and several fit). "reply" = one short question back in the input's language.
 - volume: asks to make the assistant's speaker louder or quieter, to set or to tell its volume ("сделай громче", "потише", "громкость на семьдесят", "Lautstärke auf fünfzig", "какая сейчас громкость").
   "volume" = {"set": 0-100} for a number ("на полную" = 100), {"step": 1} louder, {"step": -1} quieter (2 or -2 for "намного", "viel"), {} to tell the current volume.
-- none: anything else — TV or background talk, unclear fragments, questions that are not about the list. Never invent a task.
+- home: a question about the family's home, car, energy or weather now or soon — the car's battery, range, locks or charging, the house battery, the solar panels, power from the grid, the dishwasher or dryer, a lamp or blind, the weather or the forecast. "question" = the question in full words.
+  Examples: "сколько заряда у машины", "закрыта ли машина", "какая завтра погода", "когда закончит посудомойка", "wie viel liefert die Solaranlage".
+- chat: any other question or request addressed to the assistant — general knowledge, advice, explanations, calculations, conversions, recipes, news, opening hours, prices in shops, small talk with the assistant, and things it cannot do (timers, music, calls). "question" = the question in full words, completed from the conversation ("а почему?" right after an answer = why exactly that).
+- none: TV or background talk, unclear fragments, people talking to each other, anything not addressed to the assistant. Never invent a task.
 Speech recognition sometimes puts a stray English word in front ("Oh", "The", "So") — ignore it.
 
 Task fields:
@@ -211,6 +220,12 @@ Input: "когда мы покупали колёса для машины и з�
 {"intent": "docs", "lang": "ru", "tasks": [], "done": [], "question": "Когда мы покупали колёса для машины и сколько они стоили?", "keywords": ["Reifen", "Winterreifen", "Kompletträder", "Felgen", "Reifenwechsel"]}
 Input: "сделай так, чтобы тебя было лучше слышно"
 {"intent": "volume", "lang": "ru", "tasks": [], "done": [], "volume": {"step": 1}}
+Input: "кто написал «Войну и мир»?"
+{"intent": "chat", "lang": "ru", "tasks": [], "done": [], "question": "Кто написал «Войну и мир»?"}
+Input: "сколько заряда у машины?"
+{"intent": "home", "lang": "ru", "tasks": [], "done": [], "question": "Сколько заряда у машины?"}
+Input: "поставь таймер на десять минут"
+{"intent": "chat", "lang": "ru", "tasks": [], "done": [], "question": "Поставь таймер на десять минут."}
 Input: "…и тогда он сказал, что всё будет хорошо"
 {"intent": "none", "lang": "ru", "tasks": [], "done": []}"""
 
@@ -237,10 +252,10 @@ def parse_json_reply(raw):
         raise ValueError("%s — reply: %r" % (first, raw[:200]))
 
 
-def llm(user, max_tokens=700, system=None, timeout=120):
+def llm(user, max_tokens=700, system=None, timeout=120, temperature=0.2):
     messages = [{"role": "system", "content": system or SYSTEM}, {"role": "user", "content": user}]
     for attempt in (1, 2):
-        body = {"model": AI_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": 0.2,
+        body = {"model": AI_MODEL, "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
                 "response_format": {"type": "json_object"}}
         req = Request(AI_URL, data=json.dumps(body).encode("utf-8"),
                       headers={"Content-Type": "application/json", "Authorization": "Bearer sk-local"})
@@ -284,7 +299,7 @@ def now_line():
                mon, mon + datetime.timedelta(days=6)))
 
 
-def ask(text, items, mode, context=None):
+def ask(text, items, mode, context=None, follow=False):
     """mode 'command' (anything spoken) | 'add' (caller says: this is a task) |
     'assess' (an entry typed or dictated straight into Reminders). context = lines about
     the conversation so far (context_lines)."""
@@ -297,6 +312,8 @@ def ask(text, items, mode, context=None):
         lines += ["", "The caller already knows this is something to put on the list: intent is add."]
     lines += context or []
     lines += ["", "Input: " + text.strip()]
+    if follow:
+        lines += ["", FOLLOW_RULE]
     r = llm("\n".join(lines))
     if not isinstance(r, dict):
         raise ValueError("LLM reply is not an object")
@@ -307,6 +324,18 @@ def ask(text, items, mode, context=None):
     if r.get("lang") not in ("ru", "de"):
         r["lang"] = "ru"
     return r
+
+
+FOLLOW_RULE = """This input was heard WITHOUT the wake word, in the seconds after the assistant's last answer, while people in the room may be talking to each other. Decide first whether it is meant for the assistant and add "addressed": true or false to the JSON.
+addressed true ONLY for a clear request or question to the assistant: the answer to the assistant's own question, a follow-up on its last answer (how much, when, why, which one, tell more), or a new clear command or question for it.
+addressed false (and intent none) for: people talking to each other, comments or reactions to the answer, agreeing or arguing with someone in the room, thanks, "ok" or "понятно", unfinished or unclear fragments, TV, and whenever you are not sure.
+Not addressed, for example:
+"ну вот, видишь, я же говорил"
+"интересно, а я думала дороже"
+"спасибо, понятно"
+"давай потом посмотрим"
+"na siehst du, hab ich doch gesagt"
+"""
 
 
 def due_hint(it):
@@ -1064,9 +1093,9 @@ def volume_answer(req, now, lang):
     return {"intent": "volume", "speech": speech % level, "volume": new}
 
 
-def do_command(text, source, mode="command", forced=None, volume=None):
+def do_command(text, source, mode="command", forced=None, volume=None, follow=False):
     with CMD_LOCK:
-        r = _do_command(text, source, mode, forced, volume)
+        r = _do_command(text, source, mode, forced, volume, follow)
     r.setdefault("lang", LAST_LANG[0])
     return r
 
@@ -1074,7 +1103,7 @@ def do_command(text, source, mode="command", forced=None, volume=None):
 LAST_LANG = ["ru"]
 
 
-def _do_command(text, source, mode, forced, volume=None):
+def _do_command(text, source, mode, forced, volume=None, follow=False):
     c = conv(source)
     pend = c["pending"]
     yn = yes_no(text) if pend and mode == "command" and not forced else None
@@ -1089,7 +1118,13 @@ def _do_command(text, source, mode, forced, volume=None):
     elif yn:                       # a plain "да" / "нет" needs no LLM
         r = {"intent": yn, "lang": pend["lang"]}
     elif not vc:
-        r = ask(text, items, mode, context_lines(c, trash) if mode == "command" else None)
+        r = ask(text, items, mode, context_lines(c, trash) if mode == "command" else None, follow)
+    if follow and not yn and not vc and r.get("addressed") is not True:
+        # Heard without the wake word right after an answer, but not meant for the assistant:
+        # people talking in the room, a comment on the answer, thanks (user wish 2026-12-10).
+        # Dropped silently; an open question stays as if nothing had been said.
+        log("follow-up ignored, not for the assistant: %s" % text[:200])
+        return {"intent": "none", "speech": "", "ignored": True, "expect_reply": False}
     intent, lang = r.get("intent"), r["lang"]
     LAST_LANG[0] = lang
     if pend and intent == "delete":
@@ -1104,7 +1139,12 @@ def _do_command(text, source, mode, forced, volume=None):
         log("volume (%s): %s -> %s" % (source, volume, out.get("volume", "unchanged")))
     else:
         out = run_intent(r, text, items, trash, c, lang, source, acts)
-    out["expect_reply"] = bool(c["pending"]) or out.get("intent") == "ask"
+    # After every spoken answer the living room listens a few seconds more without the wake
+    # word (user wish 2026-12-10): "question" = the assistant asked something, "open" = a
+    # follow-up may come. The listener only takes the speaker's own voice there.
+    asked = bool(c["pending"]) or out.get("intent") == "ask" or bool(out.pop("ask_back", False))
+    out["expect_reply"] = asked or bool(out.get("speech")) and intent != "none"
+    out["listen"] = "question" if asked else "open"
     if intent != "none":
         c["turns"].append({"ts": time.time(), "user": text, "said": out.get("speech") or "", "acts": acts})
         conv_save()
@@ -1147,6 +1187,10 @@ def run_intent(r, text, items, trash, c, lang, source, acts):
                                     recent_docs(c))
         acts += [{"op": "answered from document %s" % d["id"], "title": d["title"]} for d in (out.get("docs") or [])[:2]]
         return out
+    if intent == "chat":
+        return answer_chat(r.get("question") or text, lang, c, acts)
+    if intent == "home":
+        return answer_home(r.get("question") or text, lang, c)
     if intent == "list":
         return {"intent": "list", "speech": say_list(items, lang), "items": public(items)}
     if intent == "done":
@@ -1574,6 +1618,186 @@ def answer_from_documents(question, keywords, lang, follow=()):
                      if found and (not used or d["id"] in used)]}
 
 
+# --- general questions, web search, home ------------------------------------------------
+
+CHAT_SYSTEM = """You are the voice assistant in the living room of a family in Germany who speak Russian and German. Your answer is read aloud by a speech synthesizer.
+
+Reply with ONE JSON object: {"answer": "...", "ask_back": false, "search": null}
+
+answer: in the language given (ru or de), natural spoken language, usually one to three short sentences (at most about 50 words). Only when asked for details ("подробнее", "расскажи", "erklär genauer") up to about 120 words.
+No lists, no markdown, no emojis, no links. Write every number, date, unit and abbreviation out in full words with correct grammar.
+Answer from your own knowledge. If you are not sure, say so briefly instead of guessing. Never invent facts about the family, their papers, their to-do list or their home.
+Health, law, money: give general information and suggest asking a doctor, lawyer or advisor when it matters.
+ask_back: true when the question is unclear or misses something you need (which city, for how many people, which one is meant); answer is then ONE short question back. Do not ask back when a sensible answer is possible.
+search: only when a good answer needs current facts you cannot know (news, today's events, opening hours, current prices, results, weather elsewhere, anything after your training data): a short web search query, without any personal details (no family names, addresses, numbers or document contents); answer is null then. Otherwise null.
+You cannot set timers or alarms, play music, call anyone or switch devices: say so in one sentence and offer what you can do (put it on the to-do list, answer a question).
+Use the conversation for what a short follow-up refers to ("а почему?", "und wann?")."""
+
+HOME_SYSTEM = """You answer a family member's spoken question about their home, car, energy system, appliances or the weather ONLY from the current Home Assistant readings given. Your answer is read aloud.
+
+Reply with ONE JSON object: {"answer": "...", "ask_back": false}
+
+answer: in the language given (ru or de), one to three short sentences. Every number, unit and time out in full words with correct grammar; round sensibly (64.3 % = about sixty-four percent).
+Every reading says how old it is. The car only reports while it is awake: when its readings are older than about an hour, say how old they are. Never suggest waking the car. You can only read — never claim to have switched or changed anything.
+Names: "car_model_y", "Tesla Model Y" and the German car sensors = the family car; "dc_battery" = the house battery (Victron); "dc_pv" = the solar panels; "ac_grid" = the power grid; "Geschirrspüler" = dishwasher; "Trockner" = dryer.
+If the readings do not answer the question, say so in one sentence. ask_back only when it is unclear what is meant."""
+
+
+def conv_text(c):
+    """The conversation of the last minutes for the answering prompts."""
+    if not c["turns"]:
+        return "Conversation so far: (none)"
+    out = ["Conversation so far, oldest first:"]
+    for t in c["turns"]:
+        hm = time.strftime("%H:%M", time.localtime(t["ts"]))
+        out.append("[%s] Person: %s" % (hm, t["user"]))
+        out.append("[%s] Assistant: %s" % (hm, t["said"] or "(no answer)"))
+    return "\n".join(out)
+
+
+def web_search(query, n=5):
+    """Own SearXNG (JSON API) → [{title, site, text}] or None. Only the query leaves the house."""
+    url = "%s/search?%s" % (SEARCH_URL, urlencode({"q": query, "format": "json", "language": "auto",
+                                                  "safesearch": 1}))
+    log("web search: %s" % query)
+    try:
+        with urlopen(Request(url, headers={"Accept": "application/json", "User-Agent": "voicetodo"}), timeout=10) as r:
+            d = json.loads(r.read().decode("utf-8", "replace"))
+    except (URLError, socket.timeout, ConnectionError, ValueError) as e:
+        log("web search failed: %s" % getattr(e, "reason", e))
+        return None
+    out = [{"title": "", "site": "", "text": str(a)} for a in (d.get("answers") or [])[:2]]
+    for h in (d.get("results") or [])[:n]:
+        text = " ".join((h.get("content") or "").split())[:400]
+        if text or h.get("title"):
+            out.append({"title": (h.get("title") or "").strip(), "site": urlparse(h.get("url") or "").netloc,
+                        "text": text})
+    return out[:n]
+
+
+def answer_chat(question, lang, c, acts):
+    """General question: the local model; one web search when it asks for current facts."""
+    ru = lang == "ru"
+    base = "%s\nLanguage: %s\n%s\n\nQuestion: %s" % (now_line().split("\n")[0], lang, conv_text(c), question)
+    r = llm(base, max_tokens=500, system=CHAT_SYSTEM, temperature=0.3)
+    r = r if isinstance(r, dict) else {}
+    query = r.get("search")
+    if isinstance(query, str) and query.strip() and not r.get("ask_back"):
+        query = " ".join(query.split())[:200]
+        acts.append({"op": "searched the web", "title": query})
+        hits = web_search(query) if SEARCH_URL else None
+        if hits:
+            found = "\n".join("[#%d] %s%s\n%s" % (i + 1, h["title"], " (%s)" % h["site"] if h["site"] else "", h["text"])
+                              for i, h in enumerate(hits))
+            r = llm("%s\n\nWeb search results for \"%s\", found just now:\n%s\n\nAnswer from these results and name the "
+                    "source site briefly. If they do not answer it, say so. search must be null now."
+                    % (base, query, found), max_tokens=500, system=CHAT_SYSTEM, temperature=0.3)
+            r = r if isinstance(r, dict) else {}
+        else:
+            if not SEARCH_URL:
+                log("chat: the model wanted a web search (%s), but VOICETODO_SEARCH_URL is not set" % query)
+            r = {"answer": "Актуальные данные я сейчас проверить не могу." if ru
+                 else "Aktuelle Daten kann ich gerade nicht nachsehen."}
+    answer = (r.get("answer") or "").strip() if isinstance(r.get("answer"), str) else ""
+    if not answer:
+        answer = "Не знаю, что ответить." if ru else "Darauf habe ich keine Antwort."
+    log("chat answer%s: %s" % (" (asks back)" if r.get("ask_back") else "", answer[:200]))
+    return {"intent": "chat", "lang": lang, "speech": answer, "ask_back": bool(r.get("ask_back"))}
+
+
+HA_ENTITIES_FILE = os.path.join(DATA, "ha-entities.txt")
+WEATHER_ATTRS = ("temperature", "apparent_temperature", "humidity", "wind_speed", "cloud_coverage")
+
+
+def ha_request(path, body=None, timeout=10):
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = Request(HA_URL + path, data=data, method="POST" if data is not None else "GET",
+                  headers={"Authorization": "Bearer " + HA_TOKEN, "Content-Type": "application/json"})
+    with urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def ha_allowed():
+    """Entity ids the assistant may read: DATA/ha-entities.txt, one per line, # = comment.
+    Read on every question — an edit needs no restart."""
+    try:
+        with open(HA_ENTITIES_FILE, encoding="utf-8") as f:
+            return {l.split("#")[0].strip() for l in f if l.split("#")[0].strip()}
+    except OSError:
+        return set()
+
+
+def _age(iso):
+    try:
+        t = datetime.datetime.fromisoformat(iso)
+        m = int((datetime.datetime.now(datetime.timezone.utc) - t).total_seconds() // 60)
+    except (TypeError, ValueError):
+        return "age unknown"
+    return "just now" if m < 2 else "%d min ago" % m if m < 120 else "%d h ago" % (m // 60)
+
+
+def home_readings():
+    """Current states of the allowed entities as prompt lines — state and unit only (weather:
+    a few plain weather attributes), never other attributes (the car tracker's coordinates)."""
+    allowed = ha_allowed()
+    lines, weather = [], []
+    for st in ha_request("/api/states"):
+        eid = st.get("entity_id") or ""
+        if eid not in allowed:
+            continue
+        a = st.get("attributes") or {}
+        unit = a.get("unit_of_measurement") or ""
+        extra = ""
+        if eid.startswith("weather."):
+            weather.append(eid)
+            extra = ", ".join("%s %s" % (k, a[k]) for k in WEATHER_ATTRS if a.get(k) is not None)
+            extra = " (%s)" % extra if extra else ""
+        lines.append("%s: %s%s%s — updated %s" % (a.get("friendly_name") or eid, st.get("state"),
+                                                  " " + unit if unit else "", extra, _age(st.get("last_updated"))))
+    for eid in weather[:1]:
+        # the one service call allowed: a response-only forecast, changes nothing
+        for kind, n in (("hourly", 12), ("daily", 4)):
+            try:
+                d = ha_request("/api/services/weather/get_forecasts?return_response",
+                               {"entity_id": eid, "type": kind}, timeout=10)
+                fc = (((d.get("service_response") or {}).get(eid) or {}).get("forecast") or [])[:n]
+            except (URLError, socket.timeout, ConnectionError, ValueError) as e:
+                log("home: %s forecast failed (%s)" % (kind, getattr(e, "reason", e)))
+                continue
+            for f in fc:
+                lines.append("Forecast %s %s: %s, %s°%s%s" % (
+                    kind, (f.get("datetime") or "")[:16].replace("T", " "), f.get("condition"), f.get("temperature"),
+                    " / low %s°" % f["templow"] if f.get("templow") is not None else "",
+                    ", rain %s mm" % f["precipitation"] if f.get("precipitation") else ""))
+    return lines
+
+
+def answer_home(question, lang, c):
+    ru = lang == "ru"
+    if not (HA_URL and HA_TOKEN):
+        return {"intent": "home", "lang": lang, "speech": "Данные дома пока не подключены." if ru
+                else "Die Daten aus dem Haus sind noch nicht angebunden."}
+    try:
+        lines = home_readings()
+    except (URLError, socket.timeout, ConnectionError, ValueError) as e:
+        log("home: Home Assistant not reachable (%s)" % getattr(e, "reason", e))
+        return {"intent": "home", "lang": lang, "speech": "Дом сейчас не отвечает." if ru
+                else "Das Haus antwortet gerade nicht."}
+    if not lines:
+        log("home: no readable entities (%s empty?)" % HA_ENTITIES_FILE)
+        return {"intent": "home", "lang": lang, "speech": "Мне пока не открыты данные дома." if ru
+                else "Ich darf noch keine Daten aus dem Haus lesen."}
+    user = "%s\nLanguage: %s\n%s\n\nCurrent readings:\n%s\n\nQuestion: %s" % (
+        now_line().split("\n")[0], lang, conv_text(c), "\n".join(lines), question)
+    r = llm(user, max_tokens=400, system=HOME_SYSTEM, temperature=0.2)
+    r = r if isinstance(r, dict) else {}
+    answer = (r.get("answer") or "").strip() if isinstance(r.get("answer"), str) else ""
+    if not answer:
+        answer = "Не нашла это в данных дома." if ru else "Das finde ich in den Daten aus dem Haus nicht."
+    log("home answer (%d readings): %s" % (len(lines), answer[:200]))
+    return {"intent": "home", "lang": lang, "speech": answer, "ask_back": bool(r.get("ask_back"))}
+
+
 def public(items):
     return [{"title": it["title"], "priority": it.get("priority"), "due": it.get("due"),
              "notes": it.get("notes")} for it in items]
@@ -1648,7 +1872,8 @@ class Handler(BaseHTTPRequestHandler):
             # only the living-room listener sends its speakers' volume: it can apply a new one
             vol = b.get("volume")
             vol = int(vol) if isinstance(vol, (int, float)) and 0 <= vol <= 100 else None
-            return self.run(lambda: do_command(text, source, mode, volume=vol))
+            follow = b.get("follow") is True        # heard without the wake word, right after an answer
+            return self.run(lambda: do_command(text, source, mode, volume=vol, follow=follow))
         if path == "/api/undo":
             return self.run(lambda: do_command(text or "undo", source, "command", forced={"intent": "undo"}))
         if path == "/api/scan":

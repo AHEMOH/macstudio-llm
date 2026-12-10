@@ -28,6 +28,10 @@
     <key>VOICETODO_DOCSEARCH</key><string>@INSTALL_DOCSEARCH@</string>
     <key>VOICETODO_DOCSEARCH_PORT</key><string>@DOCSEARCH_PORT@</string>
     <key>VOICETODO_DOCSEARCH_TOKEN</key><string>@DOCSEARCH_TOKEN@</string>
+    <!-- General questions: own SearXNG for current facts; home questions: Home Assistant, read only. -->
+    <key>VOICETODO_SEARCH_URL</key><string>@VOICETODO_SEARCH_URL@</string>
+    <key>VOICETODO_HA_URL</key><string>@VOICETODO_HA_URL@</string>
+    <key>VOICETODO_HA_TOKEN</key><string>@VOICETODO_HA_TOKEN@</string>
   </dict>
   <key>StandardOutPath</key><string>/var/log/macstudio/voicetodo.log</string>
   <key>StandardErrorPath</key><string>/var/log/macstudio/voicetodo.log</string>
