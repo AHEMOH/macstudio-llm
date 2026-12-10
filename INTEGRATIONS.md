@@ -1189,6 +1189,86 @@ it.
 
 ---
 
+## Voice assistant: general questions, home, web search (`INSTALL_VOICETODO`)
+
+Besides the to-do list, calendar and documents, "Okay Nabu" answers **general questions**
+(local model, `VOICETODO_CHAT_MODEL`, empty = `main-fast`), **questions about the home**
+(Home Assistant, read only) and, when a question needs current facts, runs **one web search**
+on your own SearXNG. After every answer it listens 7 s more without the wake word (up to 6
+turns). What is heard there counts only when it is the same person and clearly meant for the
+assistant — talk in the room, comments on the answer and "спасибо" are dropped silently
+(`follow-up ignored` in the logs).
+
+What leaves the house: only the short search query (no names, addresses or document
+contents; every one is logged as `web search: …` in `llm-logs voicetodo`). Home Assistant
+is only read: `GET /api/states` of the listed entities and `weather.get_forecasts` (a
+response-only forecast). The car is never woken; old car readings are answered with their
+age.
+
+**Home Assistant (you do this once):**
+
+1. In Home Assistant: Settings → People → **Add person** "Sprachassistent Mac", allow
+   login, **not** administrator.
+2. Log in as that user (private window), Profile → Security → **Long-lived access
+   tokens** → Create. Copy it.
+3. On the Mac:
+   ```bash
+   sudo bash setup.sh --set-config VOICETODO_HA_URL http://192.168.178.8:8123   # your HA address
+   sudo bash setup.sh --set-config VOICETODO_HA_TOKEN '<the token>'
+   sudo bash setup.sh --apply                                                    # reloads voicetodo
+   ```
+4. Which entities it may read: `/Users/Shared/voicetodo/ha-entities.txt`, one entity id
+   per line (pre-filled with the entities exposed to Assist + `weather.forecast_home`).
+   Edits apply to the next question. Only state + unit reach the model (weather: temperature,
+   humidity, wind, clouds) — never other attributes such as the tracker's coordinates.
+
+A non-admin HA user can still switch devices in principle; the assistant never calls a
+service other than the forecast, and the token sits in the conf and the voicetodo plist
+like the other local tokens.
+
+**SearXNG (web search, optional):** a Portainer stack on any LAN host:
+
+```yaml
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: searxng
+    restart: unless-stopped
+    ports:
+      - "8888:8080"
+    volumes:
+      - ./searxng:/etc/searxng
+    environment:
+      - SEARXNG_BASE_URL=http://<host>:8888/
+```
+
+`./searxng/settings.yml` next to it (JSON output must be enabled, the bot limiter off —
+only the Mac talks to it):
+
+```yaml
+use_default_settings: true
+server:
+  secret_key: "<openssl rand -hex 32>"
+  limiter: false
+  image_proxy: false
+search:
+  safe_search: 1
+  formats:
+    - html
+    - json
+```
+
+Then on the Mac: `sudo bash setup.sh --set-config VOICETODO_SEARCH_URL http://<host>:8888`
+and `--apply`. Test: `curl -s 'http://<host>:8888/search?q=test&format=json' | head -c 300`.
+Empty `VOICETODO_SEARCH_URL` = no web search; the assistant then says it cannot check
+current facts.
+
+**Model for general questions:** `main-fast` answers in about 3–5 s (intent + answer) and
+now and then gets a fact wrong (measured: an age, a distance); `VOICETODO_CHAT_MODEL=main`
+(thinking) was right on every test question but takes about 9–13 s per answer.
+
+---
+
 ## Immich — machine learning (`INSTALL_IMMICH`)
 
 Runs Immich's **official** machine-learning image
