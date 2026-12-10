@@ -1365,40 +1365,82 @@ ensure_immich_ml_container() {
   ok "immich-ml container ready ($ref, as $session_user) — pick a multilingual model (e.g. nllb-clip-large-siglip__mrl) in Immich's admin Smart Search settings for German/Russian"
 }
 
+# docling + docling-serve, bumped together and deliberately (never by the weekly
+# autoupdate). 2.97.0/1.21.0 (2026-06) -> 2.158.0/1.42.0 on 2026-12-10: the old
+# venv carried starlette 0.52.1 (2026-06 advisories: form-limit DoS, Host-header
+# poisoning) on a LAN port without auth; 1.42 brings starlette >= 1.3.1.
+DOCLING_PIN=2.158.0
+DOCLING_SERVE_PIN=1.42.0
+
+# "<docling> <docling-serve>" as installed in the venv under $1 (empty if unreadable).
+_docling_versions() {
+  /usr/bin/sudo -u "$TARGET_USER" -H "$1/.venv/bin/python" -B -c \
+    'import importlib.metadata as M; print(M.version("docling"), M.version("docling-serve"))' 2>/dev/null
+}
+
+# Builds $1/.venv from scratch with the pinned versions. A venv cannot be moved
+# (console-script shebangs and pyvenv.cfg carry its absolute path), so it is
+# always built at its final place.
+_docling_build_venv() {
+  local pydir=$1
+  /usr/bin/sudo -u "$TARGET_USER" -H /bin/mkdir -p "$pydir"
+  /usr/bin/sudo -u "$TARGET_USER" -H /opt/homebrew/bin/python3.12 -m venv "$pydir/.venv" || return 1
+  /usr/bin/sudo -u "$TARGET_USER" -H "$pydir/.venv/bin/pip" install --upgrade pip wheel >/dev/null 2>&1 \
+    || warn "pip upgrade inside venv returned non-zero"
+  log "pip install 'docling[ocrmac,vlm,htmlrender,easyocr]==$DOCLING_PIN' 'docling-serve[ui]==$DOCLING_SERVE_PIN' — this downloads torch/transformers/easyocr"
+  if ! /usr/bin/sudo -u "$TARGET_USER" -H "$pydir/.venv/bin/pip" install \
+        "docling[ocrmac,vlm,htmlrender,easyocr]==$DOCLING_PIN" "docling-serve[ui]==$DOCLING_SERVE_PIN" \
+        >/var/log/macstudio/docling-venv-install.log 2>&1; then
+    warn "docling pip install failed; see /var/log/macstudio/docling-venv-install.log"
+    return 1
+  fi
+  if [ ! -x "$pydir/.venv/bin/docling-serve" ]; then
+    warn "docling pip install succeeded but .venv/bin/docling-serve is missing"
+    return 1
+  fi
+}
+
 ensure_docling_venv() {
   [ "${INSTALL_DOCLING:-1}" = 1 ] || return 0
   local pydir="${DOCLING_PROJECT_DIR:-$TARGET_HOME/projects/docling-serve}"
+  local want="$DOCLING_PIN $DOCLING_SERVE_PIN" have=""
   if [ -x "$pydir/.venv/bin/docling-serve" ]; then
-    ok "docling-serve venv present at $pydir"
-    return 0
+    have=$(_docling_versions "$pydir")
+    if [ "$have" = "$want" ]; then
+      ok "docling-serve venv present at $pydir (docling $DOCLING_PIN, docling-serve $DOCLING_SERVE_PIN)"
+      return 0
+    fi
   fi
   if [ ! -x /opt/homebrew/bin/python3.12 ]; then
     warn "docling-serve needs python@3.12, which is not installed yet."
     warn "Re-run 'sudo bash setup.sh --apply' after Homebrew is available."
     return 1
   fi
-  log "Building docling-serve venv at $pydir (~2 GB of wheels; several minutes)"
-  /usr/bin/sudo -u "$TARGET_USER" -H /bin/mkdir -p "$pydir"
-  if [ ! -x "$pydir/.venv/bin/python" ]; then
-    /usr/bin/sudo -u "$TARGET_USER" -H /opt/homebrew/bin/python3.12 -m venv "$pydir/.venv"
-  fi
-  /usr/bin/sudo -u "$TARGET_USER" -H "$pydir/.venv/bin/pip" install --upgrade pip wheel >/dev/null 2>&1 \
-    || warn "pip upgrade inside venv returned non-zero"
-  # Pinned to the known-good live versions (2026-08 review) — this builder only
-  # runs on a fresh/missing venv, so the pins protect rebuilds from pulling an
-  # untested docling; bump both together, deliberately.
-  log "pip install 'docling[ocrmac,vlm,htmlrender,easyocr]==2.97.0' 'docling-serve[ui]==1.21.0' — this downloads torch/transformers/easyocr"
-  if ! /usr/bin/sudo -u "$TARGET_USER" -H "$pydir/.venv/bin/pip" install \
-        'docling[ocrmac,vlm,htmlrender,easyocr]==2.97.0' 'docling-serve[ui]==1.21.0' >/var/log/macstudio/docling-venv-install.log 2>&1; then
-    warn "docling pip install failed; see /var/log/macstudio/docling-venv-install.log"
-    return 1
-  fi
-  if [ -x "$pydir/.venv/bin/docling-serve" ]; then
-    ok "docling-serve venv built at $pydir (first backend wake will also fetch ~1 GB of models from HuggingFace)"
+  # A pin bump (or a half-built venv): the old venv steps aside, stays usable
+  # as a fallback and is removed only once the new one is complete. The
+  # on-demand backend is stopped first so nothing runs from a moving tree;
+  # the proxy wakes it again on the next request.
+  if [ -d "$pydir/.venv" ]; then
+    log "docling venv: ${have:-unreadable} -> $want — rebuilding (~2 GB of wheels; several minutes)"
+    /bin/launchctl stop com.local.docling.serve >/dev/null 2>&1 || true
+    /bin/rm -rf "$pydir/.venv.old"
+    /bin/mv "$pydir/.venv" "$pydir/.venv.old"
   else
-    warn "docling pip install succeeded but .venv/bin/docling-serve is missing"
-    return 1
+    log "Building docling-serve venv at $pydir (~2 GB of wheels; several minutes)"
   fi
+  if _docling_build_venv "$pydir" && [ "$(_docling_versions "$pydir")" = "$want" ]; then
+    /bin/rm -rf "$pydir/.venv.old"
+    ok "docling-serve venv built at $pydir (docling $DOCLING_PIN, docling-serve $DOCLING_SERVE_PIN; the first backend wake fetches its models from HuggingFace)"
+    return 0
+  fi
+  /bin/rm -rf "$pydir/.venv"
+  if [ -d "$pydir/.venv.old" ]; then
+    /bin/mv "$pydir/.venv.old" "$pydir/.venv"
+    warn "docling venv rebuild failed — kept the previous one (${have:-unknown versions})"
+  else
+    warn "docling venv build failed"
+  fi
+  return 1
 }
 
 ensure_paperless_ocr_venv() {
