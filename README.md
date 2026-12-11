@@ -93,6 +93,19 @@ raise a couple of config keys.
 - **Beszel monitoring agent** is **opt-in** (`INSTALL_BESZEL=1`, off by
   default): reports the Mac to a Beszel hub from boot, no login needed.
   See [INTEGRATIONS.md](INTEGRATIONS.md#beszel-monitoring-agent-install_beszel).
+- **Meeting recorder** is **opt-in** (`INSTALL_MEETINGS=1`, off by default, needs
+  the voice service): plug a USB microphone (ReSpeaker) into the Mac and every
+  meeting is recorded and transcribed **live** on `http://mac.home.arpa:8765` — a
+  quick draft every 10 s, refined about every minute, speaker labels (nameable,
+  recognised again), AI corrections and topics, a live summary that checks your own
+  goals/questions, translation on request, listen-back, manual edits, search across
+  meetings, upload of existing recordings, downloads as text/SRT/summary/audio,
+  a chat about one meeting or all of them (vector index, answers with time links).
+  **Teams calls** on a PC or Mac are recorded by small tray/menu bar apps (call
+  audio + own mic, start and stop with the call) offered on the page's ⚙ menu. LAN
+  agents get anonymised briefs over MCP (`/mcp`, token). Everything stays on the Mac (Parakeet + FluidAudio on the Neural Engine, the
+  local LLM through the gateway).
+  See [INTEGRATIONS.md](INTEGRATIONS.md#meeting-recorder-install_meetings).
 - **Web dashboard** (on by default, `INSTALL_DASHBOARD=1`): browser control of
   the whole box on `http://mac.home.arpa:8090` — models (download with live
   progress, switch main/embed/rerank), services (restart/stop/wake +
@@ -140,6 +153,12 @@ Opt-in Home Assistant (INSTALL_MQTT=1, off by default):
 
 Opt-in Beszel (INSTALL_BESZEL=1, off by default):
   com.local.beszel.agent           :45876   Beszel agent (root) → hub
+
+Opt-in meeting recorder (INSTALL_MEETINGS=1, off by default, needs INSTALL_VOICE=1):
+  com.local.meetings               :8765    transcription (stt) + speakers + web page
+  com.local.meetings.capture                LaunchAgent in the auto-login session:
+                                             records the USB mic (macOS mic permission)
+  clients/windows, clients/macos            Teams-call recorders for other computers → /api/ingest
 
 One-shot at boot:
   com.local.iogpu.wiredlimit                sets iogpu.wired_limit_mb
@@ -481,6 +500,16 @@ use the menu) to change a live box.
 | `BESZEL_HUB_URL` / `BESZEL_KEY` / `BESZEL_TOKEN` | _(empty)_ | Hub URL, hub public key, universal token (plaintext in the 644 conf) — agent won't start until all three are set |
 | `BESZEL_LISTEN` | `45876` | Agent's listen port (hub SSH fallback) |
 | `BESZEL_GPU_COLLECTOR` | `macmon` | GPU source (`macmon` or `powermetrics`, empty = off). Beszel shows no ANE |
+| `INSTALL_MEETINGS` | `0` | Meeting recorder (USB mic → live transcripts) — **off by default**, needs `INSTALL_VOICE=1` |
+| `MEETINGS_PORT` | `8765` | Its web page + API (LAN, no login) |
+| `MEETINGS_DEVICE` / `MEETINGS_LANGUAGE` | `ReSpeaker` / `auto` | Mic name to look for; default language (`auto` = detected, or `en`, `de`, `ru`, … — also on the page) |
+| `MEETINGS_CHUNK_SEC` / `MEETINGS_REFINE_SEC` | `10` / `60` | Draft delay; how often the draft is re-transcribed as one block |
+| `MEETINGS_GAP_MIN` | `10` | Minutes of silence that end a meeting |
+| `MEETINGS_FINAL_PASS` / `MEETINGS_SPEAKERS` | `0` / `1` | Whole-meeting pass at the end; speaker labels |
+| `MEETINGS_AI` / `MEETINGS_MCP` | `1` / `0` | AI corrections, summary, chat; MCP endpoint for LAN agents (token `MEETINGS_MCP_TOKEN`, generated) |
+| `MEETINGS_AUDIO_RETENTION_DAYS` | `30` | Delete meeting audio after N days (transcripts stay; 0 = keep) |
+| `MEETINGS_KEEP_STEREO` | `1` | Calls: keep mic + call channels separately (`stereo.flac`) to tune the echo gate |
+| `MEETINGS_DATA_DIR` / `MEETINGS_SESSION_USER` | `/Users/Shared/meetings` / `colima-svc` | Data folder; auto-login account that holds the mic permission |
 | `WATCHDOG_PRESSURE_THRESHOLD` | `warn` | `warn` or `critical` |
 | `AUTO_ACCEPT` | `0` | `1` = skip "press Enter" prompts in the TUI |
 
