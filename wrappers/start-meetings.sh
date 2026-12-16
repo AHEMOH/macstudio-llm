@@ -33,6 +33,9 @@ export MEETINGS_EMBED_ID="${ALIAS_EMBED:-embed}"
 export MEETINGS_SPEAKERS="${MEETINGS_SPEAKERS:-1}"
 # FluidAudio CLI for speaker diarization, built by ensure_meetings_diarizer().
 export MEETINGS_DIARIZE_BIN="${TARGET_HOME:-/Users/mac}/projects/fluidaudio-cli/.build/release/fluidaudiocli"
+# Echo canceller for calls on loudspeakers, built by ensure_meetings_aec(); without it: echo gate.
+AEC="${TARGET_HOME:-/Users/mac}/projects/meetings-aec/meetings-aec"
+if [ -x "$AEC" ]; then export MEETINGS_AEC_BIN="$AEC"; else export MEETINGS_AEC_BIN=""; fi
 export MEETINGS_STT_URL="http://127.0.0.1:${VOICESTT_PUBLIC_PORT:-5006}/v1/audio/transcriptions"
 
 exec /usr/bin/python3 /usr/local/libexec/meetings-server.py

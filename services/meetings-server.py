@@ -103,6 +103,8 @@ ROOM_CAPTURE = os.environ.get("MEETINGS_ROOM_CAPTURE", "1") == "1"
 # Echo gate for calls played on loudspeakers (the mic hears the call again): measured on a real
 # MacBook Air call — echo ~100 ms late and 2-4 dB LOUDER than the call channel, louder than the
 # user's own voice, so the gate is half-duplex: mic muted while the other side speaks.
+# With AEC_BIN (WebRTC AEC3, services/meetings-aec) the echo is subtracted instead and the user
+# stays audible while the others talk; the gate is the fallback when that program is missing.
 ECHO_FRAME = 160          # 10 ms at 16 kHz
 ECHO_MAX_LAG = 100        # frames searched for the echo delay (1 s; also covers app clock offsets)
 ECHO_ACTIVE_DB = -45.0    # call frames that count as "the other side speaks"
@@ -112,6 +114,11 @@ ECHO_HOLD = 20            # frames of reverb after the call audio (200 ms)
 ECHO_MARGIN_DB = 6.0      # mic must exceed the expected echo by this much to stay open
 ECHO_RAMP = 80            # samples (5 ms) gain ramp, no clicks
 ECHO_KEEP_SEC = 60        # a chunk with too little call audio keeps the last estimate this long
+ECHO_QUIET_SEC = 600      # … or this long after a real loudspeaker echo (≥ ECHO_LOUD_DB): short "yes"
+ECHO_LOUD_DB = -6.0       # measured: loudspeakers -1…+5 dB, false echoes on headsets -8…-29 dB
+AEC_BIN = os.environ.get("MEETINGS_AEC_BIN", "")
+AEC_WARM_SEC = 10         # seconds before the chunk that the canceller hears first to adapt
+AEC_LEFT_DB = -25.0       # echo still this loud (against the call) after cancelling → gate this chunk
 # Headset crosstalk (PC calls): the call reaches the mic 35-44 dB below its own level — under the
 # echo gate's range, but Parakeet still reads it and the remote words appeared again as "Me".
 BLEED_DB = 25.0           # a mic line this far below the call that speaks at the same time is dropped
@@ -197,6 +204,7 @@ class Stream:
         self.echo = None          # capture apps: {"lag", "gain", "corr", "at"} of the loudspeaker echo
         self.call_hist = []       # call dB per 10 ms at the end of the previous chunk
         self.hist_end = 0.0       # epoch where that previous chunk ended
+        self.raw_hist = b""       # last AEC_WARM_SEC seconds, both channels (warms the canceller up)
         self.last_summary_enq = 0.0
         self.summary_mark = 0
 
@@ -486,7 +494,8 @@ def echo_state(st, est, now):
             # a clearly weaker estimate that disagrees (both sides talking): keep the known delay,
             # but let its confidence fade so a real change wins after a chunk or two
             cur = dict(prev, corr=round(prev["corr"] - 0.1, 2), at=now)
-    elif est is None and prev and now - prev["at"] < ECHO_KEEP_SEC:
+    elif est is None and prev and now - prev["at"] < (
+            ECHO_QUIET_SEC if prev["gain"] >= ECHO_LOUD_DB else ECHO_KEEP_SEC):
         cur = prev                              # hardly any call audio: keep what we knew
     elif est and est[2] >= 0.3 and prev and now - prev["at"] < 30:
         cur = dict(prev)                        # weak (e.g. both talk a lot): trust the recent one
@@ -494,8 +503,9 @@ def echo_state(st, est, now):
         cur = None
     if (prev is None) != (cur is None) or (cur and prev and abs(cur["lag"] - prev["lag"]) >= 3):
         if cur:
-            log("%s: loudspeaker echo %d ms late, %+.1f dB (corr %.2f) — microphone muted while the call speaks"
-                % (st.name, cur["lag"] * 10, cur["gain"], cur["corr"]))
+            log("%s: loudspeaker echo %d ms late, %+.1f dB (corr %.2f) — %s" % (
+                st.name, cur["lag"] * 10, cur["gain"], cur["corr"],
+                "echo cancelled" if AEC_BIN else "microphone muted while the call speaks"))
         else:
             log("%s: no echo of the call in the microphone (headphones?) — microphone open"
                 % st.name + ("" if est is None else " (corr %.2f)" % est[2]))
@@ -503,13 +513,33 @@ def echo_state(st, est, now):
     return cur
 
 
+def cancel_echo(stereo, warm, lag_ms):
+    """Microphone without the call: s16 mono for `stereo` (16 kHz, left = mic, right = call), or
+    None if the canceller is missing or fails. warm = the stereo audio right before it — every
+    chunk starts a fresh canceller, which is as good as one that runs through the whole call."""
+    if not AEC_BIN:
+        return None
+    try:
+        r = subprocess.run([AEC_BIN, str(lag_ms)], input=warm + stereo, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        log("echo canceller: %s — using the gate" % e)
+        return None
+    if r.returncode != 0 or len(r.stdout) != (len(warm) + len(stereo)) // 2:
+        log("echo canceller failed (rc %d) — using the gate" % r.returncode)
+        return None
+    out = array.array("h")
+    out.frombytes(r.stdout[len(warm) // 2:])
+    return out
+
+
 def mix_chunk(frames, ch, rate, st=None, start=None):
     """Capture-app chunk → (16 kHz mono mix, loudness profile or None, raw stereo or None,
     tracks or None), all s16 bytes. Input stereo = left: the user's microphone, right: the
     call audio. raw = both channels as received (KEEP_STEREO, for tuning); tracks = left:
-    the microphone after the echo gate, right: the call — transcribed separately.
-    If the microphone carries the call again (loudspeakers), it is muted while the other side
-    speaks (delay and level of the echo measured per chunk); with headphones it stays open."""
+    the microphone without the echo, right: the call — transcribed separately.
+    If the microphone carries the call again (loudspeakers; delay and level of the echo measured
+    per chunk), the echo is cancelled — or, without the canceller, the microphone is muted while
+    the other side speaks. With headphones it stays as it is."""
     a = array.array("h")
     a.frombytes(frames[: len(frames) - len(frames) % (2 * ch)])
     mic, call = (a[0::2], a[1::2]) if ch == 2 else (a, None)
@@ -532,10 +562,15 @@ def mix_chunk(frames, ch, rate, st=None, start=None):
     n = min(len(mic), len(call))
     mic, call = mic[:n], call[:n]
     md, cd = _frames_db(mic), _frames_db(call)
-    now = time.time()
+    now = start or time.time()   # the audio's own clock: chunks may arrive late (queue) or replayed
+    sa = array.array("h", bytes(4 * n))
+    sa[0::2], sa[1::2] = mic, call
+    stereo = sa.tobytes()
     with LOCK:
         cont = st is not None and start is not None and abs(start - st.hist_end) < 1.0
         hist = list(st.call_hist) if cont else []
+        warm = st.raw_hist if cont else b""
+        before = st.echo if st is not None else None
     full, h = hist + cd, len(hist)
     est = estimate_echo(md, full, h) if md else None
     echo = None
@@ -543,10 +578,21 @@ def mix_chunk(frames, ch, rate, st=None, start=None):
         with LOCK:
             echo = echo_state(st, est, now)
             st.call_hist = cd[-(ECHO_MAX_LAG + ECHO_HOLD + ECHO_SPREAD):]
-            st.hist_end = (start or now) + n / 16000.0
+            st.hist_end = now + n / 16000.0
+            st.raw_hist = (warm + stereo)[-4 * 16000 * AEC_WARM_SEC:]
+    cleaned = None
+    if echo:
+        if before and abs(echo["lag"] - before["lag"]) >= 3:
+            warm = b""   # other device / delay: what came before would teach the wrong echo path
+        cleaned = cancel_echo(stereo, warm, echo["lag"] * 10)
+        left = estimate_echo(_frames_db(cleaned), full, h) if cleaned is not None else None
+        if left and left[2] >= ECHO_MIN_CORR and left[1] > AEC_LEFT_DB:
+            log("%s: %+.1f dB echo left after cancelling (corr %.2f) — gate for this chunk"
+                % (st.name, left[1], left[2]))
+            cleaned = None
     # per 10 ms: 1 = microphone open, 0 = muted (only echo expected there)
     target = [1.0] * max(1, len(md))
-    if echo:
+    if echo and cleaned is None:
         lag, gain = echo["lag"], echo["gain"]
         for f in range(len(md)):
             j = h + f - lag
@@ -556,6 +602,7 @@ def mix_chunk(frames, ch, rate, st=None, start=None):
             e = max(full[lo:hi]) + gain
             if e > -60 and md[f] < e + ECHO_MARGIN_DB:
                 target[f] = 0.0
+    src = mic if cleaned is None else cleaned
     out = array.array("h", bytes(2 * n))
     gm = array.array("h", bytes(2 * n))
     cg, step, F = target[0], 1.0 / ECHO_RAMP, ECHO_FRAME
@@ -566,7 +613,7 @@ def mix_chunk(frames, ch, rate, st=None, start=None):
                 cg = min(t, cg + step)
             elif cg > t:
                 cg = max(t, cg - step)
-            m = int(mic[i] * cg)
+            m = int(src[i] * cg)
             gm[i] = m
             v = call[i] + m
             out[i] = 32767 if v > 32767 else (-32768 if v < -32768 else v)
@@ -574,18 +621,13 @@ def mix_chunk(frames, ch, rate, st=None, start=None):
     for f0 in range(0, n, 1600):
         pm.append(round(_dbfs(gm[f0:f0 + 1600]), 1))
         pc.append(round(_dbfs(call[f0:f0 + 1600]), 1))
-    stereo = None
-    if KEEP_STEREO:
-        sa = array.array("h", bytes(4 * n))
-        sa[0::2], sa[1::2] = mic, call
-        stereo = sa.tobytes()
     ta = array.array("h", bytes(4 * n))
     ta[0::2], ta[1::2] = gm, call
     prof = {"mic": pm, "call": pc, "frame": 0.1}
     if echo:
         prof["echo"] = {"lag_ms": echo["lag"] * 10, "gain": echo["gain"], "corr": echo["corr"],
-                        "muted": round(target.count(0.0) / len(target), 2)}
-    return out.tobytes(), prof, stereo, ta.tobytes()
+                        "muted": round(target.count(0.0) / len(target), 2), "aec": cleaned is not None}
+    return out.tobytes(), prof, stereo if KEEP_STEREO else None, ta.tobytes()
 
 
 def load_me(d):
@@ -3675,8 +3717,8 @@ class Handler(BaseHTTPRequestHandler):
         """Capture apps (Teams calls on a PC/Mac): POST /api/ingest?source=<name>&start=<epoch ms>
         with a WAV chunk — 16-bit, 2 channels (left = the user's microphone, right = the call
         audio), any rate. Stored as a mono mix at 16 kHz (call audio + microphone; when the
-        microphone carries the call again — loudspeakers — it is muted while the other side
-        speaks, see mix_chunk), a loudness profile per 100 ms for the 'Me' labels and, with
+        microphone carries the call again — loudspeakers — that echo is removed, see
+        mix_chunk), a loudness profile per 100 ms for the 'Me' labels and, with
         KEEP_STEREO, both channels (→ stereo.flac).
         POST /api/ingest/end?source=<name>: the call ended (sent after the last chunk); takes
         effect after INGEST_END_GRACE unless new chunks arrive."""

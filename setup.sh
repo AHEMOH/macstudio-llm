@@ -3625,6 +3625,63 @@ ensure_meetings_capture() {
   fi
 }
 
+# Echo canceller for calls on loudspeakers (services/meetings-aec/aec.cc): WebRTC's AEC3 from
+# freedesktop's webrtc-audio-processing at a pinned commit. Everything is linked statically —
+# including abseil, from the source archive the project pins by hash — because the weekly
+# `brew upgrade` renames Homebrew's abseil libraries and would break the program. Without it
+# the server falls back to its echo gate. Rebuilt only when aec.cc or the pin changes.
+MEETINGS_AEC_REPO="https://gitlab.freedesktop.org/pulseaudio/webrtc-audio-processing.git"
+MEETINGS_AEC_REF="d0569cfa50c1858ee279d77b3fc8870be6902441"   # 2.1 + examples fix
+meetings_aec_dir() { echo "${TARGET_HOME:-/Users/mac}/projects/meetings-aec"; }
+
+ensure_meetings_aec() {
+  [ "${INSTALL_MEETINGS:-0}" = 1 ] || return 0
+  local src="$REPO_DIR/services/meetings-aec/aec.cc" dir u="${TARGET_USER:-mac}" want
+  dir=$(meetings_aec_dir)
+  want="$MEETINGS_AEC_REF $(hash_file "$src")"
+  if [ -x "$dir/meetings-aec" ] && [ "$(/bin/cat "$dir/.stamp" 2>/dev/null)" = "$want" ]; then
+    ok "echo canceller up to date (webrtc-audio-processing ${MEETINGS_AEC_REF:0:8})"
+    return 0
+  fi
+  ensure_formula meson
+  ensure_formula ninja
+  log "building the echo canceller for calls on loudspeakers (about a minute; log: $LOG_DIR/meetings-aec-build.log)…"
+  /usr/bin/sudo -u "$u" -H /bin/mkdir -p "$dir"
+  /usr/bin/sudo -u "$u" -H /usr/bin/tee "$dir/aec.cc" <"$src" >/dev/null
+  if /usr/bin/sudo -u "$u" -H /usr/bin/env PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+       /bin/bash -s -- "$dir" "$MEETINGS_AEC_REPO" "$MEETINGS_AEC_REF" >"$LOG_DIR/meetings-aec-build.log" 2>&1 <<'BUILD'
+set -e
+cd "$1"
+[ -d src/.git ] || git clone -q "$2" src
+git -C src cat-file -e "$3^{commit}" 2>/dev/null || git -C src fetch -q origin
+git -C src checkout -q --force "$3"
+cd src
+rm -rf build
+meson setup build --buildtype=release --default-library=static --force-fallback-for=abseil-cpp
+# only the libraries: the project's own examples do not link on macOS (CoreFoundation missing)
+libs=$(ninja -C build -t targets all | sed -n 's/^\([^ :]*\.a\): .*/\1/p')
+ninja -C build $libs
+absl=$(ls -d subprojects/abseil-cpp-*/ | head -1)
+clang++ -std=c++17 -O2 -DNDEBUG -DWEBRTC_POSIX -DWEBRTC_MAC -DWEBRTC_LIBRARY_IMPL \
+  -DWEBRTC_ARCH_ARM64 -DWEBRTC_APM_DEBUG_DUMP=0 \
+  -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST -Iwebrtc -I"$absl" ../aec.cc \
+  $(for l in $libs; do echo "build/$l"; done) -framework CoreFoundation -framework Foundation \
+  -o ../meetings-aec.new
+# 1 s of silence in → exactly 1 s out, or the program is not used
+[ "$(head -c 64000 /dev/zero | ../meetings-aec.new 60 | wc -c | tr -d ' ')" = 32000 ]
+mv -f ../meetings-aec.new ../meetings-aec
+BUILD
+  then
+    echo "$want" | /usr/bin/sudo -u "$u" -H /usr/bin/tee "$dir/.stamp" >/dev/null
+    ok "built $dir/meetings-aec"
+    # the wrapper only passes the path on when the program exists — pick it up now
+    daemon_loaded com.local.meetings && /bin/launchctl kickstart -k system/com.local.meetings >/dev/null 2>&1 || true
+  else
+    warn "building the echo canceller failed — see $LOG_DIR/meetings-aec-build.log; calls on loudspeakers use the echo gate"
+    return 1
+  fi
+}
+
 # Speaker labels (MEETINGS_SPEAKERS): FluidAudio's own CLI (`fluidaudiocli process
 # --mode offline`, VBx diarization on the Neural Engine — no GPU, so no main-model
 # slowdown, same reasoning as the stt choice). Built from the SAME FluidAudio commit
@@ -3954,6 +4011,7 @@ apply_everything() {
   dbg "step: ensure_mflux_model";      ensure_mflux_model || true
   dbg "step: ensure_voice_project";    ensure_voice_project || true
   dbg "step: ensure_meetings_diarizer"; ensure_meetings_diarizer || true
+  dbg "step: ensure_meetings_aec";     ensure_meetings_aec || true
   dbg "step: ensure_model_catalog";    ensure_model_catalog
   dbg "step: ensure_omlx_model_dir";   ensure_omlx_model_dir || true
   dbg "step: ensure_omlx_settings";    ensure_omlx_settings || true
