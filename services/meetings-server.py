@@ -112,6 +112,9 @@ ECHO_HOLD = 20            # frames of reverb after the call audio (200 ms)
 ECHO_MARGIN_DB = 6.0      # mic must exceed the expected echo by this much to stay open
 ECHO_RAMP = 80            # samples (5 ms) gain ramp, no clicks
 ECHO_KEEP_SEC = 60        # a chunk with too little call audio keeps the last estimate this long
+# Headset crosstalk (PC calls): the call reaches the mic 35-44 dB below its own level — under the
+# echo gate's range, but Parakeet still reads it and the remote words appeared again as "Me".
+BLEED_DB = 25.0           # a mic line this far below the call that speaks at the same time is dropped
 INGEST_END_GRACE = 90     # a call's end waits this long: a new call in between continues the meeting
 # Speaker labels: FluidAudio's offline diarization (VBx, Neural Engine), re-run over the
 # meeting so far after every refine and once more at the end.
@@ -898,11 +901,13 @@ TRACKS = ("mic", "call")   # left / right of a capture app's tracks (mic after t
 
 
 def split_tracks(stereo):
-    """Stereo tracks file (wav/flac) → {"mic": path, "call": path}, temporary mono WAVs."""
+    """Stereo tracks file (wav/flac) → {"mic": path, "call": path}, temporary mono WAVs.
+    pan, not channelsplit: that keeps FL/FR as the layout → an "extensible" WAV header the
+    wave module of Python 3.9 refuses."""
     base = re.sub(r"\.(wav|flac)$", "", stereo)
     paths = {ch: "%s.%s.tmp.wav" % (base, ch) for ch in TRACKS}
     r = subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-i", stereo, "-filter_complex",
-                        "[0:a]channelsplit=channel_layout=stereo[L][R]", "-map", "[L]", "-ar", "16000",
+                        "[0:a]asplit[a][b];[a]pan=mono|c0=c0[L];[b]pan=mono|c0=c1[R]", "-map", "[L]", "-ar", "16000",
                         paths["mic"], "-map", "[R]", "-ar", "16000", paths["call"]],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -911,6 +916,40 @@ def split_tracks(stereo):
                 os.remove(q)
         raise ValueError("splitting the tracks failed: %s" % r.stderr.strip()[-200:])
     return paths
+
+
+def _level(w, a, b):
+    """Speech level (dB, 80th percentile of 10-ms frames) of [a, b] seconds in an open mono WAV."""
+    rate, n = w.getframerate(), w.getnframes()
+    i, j = max(0, int(a * rate)), min(n, int(b * rate))
+    if j - i < ECHO_FRAME:
+        return -120.0
+    w.setpos(i)
+    x = array.array("h")
+    x.frombytes(w.readframes(j - i))
+    f = sorted(_frames_db(x))
+    return f[int(0.8 * (len(f) - 1))]
+
+
+def drop_bleed(segs, mic_wav, call_wav):
+    """Microphone lines without the ones that are only the call leaking into a headset's mic.
+    Decided per transcribed line, not by muting audio: the own voice dips that low between
+    syllables too (a level gate cost 2-9 % of it), a whole line of it never stays that quiet."""
+    out = []
+    try:
+        with wave.open(mic_wav, "rb") as m, wave.open(call_wav, "rb") as c:
+            for s in segs:
+                diff = []
+                for a, b, _t in s.get("words") or [[s["start"], s["end"], ""]]:
+                    b = max(b, a + 0.05)
+                    call = _level(c, a - 0.05, b + 0.05)
+                    diff.append(_level(m, a, b) - call if call > ECHO_ACTIVE_DB else 99.0)
+                if sorted(diff)[len(diff) // 2] >= -BLEED_DB:
+                    out.append(s)
+    except (wave.Error, EOFError, OSError) as e:
+        log("crosstalk filter skipped: %s" % e)   # doubled lines are better than lost ones
+        return segs
+    return out
 
 
 def stt_tracks(stereo, lang, timeout, only=None):
@@ -925,7 +964,10 @@ def stt_tracks(stereo, lang, timeout, only=None):
             secs, dbfs = wav_info(paths[ch])
             if secs < 0.3 or dbfs < MIN_DBFS:
                 continue   # nobody spoke on this side (the gated mic is silence while the call speaks)
-            for sg in stt(paths[ch], lang, timeout):
+            found = stt(paths[ch], lang, timeout)
+            if ch == "mic" and found:
+                found = drop_bleed(found, paths["mic"], paths["call"])
+            for sg in found:
                 sg["ch"] = ch
                 segs.append(sg)
         segs.sort(key=lambda sg: sg["start"])

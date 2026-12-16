@@ -123,6 +123,8 @@ ul.ag li{margin:4px 0}
 .ln{display:grid;grid-template-columns:64px minmax(0,1fr);gap:8px;padding:2px 0}
 .ln .t{border:0;background:none;padding:2px 0 0;color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums;text-align:left;cursor:pointer;align-self:start}
 .ln .t:hover,.ln .t.playing{color:var(--accent)}
+/* not part of copied text (see selectedTranscript) — so it is not highlighted either */
+.ln .t,.ln .eb,.blk .bacts,.topic,.why{-webkit-user-select:none;user-select:none}
 .ln .t.playing::after{content:' ▶'}
 .ln.draft .x{color:var(--muted);font-style:italic}
 .ln.flash{animation:flash 2.4s ease-out}
@@ -450,7 +452,10 @@ function startEdit(s,row){
 function renderLines(d){
   const box=$('#lines'),v=window.innerWidth>860?$('#lp'):$('#view');
   if(editing)return;   // never re-render under an open editor
-  const k=JSON.stringify([editMode,d.meta.progress,d.ai.reblocking,d.segments.map(s=>[s.k,s.text,s.parts,s.draft,s.speaker,s.topic,s.edited,s.deleted])]);if(keys.l===k)return;keys.l=k;
+  const k=JSON.stringify([editMode,d.meta.progress,d.ai.reblocking,d.segments.map(s=>[s.k,s.text,s.parts,s.draft,s.speaker,s.topic,s.edited,s.deleted])]);if(keys.l===k)return;
+  // text is marked: new lines wait until the selection is gone (keys.l empty = the user's own action → draw)
+  if(keys.l&&linesMarked()){linesHeld=true;return}
+  linesHeld=false;keys.l=k;
   const bottom=v.scrollHeight-v.scrollTop-v.clientHeight<120;
   box.textContent='';
   if(editMode)box.append(el('div','editbar','Edit mode — per block (hover): Delete / Restore · Cut from here (removes the rest) · Split from here (the rest becomes a new meeting) · ✎ after a line edits it. Deleted text is struck through here and left out everywhere else.'));
@@ -509,6 +514,38 @@ function renderLines(d){
   }
   if(d.meta.status==='live'&&bottom)v.scrollTop=v.scrollHeight;
 }
+
+/* --- copy marked transcript text: no times, no buttons, no words the AI removed --- */
+let linesHeld=false;
+function markedRanges(){   // [] unless the selection starts or ends in the transcript
+  const sel=getSelection(),box=$('#lines');
+  if(!box||!sel.rangeCount||sel.isCollapsed||!(box.contains(sel.anchorNode)||box.contains(sel.focusNode)))return [];
+  return Array.from({length:sel.rangeCount},(_,i)=>sel.getRangeAt(i));   // Firefox splits it at unselectable parts
+}
+const linesMarked=()=>markedRanges().length>0;
+function selectedTranscript(){
+  const ranges=markedRanges(),blocks=[];if(!ranges.length)return '';
+  for(const b of document.querySelectorAll('#lines .blk:not(.del)')){
+    const lines=[];
+    for(const x of b.querySelectorAll('.ln>.x:not(.editbox)'))for(const g of ranges){
+      if(!g.intersectsNode(x))continue;
+      const r=document.createRange();r.selectNodeContents(x);   // only the marked part of the first/last line
+      if(x.contains(g.startContainer))r.setStart(g.startContainer,g.startOffset);
+      if(x.contains(g.endContainer))r.setEnd(g.endContainer,g.endOffset);
+      const f=r.cloneContents();f.querySelectorAll('del,.eb').forEach(n=>n.remove());
+      const t=f.textContent.replace(/\s+/g,' ').trim();if(t)lines.push(t);
+    }
+    if(!lines.length)continue;
+    const n=b.querySelector('.sprow');blocks.push({name:n?n.textContent.replace(/\?$/,''):'',text:lines.join(' ')});
+  }
+  return blocks.length>1?blocks.map(b=>(b.name?b.name+':\n':'')+b.text).join('\n\n'):blocks.length?blocks[0].text:'';
+}
+document.addEventListener('copy',e=>{
+  if(e.target.closest&&e.target.closest('textarea,input'))return;   // line editor, notes, copyText()
+  const t=selectedTranscript();if(!t)return;
+  e.clipboardData.setData('text/plain',t);e.preventDefault();
+});
+document.addEventListener('selectionchange',()=>{if(linesHeld&&!linesMarked()&&lastD){linesHeld=false;renderLines(lastD)}});
 
 /* --- jump from the summary (topic / goal time "HH:MM") to that spot of the transcript --- */
 function jumpTo(hhmm){
