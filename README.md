@@ -13,7 +13,7 @@ Designed for a 32 GB M1 Max but scales unchanged to bigger Apple Silicon — jus
 raise a couple of config keys.
 
 > **Text engine — oMLX.** The always-on backend is **oMLX**
-> (pinned `OMLX_REPO_REF=v0.8.5`), serving **one unified multimodal
+> (pinned `OMLX_REPO_REF=v0.8.7`), serving **one unified multimodal
 > model** that handles **text *and* images in the same chat** plus tool calling —
 > AND, in the SAME process, the BGE embed/rerank pair — with an SSD
 > paged-prefix-cache and continuous batching. The default main is `gemma4-26b-qat`
@@ -31,8 +31,8 @@ raise a couple of config keys.
   model's chat template. For Gemma 4, `setup.sh` overlays Google's canonical
   2026-07-09 chat template (better multi-turn tool calling) into the model-dir
   farm, because the mlx-community repos still ship the older June revision.
-  Version pinned via `OMLX_REPO_REF` (v0.8.5, stable, 2026-12-04 — same speed as
-  v0.8.4 for gemma4, measured production against production). On M1/M2, `main` runs its language model in **fp16**
+  Version pinned via `OMLX_REPO_REF` (v0.8.7, stable, 2026-12-18 — three security fixes, same speed as
+  v0.8.5 for gemma4). On M1/M2, `main` runs its language model in **fp16**
   (`OMLX_ACTIVATION_FP16=1`): long-document extraction 23–25% faster, prefill about
   30% faster. A small local patch keeps the vision part in bf16 — without it every
   image request returned nothing.
@@ -93,6 +93,30 @@ raise a couple of config keys.
 - **Beszel monitoring agent** is **opt-in** (`INSTALL_BESZEL=1`, off by
   default): reports the Mac to a Beszel hub from boot, no login needed.
   See [INTEGRATIONS.md](INTEGRATIONS.md#beszel-monitoring-agent-install_beszel).
+- **Meeting recorder** is **opt-in** (`INSTALL_MEETINGS=1`, off by default, needs
+  the voice service): plug a USB microphone (ReSpeaker) into the Mac and every
+  meeting is recorded and transcribed **live** on `http://mac.home.arpa:8765` — a
+  quick draft every 10 s, refined about every minute, speaker labels (nameable,
+  recognised again), AI corrections and topics, a live summary that checks your own
+  goals/questions, translation on request, listen-back, manual edits, search across
+  meetings, upload of existing recordings, downloads as text/SRT/summary/audio,
+  a chat about one meeting or all of them (vector index, answers with time links).
+  **Teams calls** on a PC or Mac are recorded by small tray/menu bar apps (call
+  audio + own mic, start and stop with the call) offered on the page's ⚙ menu. LAN
+  agents get anonymised briefs over MCP (`/mcp`, token). Everything stays on the Mac (Parakeet + FluidAudio on the Neural Engine, the
+  local LLM through the gateway).
+  See [INTEGRATIONS.md](INTEGRATIONS.md#meeting-recorder-install_meetings).
+- **Document search over paperless-ngx** is **opt-in** (`INSTALL_DOCSEARCH=1`, off by
+  default, needs the MLX stack and the paperless-ocr URL/token): an own search index that
+  finds documents by meaning, not only by literal words ("how much was the mattress?"
+  finds an IKEA invoice that only says "HÖVÅG"). Hybrid vector + keyword + trigram search,
+  reranked; the local model adds a short summary, generic terms and a context sentence to
+  every document and passage — only inside `DOCSEARCH_WORK_HOURS` (9–19), nights stay
+  quiet. Every change in paperless (new, edited text, metadata, renamed tags or
+  correspondents, deleted, restored) is picked up within a minute or at the next
+  10-minute reconcile. Search page, JSON API and **MCP** for Open WebUI or other agents on
+  `http://mac.home.arpa:8767` (token). The voice to-do answers document questions from it.
+  See [INTEGRATIONS.md](INTEGRATIONS.md#document-search-over-paperless-ngx-install_docsearch).
 - **Web dashboard** (on by default, `INSTALL_DASHBOARD=1`): browser control of
   the whole box on `http://mac.home.arpa:8090` — models (download with live
   progress, switch main/embed/rerank), services (restart/stop/wake +
@@ -140,6 +164,16 @@ Opt-in Home Assistant (INSTALL_MQTT=1, off by default):
 
 Opt-in Beszel (INSTALL_BESZEL=1, off by default):
   com.local.beszel.agent           :45876   Beszel agent (root) → hub
+
+Opt-in meeting recorder (INSTALL_MEETINGS=1, off by default, needs INSTALL_VOICE=1):
+  com.local.meetings               :8765    transcription (stt) + speakers + web page
+  com.local.meetings.capture                LaunchAgent in the auto-login session:
+                                             records the USB mic (macOS mic permission)
+  clients/windows, clients/macos            Teams-call recorders for other computers → /api/ingest
+
+Opt-in document search (INSTALL_DOCSEARCH=1, off by default, needs INSTALL_MLX=1):
+  com.local.docsearch              :8767    own index over paperless-ngx (read only):
+                                             search page, /api/*, /mcp (token)
 
 One-shot at boot:
   com.local.iogpu.wiredlimit                sets iogpu.wired_limit_mb
@@ -344,7 +378,7 @@ sudo bash ~/macstudio-llm/setup.sh --apply      # builds the kernels, restarts o
 After a reboot or a macOS update, Xcode's own `metal` command can report "missing Metal
 Toolchain" although the toolchain is still installed (seen on macOS 27.2). `setup.sh`
 detects this and points the build at the installed toolchain itself — nothing to do by hand.
-| **litellm venv** | `pip install 'litellm[proxy]==1.108.26'` (pinned, upstream's LTS line) in `$VENV_DIR/litellm` | if `INSTALL_MLX=1` |
+| **litellm venv** | `pip install 'litellm[proxy]==1.108.33'` (pinned, upstream's LTS line) in `$VENV_DIR/litellm` | if `INSTALL_MLX=1` |
 | **node_exporter** | `brew install node_exporter` | if `INSTALL_EXPORTERS=1` (off by default) |
 | **mactop + macmon** | `brew install mactop macmon` | if `INSTALL_TUI=1` |
 | **docling-serve venv** | `pip install 'docling[…]' 'docling-serve[ui]'` | if `INSTALL_DOCLING=1` |
@@ -436,7 +470,7 @@ use the menu) to change a live box.
 | `MAIN_BACKEND_PORT` | `18000` | Internal port `oMLX` binds (serves main + embed + rerank) |
 | `LLM_REQUEST_TIMEOUT` | `3600` | Per-request timeout (s) for the text engine **and** LiteLLM; long docs/OCR |
 | `TEXT_ENGINE` | `omlx` | The engine (`oMLX`) — one unified process for main (text+images+tools) + embed + rerank |
-| `OMLX_REPO` / `OMLX_REPO_REF` | `github.com/jundot/omlx` / `v0.8.5` | Git source + pinned tag for the `omlx` venv (alpha-stage, not on PyPI) |
+| `OMLX_REPO` / `OMLX_REPO_REF` | `github.com/jundot/omlx` / `v0.8.7` | Git source + pinned tag for the `omlx` venv (alpha-stage, not on PyPI) |
 | `OMLX_PROJECT_DIR` | `/Users/mac/projects/omlx` | Where the oMLX git checkout lives |
 | `OMLX_MODEL_DIR` | `/Users/mac/.cache/omlx-models` | `--model-dir` symlink farm making every downloaded model discoverable |
 | `OMLX_MEMORY_GUARD_GB` | `30` | Soft RAM ceiling for the one oMLX process (`--memory-guard-gb`) |
@@ -464,7 +498,7 @@ use the menu) to change a live box.
 | `INSTALL_VOICE` | `0` | Speech-to-Text (`stt`) + Text-to-Speech (`tts`) — **off by default** |
 | `INSTALL_IMMICH` | `0` | Immich-ML backend (official image under Colima, :3003) — **off by default** (needs a running Immich server) |
 | `VOICE_PROJECT_DIR` | `/Users/mac/projects/macos-speech-server` | Where FluidAudio's `macos-speech-server` is cloned+built |
-| `VOICE_REPO_REF` | `bec2344…` (full SHA) | Pinned `macos-speech-server` commit — bump deliberately, then `--apply` (same discipline as `OMLX_REPO_REF`) |
+| `VOICE_REPO_REF` | `68d050a…` (full SHA) | Pinned `macos-speech-server` commit — bump deliberately, then `--apply` (same discipline as `OMLX_REPO_REF`) |
 | `VOICE_STT_MODEL` | `ultra` | Parakeet model for `stt` and Home Assistant: `ultra` (lower error rate, same 25 languages), `v3`, or `v2` (English only) |
 | `VOICESTT_PUBLIC_PORT` / `VOICESTT_BACKEND_PORT` | `5006` / `15006` | Speech-to-Text ports (proxy / backend) |
 | `IDLE_TIMEOUT_VOICESTT` / `STARTUP_TIMEOUT_VOICESTT` | `900` / `60` | STT idle-to-sleep / wake-deadline seconds |
@@ -481,6 +515,23 @@ use the menu) to change a live box.
 | `BESZEL_HUB_URL` / `BESZEL_KEY` / `BESZEL_TOKEN` | _(empty)_ | Hub URL, hub public key, universal token (plaintext in the 644 conf) — agent won't start until all three are set |
 | `BESZEL_LISTEN` | `45876` | Agent's listen port (hub SSH fallback) |
 | `BESZEL_GPU_COLLECTOR` | `macmon` | GPU source (`macmon` or `powermetrics`, empty = off). Beszel shows no ANE |
+| `INSTALL_MEETINGS` | `0` | Meeting recorder (USB mic → live transcripts) — **off by default**, needs `INSTALL_VOICE=1` |
+| `MEETINGS_PORT` | `8765` | Its web page + API (LAN, no login) |
+| `MEETINGS_DEVICE` / `MEETINGS_LANGUAGE` | `ReSpeaker` / `auto` | Mic name to look for; default language (`auto` = detected, or `en`, `de`, `ru`, … — also on the page) |
+| `MEETINGS_CHUNK_SEC` / `MEETINGS_REFINE_SEC` | `10` / `60` | Draft delay; how often the draft is re-transcribed as one block |
+| `MEETINGS_GAP_MIN` | `10` | Minutes of silence that end a meeting |
+| `MEETINGS_FINAL_PASS` / `MEETINGS_SPEAKERS` | `0` / `1` | Whole-meeting pass at the end; speaker labels |
+| `MEETINGS_AI` / `MEETINGS_MCP` | `1` / `0` | AI corrections, summary, chat; MCP endpoint for LAN agents (token `MEETINGS_MCP_TOKEN`, generated) |
+| `MEETINGS_AUDIO_RETENTION_DAYS` | `30` | Delete meeting audio after N days (transcripts stay; 0 = keep) |
+| `MEETINGS_KEEP_STEREO` | `1` | Calls: keep mic + call channels separately (`stereo.flac`) to tune the echo handling |
+| `MEETINGS_DATA_DIR` / `MEETINGS_SESSION_USER` | `/Users/Shared/meetings` / `colima-svc` | Data folder; auto-login account that holds the mic permission |
+| `INSTALL_DOCSEARCH` | `0` | Document search over paperless-ngx (own index, page, API, MCP) — **off by default**, needs `INSTALL_MLX=1` and `PAPERLESS_OCR_URL`/`_TOKEN` |
+| `DOCSEARCH_PORT` | `8767` | Search page `/`, API `/api/*`, MCP `/mcp`, `/health` |
+| `DOCSEARCH_TOKEN` | _(generated)_ | Bearer token for the page, API and MCP (created by `--apply`) |
+| `DOCSEARCH_WORK_HOURS` | `9-19` | Hours in which the LLM enrichment and large re-index runs may use the GPU; outside them only new documents are indexed (at most 20 an hour, no LLM) |
+| `DOCSEARCH_ENRICH` | `1` | `1` = LLM card per document + context sentence per passage (better results); `0` = raw text only, no background LLM work |
+| `DOCSEARCH_EXCLUDE_TAGS` | _(empty)_ | paperless tags whose documents stay out of the index; empty = `PAPERLESS_OCR_SUPERSEDED_TAG` |
+| `DOCSEARCH_DATA_DIR` | `/Users/Shared/docsearch` | The index (SQLite, mode 700 — it holds every document's text) |
 | `WATCHDOG_PRESSURE_THRESHOLD` | `warn` | `warn` or `critical` |
 | `AUTO_ACCEPT` | `0` | `1` = skip "press Enter" prompts in the TUI |
 

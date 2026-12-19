@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.local.voicetodo</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/start-voicetodo.sh</string>
+  </array>
+  <!-- Logic + LAN API only; Apple Reminders are reached through the LaunchAgent
+       com.local.voicetodo.bridge (VoiceTodo.app) in the auto-login session. -->
+  <key>UserName</key><string>@TARGET_USER@</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <!-- Settings in the plist so a change produces a plist diff -> reload. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>VOICETODO_PORT</key><string>@VOICETODO_PORT@</string>
+    <key>VOICETODO_BRIDGE_PORT</key><string>@VOICETODO_BRIDGE_PORT@</string>
+    <key>VOICETODO_DATA_DIR</key><string>@VOICETODO_DATA_DIR@</string>
+    <key>VOICETODO_LIST</key><string>@VOICETODO_LIST@</string>
+    <key>VOICETODO_AI_MODEL</key><string>@VOICETODO_AI_MODEL@</string>
+    <key>VOICETODO_QUICK_MIN</key><string>@VOICETODO_QUICK_MIN@</string>
+    <key>VOICETODO_ASSIGNEE_TAG</key><string>@VOICETODO_ASSIGNEE_TAG@</string>
+    <key>VOICETODO_NUMBERING</key><string>@VOICETODO_NUMBERING@</string>
+    <!-- Document questions go to the own index first (com.local.docsearch). -->
+    <key>VOICETODO_DOCSEARCH</key><string>@INSTALL_DOCSEARCH@</string>
+    <key>VOICETODO_DOCSEARCH_PORT</key><string>@DOCSEARCH_PORT@</string>
+    <key>VOICETODO_DOCSEARCH_TOKEN</key><string>@DOCSEARCH_TOKEN@</string>
+    <!-- General questions: own SearXNG for current facts; home questions: Home Assistant, read only. -->
+    <key>VOICETODO_CHAT_MODEL</key><string>@VOICETODO_CHAT_MODEL@</string>
+    <key>VOICETODO_SEARCH_URL</key><string>@VOICETODO_SEARCH_URL@</string>
+    <key>VOICETODO_HA_URL</key><string>@VOICETODO_HA_URL@</string>
+    <key>VOICETODO_HA_TOKEN</key><string>@VOICETODO_HA_TOKEN@</string>
+  </dict>
+  <key>StandardOutPath</key><string>/var/log/macstudio/voicetodo.log</string>
+  <key>StandardErrorPath</key><string>/var/log/macstudio/voicetodo.log</string>
+</dict>
+</plist>

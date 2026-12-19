@@ -113,6 +113,9 @@ SERVICES = [
     ("com.local.novnc",             "Remote Desktop (noVNC)",      "always"),
     ("com.local.paperless.ocr",     "Paperless Apple-OCR",         "always"),
     ("com.local.beszel.agent",      "Beszel-Agent",                "always"),
+    ("com.local.meetings",          "Meeting-Recorder",            "always"),
+    ("com.local.voicetodo",         "Sprach-To-do",                "always"),
+    ("com.local.docsearch",         "Dokumentsuche",               "always"),
 ]
 ALL_LABELS = {lbl for lbl, _n, _k in SERVICES}
 
@@ -149,6 +152,9 @@ LABEL_LOG = {
     "com.local.novnc": "novnc.log",
     "com.local.paperless.ocr": "paperless-ocr.log",
     "com.local.beszel.agent": "beszel-agent.log",
+    "com.local.meetings": "meetings.log",
+    "com.local.voicetodo": "voicetodo.log",
+    "com.local.docsearch": "docsearch.log",
 }
 
 
@@ -260,6 +266,12 @@ def active_labels():
             keep = c.get("INSTALL_PAPERLESS_OCR", "0") == "1"
         elif lbl == "com.local.beszel.agent":
             keep = c.get("INSTALL_BESZEL", "0") == "1"
+        elif lbl == "com.local.meetings":
+            keep = c.get("INSTALL_MEETINGS", "0") == "1"
+        elif lbl == "com.local.voicetodo":
+            keep = c.get("INSTALL_VOICETODO", "0") == "1"
+        elif lbl == "com.local.docsearch":
+            keep = c.get("INSTALL_DOCSEARCH", "0") == "1"
         else:
             keep = True
         if keep:

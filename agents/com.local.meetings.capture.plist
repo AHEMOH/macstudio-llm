@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- LaunchAgent, rendered into ~MEETINGS_SESSION_USER/Library/LaunchAgents and
+       bootstrapped into gui/<uid> by ensure_meetings_capture(). It must live in
+       the auto-login GUI session: macOS refuses microphone access to anything
+       started over SSH or as a LaunchDaemon. -->
+  <key>Label</key><string>com.local.meetings.capture</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/libexec/MeetingRecorder.app/Contents/MacOS/MeetingRecorder</string>
+  </array>
+  <key>LimitLoadToSessionType</key><string>Aqua</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>10</integer>
+  <!-- Audio capture: keep it out of App Nap / timer coalescing. -->
+  <key>ProcessType</key><string>Interactive</string>
+  <!-- Values here (not only in the conf) so a change produces a plist diff -> reload. -->
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>MEETINGS_DATA_DIR</key><string>@MEETINGS_DATA_DIR@</string>
+    <key>MEETINGS_DEVICE</key><string>@MEETINGS_DEVICE@</string>
+    <key>MEETINGS_CHUNK_SEC</key><string>@MEETINGS_CHUNK_SEC@</string>
+  </dict>
+  <key>StandardOutPath</key><string>/var/log/macstudio/meetings-capture.log</string>
+  <key>StandardErrorPath</key><string>/var/log/macstudio/meetings-capture.log</string>
+</dict>
+</plist>

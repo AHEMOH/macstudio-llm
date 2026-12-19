@@ -317,6 +317,243 @@ The weekly autoupdate upgrades the formula (`brew upgrade`) and restarts the age
 
 ---
 
+## Meeting recorder (`INSTALL_MEETINGS`)
+
+Plug a USB microphone into the Mac (tested: Seeed **ReSpeaker 4 Mic Array**, class-
+compliant, no driver) and every meeting in the room is recorded and transcribed — also
+the remote side of a Teams call, as long as it plays through a loudspeaker in the room.
+Open **`http://mac.home.arpa:8765/`**:
+
+Left the transcript, right the meeting's options, your goals/notes and the AI summary
+(each scrolls on its own).
+
+- **Live text:** a quick draft every 10 s (grey), replaced about every minute by a
+  refined block that ends in a pause (transcribed in one piece — no words cut). The
+  refined blocks are the meeting's text.
+- **AI corrections** (local LLM, `main-fast`): misheard words are fixed — **highlighted**,
+  hover shows what was heard. The AI first works out the current **topic** (shown as
+  dividers) and judges terms by it and by your notes.
+- **Listen back:** click a line's time to hear exactly that passage.
+- **Edit meeting** (side panel → "✎ Edit meeting"): ✎ at the end of a line edits it (your
+  changes in green, they win over the AI); per block **Delete / Restore**, **Cut from
+  here** (removes the rest, "Undo cut") and **Split from here** (the rest becomes a new
+  meeting with its audio, text, speakers and corrections — for two meetings recorded as
+  one). Deleted text is struck through in edit mode and left out of downloads, summary
+  and search; everything is reversible.
+- **Another language in the middle:** a block that comes back garbled (e.g. Russian under
+  `EN`) is automatically transcribed again with language detection. Per block, **⟳** (on
+  hover) transcribes it again in a language you pick.
+- **Search** all meetings from the box above the meeting list: the list becomes a filter —
+  only meetings with hits, the hits grouped underneath (exact words first, then ≈ related
+  by meaning via the vector index). A hit opens the meeting at that line. The list's
+  border can be dragged.
+- **Ask about this meeting** (side panel): a chat with follow-ups, answered only from the
+  transcript, with time links; "not discussed" when it isn't there. **✦ Ask all meetings**
+  does the same across every meeting (passages found by `embed` + `rerank`).
+- **Titles:** the AI names each finished meeting; ✎ renames it.
+- **Jump:** click a topic or a goal's time in the summary to scroll the transcript there.
+- **Speakers:** "Speaker 1, 2, …" — FluidAudio's diarization over the whole meeting,
+  re-run every minute and once more at the end (separates voices, not seats, so the
+  loudspeaker's remote participants are separated too). A voice keeps its number for
+  the whole meeting. A line two people spoke is split at the sentence where the speaker
+  changes (word timestamps from the stt); very short pieces the diarizer skips get the
+  nearest speaker. **Click a speaker label to name it** — the name applies to the
+  whole meeting and its downloads, and the voice goes into a small local library
+  (`voices.json`): in later meetings a matching voice is named automatically, shown
+  with a `?` (click to confirm or correct).
+- **Your goals & questions** (one per line) and **notes**, per meeting — or prepared under
+  **Next meeting** before it starts. The AI summary (every 5 min, English) checks each
+  goal/question: ✓ discussed · ◐ partly · ○ open, with what was said and when; it also
+  lists the topics, decisions, open questions and action items.
+- **Translation only on request** (`MEETINGS_TRANSLATE`, e.g. `ru`): hover a speaker block
+  and click its language button — the translation opens in a small window; "Translate
+  whole meeting" does the rest. The summary's language tab translates just the English
+  summary (seconds), not the meeting. Nothing is translated live.
+- **End of a meeting:** after 10 min without speech, when the mic is unplugged, or with
+  **End meeting**. Speakers are recomputed over the whole meeting, the summary is final,
+  and **Text / SRT / Summary / Audio** downloads appear. Silence is never stored.
+  **Re-transcribe** a finished meeting in another language (e.g. German) from the panel.
+- **Upload a recording** (iPhone voice memo, m4a, mp3, wav, …) in the meeting list: it
+  goes through the same pipeline and becomes a normal meeting (time = the file's date).
+- **Pause / Resume** and the language (`EN`, `DE`, `RU`, `Auto`) are on the page. Mixed
+  German/English: choose `Auto` (Parakeet detects the language per sentence).
+
+Everything runs on the Mac: speech-to-text is the `stt` backend (Parakeet, Neural
+Engine), speaker labels are FluidAudio (Neural Engine), the AI is the local gateway —
+nothing leaves the LAN. The AI prompts are built append-only (one growing conversation
+per meeting for corrections; summary = fixed instructions → transcript → notes), so
+oMLX's KV/SSD prefix cache reuses earlier calls (`llm-logs meetings` shows `cached`).
+The page has **no login** (like the gateway): keep it inside the LAN.
+
+**Turn it on** (on the Mac, one line each):
+
+```bash
+cd ~/macstudio-llm && git pull                        # get the latest repo
+sudo bash setup.sh --set-config INSTALL_VOICE 1       # the stt backend it transcribes with
+sudo bash setup.sh --set-config INSTALL_MEETINGS 1    # enable the recorder
+sudo bash setup.sh --apply                            # builds MeetingRecorder.app + the speaker tool, starts both halves
+```
+
+**One-time, on the Mac screen:** the first `--apply` makes macOS ask *"MeetingRecorder
+would like to access the microphone"*. Connect with VNC (`mac.home.arpa:5901`, or
+`http://mac.home.arpa:6080/vnc.html`) and click **Allow**. If you missed it: System
+Settings → Privacy & Security → Microphone → turn on **MeetingRecorder**. The page shows
+"No microphone permission" until then.
+
+Why VNC: macOS gives the microphone only to an app in a logged-in desktop session —
+never to anything started over SSH or as a background daemon (it refuses silently). So
+the recording half (`com.local.meetings.capture`) runs in the auto-login session of
+`MEETINGS_SESSION_USER` (default `colima-svc`, the account Colima already uses).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `INSTALL_MEETINGS` | `0` | Run the recorder (needs `INSTALL_VOICE=1`) |
+| `MEETINGS_PORT` | `8765` | Web page + API |
+| `MEETINGS_DEVICE` | `ReSpeaker` | Part of the mic's name (`ffmpeg -f avfoundation -list_devices true -i ''`) |
+| `MEETINGS_LANGUAGE` | `auto` | Default language: `auto` (detected per chunk), or `en`, `de`, `ru`, … (Parakeet's 25) to force one |
+| `MEETINGS_CHUNK_SEC` | `10` | Draft delay in seconds |
+| `MEETINGS_REFINE_SEC` | `60` | Refine the draft every N seconds of speech (0 = drafts only) |
+| `MEETINGS_GAP_MIN` | `10` | Minutes of silence that end a meeting |
+| `MEETINGS_FINAL_PASS` | `0` | Transcribe the whole meeting once more at the end (replaces the block text — corrections are redone) |
+| `MEETINGS_SPEAKERS` | `1` | Speaker labels (builds `fluidaudiocli` once, a few minutes) |
+| `MEETINGS_AI` | `1` | AI corrections, topics, summary, goal check (needs `INSTALL_MLX`) |
+| `MEETINGS_AI_MODEL` | `main-fast` | Gateway alias it uses |
+| `MEETINGS_AI_CONTEXT` | _(empty)_ | What the meetings are about, one phrase — steers corrections and summaries |
+| `MEETINGS_TRANSLATE` | _(empty)_ | Language for on-request translation (e.g. `ru`); empty = none |
+| `MEETINGS_SUMMARY_MIN` | `5` | Minutes between live summary updates |
+| `MEETINGS_AUDIO_RETENTION_DAYS` | `30` | Delete meeting audio after N days; transcripts stay (0 = keep) |
+| `MEETINGS_KEEP_STEREO` | `1` | Calls from the capture apps also keep both channels (`stereo.flac`) for tuning the echo handling; set `0` once it is reliable |
+| `MEETINGS_DATA_DIR` | `/Users/Shared/meetings` | `sessions/<date_time>/` = one meeting: `transcript.txt/.srt`, `audio.flac` |
+| `MEETINGS_SESSION_USER` | `colima-svc` | Auto-login account whose session holds the mic permission |
+
+**API** (JSON, same port) — e.g. for a live caption/translation page:
+
+| Call | Returns |
+|---|---|
+| `GET /api/status` | recording state, current meeting, language, backlog |
+| `GET /api/sessions` | meetings, newest first |
+| `GET /api/session/<id>` | one meeting: `segments` = `{i, k, wall, start, end, text, parts, edited, tr, topic, draft, label, speaker, auto}` (`parts` = changes with the original — AI's, or the user's when `edited`; `k` = key for edits; `label` = "Speaker N", `speaker` = its name if set), plus `summary`, `memo`, `agenda` |
+| `GET /api/search?q=…` | hits in all meetings: `{session, started, wall, speaker, text, tr}` |
+| `POST /api/session/<id>/edit` `{"k":"…","text":"…"}` | your own text for a line (empty = undo) |
+| `POST /api/session/<id>/lines` `{"keys":[…],"deleted":true}` · `/cut` `{"k":"…"}` or `{"undo":true}` · `/split` `{"k":"…"}` → `{"id"}` | delete/restore, cut, split (finished meetings) |
+| `POST /api/session/<id>/reblock` `{"from":i,"to":i,"language":"ru"}` | transcribe those lines again in another language |
+| `GET /api/session/<id>/clip?start=&end=` | WAV of that stretch (audio seconds) |
+| `POST /api/session/<id>/speaker` `{"label":"Speaker 2","name":"…"}` | name a speaker (empty name = reset) |
+| `POST /api/session/<id>/notes` `{"memo":"…","agenda":"…"}` · `/api/next` (same body) | notes and goals of a meeting / of the next one |
+| `POST /api/session/<id>/translate` `{"from":i,"to":i}` (empty = all) · `/summarize` `{"translate":true}` | translation / summary on request |
+| `POST /api/session/<id>/retranscribe` `{"language":"de"}` · `/delete` | finished meetings |
+| `POST /api/upload` (raw body, headers `X-Requested-With: meetings`, `X-Filename`, optional `X-File-Date` ms, `X-Language`) | import a recording → `{"id": …}` |
+| `GET /api/live?since=<i>` | new live lines of all meetings after index `i` (`kind`: `draft` or `refined`; a `refined` line's `block` = the chunk range whose drafts it replaces) |
+| `GET /files/<id>/transcript.txt` · `transcript.<lang>.txt` · `.srt` · `summary.md` · `audio.flac` | downloads |
+| `POST /api/pause` `{"paused":true}` · `/api/language` `{"language":"de"}` · `/api/end` `{"session":"<id>"}` | controls (JSON body required) |
+| `POST /api/ingest?source=<name>&start=<ms>` (WAV 16-bit 16 kHz, 1 or 2 channels: left = mic, right = call; header `X-Requested-With: meetings`) · `POST /api/ingest/end?source=<name>` | audio from a capture app; one meeting stream per source |
+| `GET /api/downloads` · `GET /download/<file>` · `GET /download/install-mac.sh` | recorder apps (from `MEETINGS_DATA_DIR/downloads`) |
+
+### Recording Teams calls on a PC or Mac (capture apps)
+
+A tray app (Windows) / menu bar app (macOS 14.4+) records **the call audio and your own
+microphone** while Teams is in a call — it starts when Teams opens the microphone and stops
+~8 s after the call — and sends 10-s chunks to `/api/ingest` (kept on disk while the Mac
+is unreachable). No USB mic needed. Each computer is its own source (its host name), so a
+call and a room meeting can run at the same time. "Me" = the speaker who is loudest on the
+mic channel — someone else in the room still gets their own speaker label.
+
+- **Loudspeakers → echo cancelled.** If the call plays on loudspeakers, the mic hears the other
+  side again (measured on a MacBook Air: 60–100 ms late and *louder* than the call channel). The
+  server measures that echo per 10-s chunk from the two channels (delay up to 1 s, level) and
+  subtracts it with WebRTC's echo canceller (built by `setup.sh`). Nothing is muted on your
+  computer or in Teams — this only cleans the recording for the transcript. Your words *during*
+  theirs are partly recovered (about half of them on real calls); headphones are still the best
+  way to get all of them. If the canceller is missing, or echo is left in a chunk, the mic track
+  is silenced there while the other side speaks. `llm-logs meetings` shows "loudspeaker echo … ms
+  late — echo cancelled" / "no echo … (headphones?)".
+- **Two tracks, transcribed apart.** A call is transcribed as two tracks — your microphone
+  (without the echo) and the call audio — like call-centre "dual-channel" recordings: when
+  both sides talk at once, both sentences stay complete, and every line knows its side
+  (mic → "Me", unless the diarization finds a second voice that lives only on the mic: someone
+  in the room keeps their own label; call → the other participants, never "Me"). Stored as
+  `tracks.flac` (left = mic after the gate, right = call) for re-transcribing; `audio.flac`
+  stays the mono mix for listening. Older meetings and the room microphone are unchanged.
+- **Device switches during a call** (AirPods/headset plugged in or out, default device changed):
+  both apps (1.1.0+) start the microphone again on the current device; until then the wall clock
+  fills the gap with silence, so the call audio keeps flowing (the mic is the apps' clock).
+  The Mac app also rebuilds its system-audio tap when the output device changes.
+- **Call end with a grace period.** Teams opens the microphone already before/while joining, so
+  the app may report a call end and a new call seconds later. The end takes effect after 90 s;
+  a call that starts within them continues the same meeting. "End meeting" on the page is
+  immediate.
+- **Both channels kept** (`MEETINGS_KEEP_STEREO=1`, for now): `stereo.flac` (left = mic, right
+  = call) next to `audio.flac`, to tune the echo gate and re-mix later. Not downloadable;
+  removed with the meeting and by the audio retention.
+
+The page's **⚙ button** (top right, next to "✦ Ask all" and "⇪ Upload") offers both:
+
+- **Windows:** `MeetingRecorder-Setup-<version>.exe` — per user, no admin rights; asks for
+  the server address; settings in `%APPDATA%\MeetingRecorder\config.json`, log in
+  `%LOCALAPPDATA%\MeetingRecorder\log.txt`.
+- **Mac:** in Terminal: `curl -fsSL http://mac.home.arpa:8765/download/install-mac.sh | bash`
+  (installs `~/Applications/Meeting Recorder.app` and sets the address you used plus fallbacks —
+  `mac.home.arpa` and the Mac Studio's Bonjour name `<name>.local`; curl sets no quarantine flag, so the
+  ad-hoc signed app opens without Gatekeeper's block). On the first recording macOS asks
+  for **Microphone** and **System Audio Recording** — allow both. Settings in
+  `~/Library/Application Support/MeetingRecorder/config.json`, log next to it. A new build
+  has a new ad-hoc signature, so macOS may ask again after an update.
+
+**Build and publish** (both are built from `clients/`, then copied into the download dir):
+
+```bash
+# Mac app — on the Mac Studio (Command Line Tools are enough):
+cd ~/macstudio-llm && git pull && bash clients/macos/build.sh /Users/Shared/meetings/downloads
+# Windows installer — on a Windows PC with .NET 9 SDK + Inno Setup 6, then copy it over:
+powershell -File clients\windows\build-installer.ps1
+scp clients\windows\dist\MeetingRecorder-Setup-*.exe mac@mac.home.arpa:/Users/Shared/meetings/downloads/
+```
+
+**Vector index:** every meeting is cut into ~1-minute passages, embedded with the gateway's
+`embed` alias and stored with the model id (`vectors.json` per meeting). Only changed
+passages are embedded again (after AI corrections, edits, deletions, splits, renames); a
+new `ALIAS_EMBED` rebuilds everything by itself; "Rebuild index" is on the ✦ page.
+
+### MCP for agents on the LAN (`MEETINGS_MCP=1`)
+
+`POST http://mac.home.arpa:8765/mcp` (MCP streamable HTTP, JSON responses), header
+`Authorization: Bearer <MEETINGS_MCP_TOKEN>` (generated by `--apply`, in the conf). For
+agents that plan work around the meetings — **never** transcripts or quotes:
+
+| Tool | Returns |
+|---|---|
+| `list_meetings` `{since?, limit?}` | date, duration, title, topic titles |
+| `meeting_brief` `{meeting_id}` | summary, topics, decisions, action items, open questions, goal check — people as roles |
+| `project_overview` `{since?, limit?}` | decisions, action items and open questions across recent meetings |
+| `ask` `{question, meeting_id?}` | an answer from the local model — aggregated, anonymised |
+
+Privacy layers, in order: (1) questions about individuals' private, career or HR matters
+are declined; (2) topics the AI classifies as (partly) personal are removed from all
+material; (3) the local model answers with names → roles and private matters left out;
+(4) an independent filter pass over every answer/brief; (5) a fixed redaction of every
+known name (speaker names, voice library, names the AI found, `MEETINGS_MCP_REDACT`) plus
+e-mail addresses and phone numbers. AI filters are not a guarantee — put names that must
+never appear (patients, partners) into `MEETINGS_MCP_REDACT`. **The web page itself has no
+login**: an agent on the LAN can still read `/api/…` directly until the page gets one.
+
+Example client config (Claude Code, `.mcp.json`):
+
+```json
+{"mcpServers": {"meetings": {"type": "http", "url": "http://mac.home.arpa:8765/mcp",
+  "headers": {"Authorization": "Bearer <MEETINGS_MCP_TOKEN>"}}}}
+```
+
+**Check it:**
+
+```bash
+llm-status | grep meetings      # server daemon running
+llm-logs meetings               # transcription / meetings / speakers
+llm-logs meetings-capture       # microphone side: permission, device, ffmpeg
+sudo llm-restart meetings       # restart the server (recording keeps going)
+```
+
+---
+
 ## Home Assistant Voice Assistant (Wyoming)
 
 Separate from the MQTT bridge above — this gives Home Assistant's **Assist** voice
@@ -409,8 +646,10 @@ The models `main` and `main-fast` appear in the model picker.
 For chat use `main`, which may emit reasoning that Open WebUI renders as a foldable
 "thinking" block; `main-fast` is thinking-off, so it returns clean output with no
 thinking block (the fast non-reasoning chat path).
-(Embeddings are not served by this stack — Open WebUI doesn't need them for basic
-chat, and this project doesn't expose a document-RAG embedding endpoint.)
+Embeddings (`embed`) and rerank (`rerank`) are served too, if you want Open WebUI's own
+document RAG on them. For questions about your **paperless documents**, add the document
+search as an MCP tool instead — see
+[Document search over paperless-ngx](#document-search-over-paperless-ngx-install_docsearch).
 
 ### Speech-to-Text (STT) and Text-to-Speech (TTS)
 
@@ -825,6 +1064,211 @@ Notes: `PAPERLESS_OCR_RECMODE` must be `accurate` or `fast` — **not** `livetex
 crashes headless). This supersedes the `OCR_PROVIDER=llm` path above for OCR quality; keep
 paperless-gpt only if you also want LLM-generated titles/tags. The API token sits in the
 644 conf (LAN-only, same precedent as `MQTT_PASS`/`DASHBOARD_TOKEN`).
+
+---
+
+## Document search over paperless-ngx (`INSTALL_DOCSEARCH`)
+
+An own search index over every paperless document, kept on the Mac
+(`com.local.docsearch`, port **8767**). It finds documents by meaning as well as by
+words: "сколько стоил матрас?" finds the invoice that only says "HÖVÅG 140x200", and a
+German compound like "Winterreifen" is found by "reifen". paperless is only **read**; its
+own AI index stays as it is.
+
+**Switch it on** (needs `INSTALL_MLX=1` with `embed` + `rerank`, and the paperless URL and
+token that `INSTALL_PAPERLESS_OCR` uses):
+
+```bash
+sudo bash setup.sh --set-config INSTALL_DOCSEARCH 1   # turn it on
+sudo bash setup.sh --apply                            # installs it and creates DOCSEARCH_TOKEN
+grep DOCSEARCH_TOKEN /usr/local/etc/macstudio.conf    # the token for the page and for MCP
+```
+
+**What it does on its own:**
+
+| When | What |
+|---|---|
+| every minute | asks paperless for documents changed since the last look: new ones are split into passages and embedded at once (also at night) |
+| every 10 minutes | compares the whole document list: catches deletions, restores from the trash, bulk edits, renamed correspondents/tags/types/fields |
+| weekly, within the work hours | re-reads every text and compares hashes |
+| 9–19 (`DOCSEARCH_WORK_HOURS`) | the local model (`main-fast`) writes a card per document (summary in German and Russian, generic terms for product names, amounts, dates) and one context sentence per passage. One request at a time; pauses while a meeting is recorded and for two minutes after a wake word or a search |
+| outside the work hours | only new documents, at most 20 an hour, no LLM. The first full build waits for 9:00 |
+
+Only what really changed is recomputed: unchanged passages keep their vectors and
+context; a metadata change (title, tag, correspondent, custom field, note) only rewrites
+the headers. A new `ALIAS_EMBED` re-embeds everything by itself. Documents tagged
+`ocr:superseded` (`DOCSEARCH_EXCLUDE_TAGS`) stay out; documents still carrying a
+paperless-ocr trigger tag are indexed but enriched only after the tag is gone.
+
+**Search page:** `http://mac.home.arpa:8767/` — enter the token once (kept in the
+browser). "Suchen" lists documents with the matching passages and a link to paperless;
+"Frage stellen" answers from the passages with numbered sources. The status line shows
+documents, passages, enrichment progress and whether the work window is open.
+
+**API** (all with `Authorization: Bearer <DOCSEARCH_TOKEN>`):
+
+| Call | Body / query | Returns |
+|---|---|---|
+| `POST /api/search` | `{query, keywords?, limit?, filters?: {date_from, date_to, correspondent, document_type, tag}}` | `{hits: [{doc_id, title, date, correspondent, type, amount, tags, url, score, passages}], low_confidence, took_ms}` |
+| `POST /api/ask` | `{question, filters?}` | `{answer, found, sources: [{n, doc_id, title, date, url}], hits}` — the answer in the language of the question |
+| `POST /api/list` | `{filters, limit?}` | documents with metadata and amount, newest first |
+| `GET /api/document` | `?id=&offset=&max_chars=` | metadata + text, page by page |
+| `GET /api/facets` | – | correspondents, types, tags with counts |
+| `GET /api/status` | – | counts, work window, last poll/reconcile, last error |
+| `POST /api/reconcile` | – | compare with paperless now |
+| `GET /health` | no token | counts only |
+
+```bash
+TOKEN=$(. /usr/local/etc/macstudio.conf; echo "$DOCSEARCH_TOKEN")   # on the Mac
+curl -s http://mac.home.arpa:8767/api/search -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"query": "Wie viel hat die Matratze gekostet?"}'
+```
+
+### MCP for Open WebUI and other agents
+
+`POST http://mac.home.arpa:8767/mcp` (MCP streamable HTTP, JSON responses), header
+`Authorization: Bearer <DOCSEARCH_TOKEN>`. Read-only tools:
+
+| Tool | Returns |
+|---|---|
+| `search_documents` `{query, keywords?, limit?, date_from?, date_to?, correspondent?, document_type?, tag?}` | best documents with passages, amount and paperless link |
+| `get_document` `{doc_id, offset?, max_chars?}` | metadata and the text, page by page |
+| `list_documents` `{correspondent?, document_type?, tag?, date_from?, date_to?, limit?}` | metadata lists ("all invoices from X in 2025") |
+| `list_facets` `{}` | correspondents, types and tags with counts |
+
+**Open WebUI** (`http://ollama.home.arpa`, needs 0.6.31 or newer):
+
+1. **Admin Panel → Settings → External Tools → +** (add a connection).
+2. Type **MCP (Streamable HTTP)**, URL `http://mac.home.arpa:8767/mcp`, authentication
+   **Bearer** with the token. Save; the four tools appear.
+3. Allow the tool for the local models only (**Workspace → Models → `main` / `main-fast`
+   → Tools**), and set **Function Calling: Native** in the model's advanced parameters.
+4. In a chat, switch the tool on (the **+** / tools button under the input) and ask, e.g.
+   "Сколько стоил матрас?".
+
+> **Privacy:** what a tool returns goes to the model chosen in the chat. Use only the
+> local `main` / `main-fast` with this tool — never a cloud model connection. The token
+> sees **every** document: paperless' per-user permissions are not mirrored, so give it
+> only to people who may read the whole archive.
+
+Claude Code (`.mcp.json`):
+
+```json
+{"mcpServers": {"documents": {"type": "http", "url": "http://mac.home.arpa:8767/mcp",
+  "headers": {"Authorization": "Bearer <DOCSEARCH_TOKEN>"}}}}
+```
+
+**Voice to-do:** document questions to the voice assistant are answered from this index
+only (paperless itself is not searched); with the index off or unreachable it says so.
+
+**Measuring quality** (on the Mac as `mac`; frozen test questions, written once from the
+raw text):
+
+```bash
+/usr/local/libexec/start-docsearch.sh --eval-make 50   # 50 documents → one German + one Russian question each
+/usr/local/libexec/start-docsearch.sh --eval           # Recall@1/@5 and MRR: paperless full text, BM25, vectors, hybrid, rerank
+/usr/local/libexec/start-docsearch.sh --eval tune      # only the rerank tuning variants (pool size, passages per document)
+```
+
+The query analysis of each question is stored in `eval/analysis.json` on the first run and
+reused after that, so two runs differ only in the search itself (`--fresh-analysis` asks the
+model again). `R@5~` also counts a document of the same kind from the same sender: a generic
+question like "how much did I spend at the supermarket?" is answered by another receipt too.
+The eval pauses the enrichment while it runs and uses the GPU for about 2–3 s per question
+and variant: run it inside the work hours.
+
+**Check it:**
+
+```bash
+llm-status | grep docsearch          # daemon running
+llm-logs docsearch                   # build, changes, enrichment, errors
+curl -s http://mac.home.arpa:8767/health   # counts without a token
+sudo llm-restart docsearch           # restart (the index is kept)
+```
+
+The index lives in `DOCSEARCH_DATA_DIR` (`/Users/Shared/docsearch`, mode 700). Delete
+`index.db*` there and restart to rebuild it from scratch; switching the service off keeps
+it.
+
+---
+
+## Voice assistant: general questions, home, web search (`INSTALL_VOICETODO`)
+
+Besides the to-do list, calendar and documents, "Okay Nabu" answers **general questions**
+(local model, `VOICETODO_CHAT_MODEL`, empty = `main-fast`), **questions about the home**
+(Home Assistant, read only) and, when a question needs current facts, runs **one web search**
+on your own SearXNG. After every answer it listens 7 s more without the wake word (up to 6
+turns). What is heard there counts only when it is the same person and clearly meant for the
+assistant — talk in the room, comments on the answer and "спасибо" are dropped silently
+(`follow-up ignored` in the logs).
+
+What leaves the house: only the short search query (no names, addresses or document
+contents; every one is logged as `web search: …` in `llm-logs voicetodo`). Home Assistant
+is only read: `GET /api/states` of the listed entities and `weather.get_forecasts` (a
+response-only forecast). The car is never woken; old car readings are answered with their
+age.
+
+**Home Assistant (you do this once):**
+
+1. In Home Assistant: Settings → People → **Add person** "Sprachassistent Mac", allow
+   login, **not** administrator.
+2. Log in as that user (private window), Profile → Security → **Long-lived access
+   tokens** → Create. Copy it.
+3. On the Mac:
+   ```bash
+   sudo bash setup.sh --set-config VOICETODO_HA_URL http://192.168.178.8:8123   # your HA address
+   sudo bash setup.sh --set-config VOICETODO_HA_TOKEN '<the token>'
+   sudo bash setup.sh --apply                                                    # reloads voicetodo
+   ```
+4. Which entities it may read: `/Users/Shared/voicetodo/ha-entities.txt`, one entity id
+   per line (pre-filled with the entities exposed to Assist + `weather.forecast_home`).
+   Edits apply to the next question. Only state + unit reach the model (weather: temperature,
+   humidity, wind, clouds) — never other attributes such as the tracker's coordinates.
+
+A non-admin HA user can still switch devices in principle; the assistant never calls a
+service other than the forecast, and the token sits in the conf and the voicetodo plist
+like the other local tokens.
+
+**SearXNG (web search, optional):** a Portainer stack on any LAN host:
+
+```yaml
+services:
+  searxng:
+    image: searxng/searxng:latest
+    container_name: searxng
+    restart: unless-stopped
+    ports:
+      - "8888:8080"
+    volumes:
+      - ./searxng:/etc/searxng
+    environment:
+      - SEARXNG_BASE_URL=http://<host>:8888/
+```
+
+`./searxng/settings.yml` next to it (JSON output must be enabled, the bot limiter off —
+only the Mac talks to it):
+
+```yaml
+use_default_settings: true
+server:
+  secret_key: "<openssl rand -hex 32>"
+  limiter: false
+  image_proxy: false
+search:
+  safe_search: 1
+  formats:
+    - html
+    - json
+```
+
+Then on the Mac: `sudo bash setup.sh --set-config VOICETODO_SEARCH_URL http://<host>:8888`
+and `--apply`. Test: `curl -s 'http://<host>:8888/search?q=test&format=json' | head -c 300`.
+Empty `VOICETODO_SEARCH_URL` = no web search; the assistant then says it cannot check
+current facts.
+
+**Model for general questions:** `main-fast` answers in about 3–5 s (intent + answer) and
+now and then gets a fact wrong (measured: an age, a distance); `VOICETODO_CHAT_MODEL=main`
+(thinking) was right on every test question but takes about 9–13 s per answer.
 
 ---
 

@@ -26,6 +26,14 @@ PLIST_DIR=/Library/LaunchDaemons
 MOTD_FILE=/etc/motd
 MOTD_BACKUP=/etc/motd.macstudio.bak
 MOTD_BASE=/etc/motd.macstudio.base
+# Meeting recorder capture side: a LaunchAgent in MEETINGS_SESSION_USER's GUI
+# session, NOT a LaunchDaemon — so not in ALL_LABELS (see ensure_meetings_capture).
+MEETINGS_AGENT_LABEL=com.local.meetings.capture
+MEETINGS_APP="$LIBEXEC_DIR/MeetingRecorder.app"
+# Voice to-do EventKit bridge: same reason — Reminders access (TCC) only exists in the
+# GUI session of the account signed in to iCloud (see ensure_voicetodo_bridge).
+VOICETODO_AGENT_LABEL=com.local.voicetodo.bridge
+VOICETODO_APP="$LIBEXEC_DIR/VoiceTodo.app"
 
 # --- Labels & their plist source filenames ---------------------------------
 # Always-on services
@@ -51,6 +59,9 @@ ALWAYS_ON_LABELS=(
   com.local.novnc
   com.local.paperless.ocr
   com.local.beszel.agent
+  com.local.meetings
+  com.local.voicetodo
+  com.local.docsearch
 )
 # On-demand backends (KeepAlive=false, RunAtLoad=false)
 ONDEMAND_LABELS=(
@@ -222,6 +233,67 @@ CONFIG_KEYS=(
   PAPERLESS_OCR_VLM_TIMEOUT_SEC
   PAPERLESS_OCR_PICTURE_DETECT
   PAPERLESS_OCR_PICTURE_TAG_PREFIX
+  INSTALL_MEETINGS
+  MEETINGS_PORT
+  MEETINGS_DATA_DIR
+  MEETINGS_SESSION_USER
+  MEETINGS_DEVICE
+  MEETINGS_LANGUAGE
+  MEETINGS_CHUNK_SEC
+  MEETINGS_REFINE_SEC
+  MEETINGS_GAP_MIN
+  MEETINGS_FINAL_PASS
+  MEETINGS_SPEAKERS
+  MEETINGS_AI
+  MEETINGS_AI_MODEL
+  MEETINGS_AI_CONTEXT
+  MEETINGS_TRANSLATE
+  MEETINGS_SUMMARY_MIN
+  MEETINGS_MCP
+  MEETINGS_MCP_TOKEN
+  MEETINGS_MCP_REDACT
+  MEETINGS_AUDIO_RETENTION_DAYS
+  MEETINGS_KEEP_STEREO
+  MEETINGS_ROOM_CAPTURE
+  INSTALL_VOICETODO
+  VOICETODO_PORT
+  VOICETODO_BRIDGE_PORT
+  VOICETODO_DATA_DIR
+  VOICETODO_SESSION_USER
+  VOICETODO_LIST
+  VOICETODO_AI_MODEL
+  VOICETODO_QUICK_MIN
+  VOICETODO_ASSIGNEE_TAG
+  VOICETODO_NUMBERING
+  VOICETODO_LISTEN
+  VOICETODO_DEVICE
+  VOICETODO_WAKEWORD
+  VOICETODO_WAKE_CUTOFF
+  VOICETODO_TV_SECTOR
+  VOICETODO_DIR_TOL
+  VOICETODO_VOICE_SAME
+  VOICETODO_AUDIO_OUT
+  VOICETODO_VOICE
+  VOICETODO_VOICE_DE
+  VOICETODO_PAUSE_IN_CALLS
+  VOICETODO_CALENDARS
+  VOICETODO_PAPERLESS
+  VOICETODO_HA_URL
+  VOICETODO_HA_TOKEN
+  VOICETODO_SEARCH_URL
+  VOICETODO_CHAT_MODEL
+  VOICETODO_BEEP
+  VOICETODO_BEEP_END
+  VOICETODO_BEEP_VOLUME
+  VOICETODO_OUTPUT_VOLUME
+  VOICETODO_USB_CONTROL
+  INSTALL_DOCSEARCH
+  DOCSEARCH_PORT
+  DOCSEARCH_DATA_DIR
+  DOCSEARCH_TOKEN
+  DOCSEARCH_WORK_HOURS
+  DOCSEARCH_ENRICH
+  DOCSEARCH_EXCLUDE_TAGS
   AUTO_ACCEPT
 )
 # Bash-3.2 safe (macOS ships /bin/bash 3.2): lookup functions instead of
@@ -245,7 +317,7 @@ config_default() {
     LLM_REQUEST_TIMEOUT)         echo 3600 ;;
     TEXT_ENGINE)                 echo omlx ;;
     OMLX_REPO)                   echo https://github.com/jundot/omlx ;;
-    OMLX_REPO_REF)               echo v0.8.5 ;;
+    OMLX_REPO_REF)               echo v0.8.7 ;;
     OMLX_PROJECT_DIR)            echo /Users/mac/projects/omlx ;;
     OMLX_MODEL_DIR)              echo /Users/mac/.cache/omlx-models ;;
     OMLX_MEMORY_GUARD_GB)        echo 30 ;;
@@ -274,7 +346,7 @@ config_default() {
     MFLUX_MODEL_DIR)             echo /Users/mac/.cache/mflux-models ;;
     INSTALL_VOICE)               echo 0 ;;
     VOICE_PROJECT_DIR)           echo /Users/mac/projects/macos-speech-server ;;
-    VOICE_REPO_REF)              echo bec23445cfc76cdd4b27c2bc93d13bc348601dbe ;;
+    VOICE_REPO_REF)              echo 68d050ad27baf47dc32530dbc94b414ee30e0025 ;;
     VOICE_STT_MODEL)             echo ultra ;;
     VOICESTT_PUBLIC_PORT)        echo 5006 ;;
     VOICESTT_BACKEND_PORT)       echo 15006 ;;
@@ -381,6 +453,67 @@ config_default() {
     PAPERLESS_OCR_VLM_TIMEOUT_SEC) echo 300 ;;
     PAPERLESS_OCR_PICTURE_DETECT) echo 1 ;;
     PAPERLESS_OCR_PICTURE_TAG_PREFIX) echo bild: ;;
+    INSTALL_MEETINGS)            echo 0 ;;
+    MEETINGS_PORT)               echo 8765 ;;
+    MEETINGS_DATA_DIR)           echo /Users/Shared/meetings ;;
+    MEETINGS_SESSION_USER)       echo colima-svc ;;
+    MEETINGS_DEVICE)             echo ReSpeaker ;;
+    MEETINGS_LANGUAGE)           echo auto ;;
+    MEETINGS_CHUNK_SEC)          echo 10 ;;
+    MEETINGS_REFINE_SEC)         echo 60 ;;
+    MEETINGS_GAP_MIN)            echo 10 ;;
+    MEETINGS_FINAL_PASS)         echo 0 ;;
+    MEETINGS_SPEAKERS)           echo 1 ;;
+    MEETINGS_AI)                 echo 1 ;;
+    MEETINGS_AI_MODEL)           echo main-fast ;;
+    MEETINGS_AI_CONTEXT)         echo "" ;;
+    MEETINGS_TRANSLATE)          echo "" ;;
+    MEETINGS_SUMMARY_MIN)        echo 5 ;;
+    MEETINGS_MCP)                echo 0 ;;
+    MEETINGS_MCP_TOKEN)          echo "" ;;
+    MEETINGS_MCP_REDACT)         echo "" ;;
+    MEETINGS_AUDIO_RETENTION_DAYS) echo 30 ;;
+    MEETINGS_KEEP_STEREO)        echo 1 ;;
+    MEETINGS_ROOM_CAPTURE)       echo 1 ;;
+    INSTALL_VOICETODO)           echo 0 ;;
+    VOICETODO_PORT)              echo 8766 ;;
+    VOICETODO_BRIDGE_PORT)       echo 18766 ;;
+    VOICETODO_DATA_DIR)          echo /Users/Shared/voicetodo ;;
+    VOICETODO_SESSION_USER)      echo colima-svc ;;
+    VOICETODO_LIST)              echo "Дела" ;;
+    VOICETODO_AI_MODEL)          echo main-fast ;;
+    VOICETODO_QUICK_MIN)         echo 15 ;;
+    VOICETODO_ASSIGNEE_TAG)      echo 1 ;;
+    VOICETODO_NUMBERING)         echo 0 ;;
+    VOICETODO_LISTEN)            echo 0 ;;
+    VOICETODO_DEVICE)            echo ReSpeaker ;;
+    VOICETODO_WAKEWORD)          echo okay_nabu ;;
+    VOICETODO_WAKE_CUTOFF)       echo "" ;;
+    VOICETODO_TV_SECTOR)         echo 30 ;;
+    VOICETODO_DIR_TOL)           echo 50 ;;
+    VOICETODO_VOICE_SAME)        echo 0.25 ;;
+    VOICETODO_HA_URL)            echo "" ;;
+    VOICETODO_HA_TOKEN)          echo "" ;;
+    VOICETODO_SEARCH_URL)        echo "" ;;
+    VOICETODO_CHAT_MODEL)        echo "" ;;
+    VOICETODO_AUDIO_OUT)         echo "Mac Studio Speakers" ;;
+    VOICETODO_VOICE)             echo "" ;;
+    VOICETODO_VOICE_DE)          echo "Anna (Premium)" ;;
+    VOICETODO_PAUSE_IN_CALLS)    echo 1 ;;
+    VOICETODO_CALENDARS)         echo "" ;;
+    VOICETODO_PAPERLESS)         echo 1 ;;
+    VOICETODO_BEEP)              echo Glass ;;
+    VOICETODO_BEEP_END)          echo Pop ;;
+    VOICETODO_BEEP_VOLUME)       echo 5 ;;
+    VOICETODO_OUTPUT_VOLUME)     echo 60 ;;
+    VOICETODO_USB_CONTROL)       echo 1 ;;
+    INSTALL_DOCSEARCH)           echo 0 ;;
+    DOCSEARCH_PORT)              echo 8767 ;;
+    DOCSEARCH_DATA_DIR)          echo /Users/Shared/docsearch ;;
+    DOCSEARCH_TOKEN)             echo "" ;;
+    DOCSEARCH_WORK_HOURS)        echo 9-19 ;;
+    DOCSEARCH_ENRICH)            echo 1 ;;
+    DOCSEARCH_EXCLUDE_TAGS)      echo "" ;;
     AUTO_ACCEPT)                 echo 0 ;;
     *)                           echo "" ;;
   esac
@@ -398,7 +531,7 @@ config_hint() {
     LLM_REQUEST_TIMEOUT)         echo "Per-request timeout in seconds for the text engine + LiteLLM (default 3600 = 60 min; long docs/OCR)" ;;
     TEXT_ENGINE)                 echo "Engine serving 'main'/'embed'/'rerank': omlx (UNIFIED text+images+embed+rerank in ONE process, SSD paged-prefix-cache, continuous batching). The only supported engine" ;;
     OMLX_REPO)                   echo "Git URL of oMLX (jundot/omlx), cloned+editable-installed into OMLX_PROJECT_DIR" ;;
-    OMLX_REPO_REF)               echo "Pinned oMLX tag (default v0.8.5, stable 2026-12-04 — Qwen4 support, long-prompt admission and decode-headroom fixes, a slow SSD-cache read no longer freezes running requests, idle models stay wired, transformers 5.25; same mlx/mlx-vlm as v0.8.4; model_settings.json version 3 upstream, our version-1 file only logs a warning. Production against production on the M1 Max with gemma4-26b-qat + fp16: extraction 10.1/25.0/54.2 s vs 9.4/26.3/53.7 s on v0.8.4 at 5K/15K/30K, decode 63.5 vs 62.8 tok/s, 17K prefill 583 vs 557 tok/s, tool calls 18/18 — speed-neutral. Both local patches apply unchanged. Before that v0.8.4, stable 2026-11-26 — MLX 0.32.5 + mlx-vlm 0.8.1, NaN vision features are no longer cached (#5597), vision-cache and KV-cache keys carry the numerics revision; the rest of 0.8.3/0.8.4 is Inkling/Hy4/DeepSeek work. Sandbox on the M1 Max with gemma4-26b-qat, bf16: decode 60/45 tok/s short/17K, prefill 479 tok/s at 17K, extraction 11.8/32.7/68.3 s at 5K/15K/30K — same as v0.8.2. Native kernels must be rebuilt (make kernels, automatic). Before that v0.8.2, stable 2026-11-21 — speed-neutral on the M1 Max against v0.7.3 with gemma4-26b-qat, production against production: decode +2-4%, prefill 0-3% slower, long-document extraction within 3% at unchanged accuracy; a sandbox run without the SSD cache had suggested +5-8% prefill, which production did not confirm. New in the 0.8 line: tool-call parsing fixes, compiled-grammar cache capped at 1 GiB, reasoning_effort none/off = thinking off, five native kernel groups instead of four; a version-1 model_settings.json only logs a warning. The new scheduler default Concurrent Request Priority 'Balanced' changes nothing measurable for gemma4 here: a short request arriving 5 s into a 28K-token prefill still waits about 58 s for its first token, same as on v0.7.3. Before that v0.7.3, stable 2026-10-31 — back to stable-tag discipline after the v0.7.3rc1 RC exception of 2026-10-30 (after the v0.7.3.dev1 DEV-tag exception of 2026-10-24: +6-12% decode/prefill for gemma4 on M1 Max): Metal relaxed context-store timeout on pre-M5 Macs against 0000000e errors in long prefills, memory guard re-reads iogpu.wired_limit_mb, incomplete_tool_call error instead of raw text, per-model activation_fp16_enabled (M1/M2 "Float16 Activations", seeded via OMLX_ACTIVATION_FP16=1); v0.7.3 final adds the stuck-prefill-memory-guard fix and in-place batch KV cache updates) — bump deliberately + --apply, prefer STABLE tags (v0.6.0 made 'omlx serve' a pure multi-model --model-dir server — its serve subcommand DROPPED --model, which our wrapper never passed anyway — and added --memory-guard presets, our explicit --memory-guard-gb still wins; v0.6.3rc2 was the ONE deliberate RC exception 2026-08-21: oQ-quant support + Qwen ANE/CPU prefill groundwork for the planned Ornith-1.5 main switch; v0.6.4 pinned 2026-09-06 returns to stable-tag discipline — Qwen3.8-Flash-Next support + model-loading/continuous-batching fixes, tool_choice patch verified to still apply cleanly; v0.7.0 pinned 2026-10-10 — rebuilt memory guard (--memory-guard-gb unchanged), M1 Max native-decode threadgroup fix, mlx 0.32.2 + custom kernels built at pip install; expect one SSD-prefix-cache cold start per model after a bump)" ;;
+    OMLX_REPO_REF)               echo "Pinned oMLX tag (default v0.8.7, stable 2026-12-18 — three security fixes: GHSA-fg8r admin key without a key set, GHSA-9gf4 a chat_template inside chat_template_kwargs was rendered without the sandbox (now HTTP 400), GHSA-xw6q secrets in TRACE logs; Muse Glimmer 1.5 + DFlash-2 drafter support; same mlx/mlx-vlm/transformers as v0.8.5; model_settings.json version 4 upstream, our version-1 file still honoured. The tool_choice patch was re-based (v0.8.6 resolves the template tools before the json-instruction block), the fp16 patch applies unchanged. Sandbox on the M1 Max with gemma4-26b-qat + fp16: all smoke tests pass, forced tool calls 10/10 without thinking, extraction fields 35/36, vision 15/15. Production against production the same day (v0.8.5 at 16:50, v0.8.7 at 19:30): extraction 10.0/25.3/54.9 s -> 9.9/25.0/53.1 s at 5K/15K/30K, decode 63.7 -> 64.0 tok/s, 17K prefill 575 -> 608 tok/s, tool calls 18/18 and fields 106/108 both, forced tool calls 10/10 with and without thinking, gateway suites gw.py + gw2.py all pass — speed-neutral. Before that v0.8.5, stable 2026-12-04 — Qwen4 support, long-prompt admission and decode-headroom fixes, a slow SSD-cache read no longer freezes running requests, idle models stay wired, transformers 5.25; same mlx/mlx-vlm as v0.8.4; model_settings.json version 3 upstream, our version-1 file only logs a warning. Production against production on the M1 Max with gemma4-26b-qat + fp16: extraction 10.1/25.0/54.2 s vs 9.4/26.3/53.7 s on v0.8.4 at 5K/15K/30K, decode 63.5 vs 62.8 tok/s, 17K prefill 583 vs 557 tok/s, tool calls 18/18 — speed-neutral. Both local patches apply unchanged. Before that v0.8.4, stable 2026-11-26 — MLX 0.32.5 + mlx-vlm 0.8.1, NaN vision features are no longer cached (#5597), vision-cache and KV-cache keys carry the numerics revision; the rest of 0.8.3/0.8.4 is Inkling/Hy4/DeepSeek work. Sandbox on the M1 Max with gemma4-26b-qat, bf16: decode 60/45 tok/s short/17K, prefill 479 tok/s at 17K, extraction 11.8/32.7/68.3 s at 5K/15K/30K — same as v0.8.2. Native kernels must be rebuilt (make kernels, automatic). Before that v0.8.2, stable 2026-11-21 — speed-neutral on the M1 Max against v0.7.3 with gemma4-26b-qat, production against production: decode +2-4%, prefill 0-3% slower, long-document extraction within 3% at unchanged accuracy; a sandbox run without the SSD cache had suggested +5-8% prefill, which production did not confirm. New in the 0.8 line: tool-call parsing fixes, compiled-grammar cache capped at 1 GiB, reasoning_effort none/off = thinking off, five native kernel groups instead of four; a version-1 model_settings.json only logs a warning. The new scheduler default Concurrent Request Priority 'Balanced' changes nothing measurable for gemma4 here: a short request arriving 5 s into a 28K-token prefill still waits about 58 s for its first token, same as on v0.7.3. Before that v0.7.3, stable 2026-10-31 — back to stable-tag discipline after the v0.7.3rc1 RC exception of 2026-10-30 (after the v0.7.3.dev1 DEV-tag exception of 2026-10-24: +6-12% decode/prefill for gemma4 on M1 Max): Metal relaxed context-store timeout on pre-M5 Macs against 0000000e errors in long prefills, memory guard re-reads iogpu.wired_limit_mb, incomplete_tool_call error instead of raw text, per-model activation_fp16_enabled (M1/M2 "Float16 Activations", seeded via OMLX_ACTIVATION_FP16=1); v0.7.3 final adds the stuck-prefill-memory-guard fix and in-place batch KV cache updates) — bump deliberately + --apply, prefer STABLE tags (v0.6.0 made 'omlx serve' a pure multi-model --model-dir server — its serve subcommand DROPPED --model, which our wrapper never passed anyway — and added --memory-guard presets, our explicit --memory-guard-gb still wins; v0.6.3rc2 was the ONE deliberate RC exception 2026-08-21: oQ-quant support + Qwen ANE/CPU prefill groundwork for the planned Ornith-1.5 main switch; v0.6.4 pinned 2026-09-06 returns to stable-tag discipline — Qwen3.8-Flash-Next support + model-loading/continuous-batching fixes, tool_choice patch verified to still apply cleanly; v0.7.0 pinned 2026-10-10 — rebuilt memory guard (--memory-guard-gb unchanged), M1 Max native-decode threadgroup fix, mlx 0.32.2 + custom kernels built at pip install; expect one SSD-prefix-cache cold start per model after a bump)" ;;
     OMLX_PROJECT_DIR)            echo "Where ensure_omlx_project() clones+builds oMLX (git clone + pip install -e, one-time + on ref bump during --apply)" ;;
     OMLX_MODEL_DIR)              echo "--model-dir symlink farm (one <org>--<name> HF-repo entry per downloaded row) that makes every model — main AND embed/rerank — discoverable by the one resident oMLX process under its real HF repo name" ;;
     OMLX_MEMORY_GUARD_GB)        echo "oMLX's soft RAM ceiling (--memory-guard-gb) — matches the project's 30GB wired-memory hard rule. oMLX has no hard --max-kv-size-equivalent flag" ;;
@@ -427,7 +560,7 @@ config_hint() {
     MFLUX_MODEL_DIR)             echo "Where ensure_mflux_model() saves the pre-quantized checkpoint (mflux-save, one-time during --apply). Subdirectory name is <MFLUX_MODEL>-q<MFLUX_QUANTIZE>" ;;
     INSTALL_VOICE)               echo "1 = run two on-demand voice backends exposed via LiteLLM as 'stt'/'tts' aliases for OpenWebUI's native voice input/output: Speech-to-Text via FluidAudio's macos-speech-server (Parakeet, Apple Neural Engine — measured zero GPU contention with the resident main LLM) and Text-to-Speech via macOS's own 'say' (faster and bug-free vs. macos-speech-server's bundled TTS, see CLAUDE.md). Opt-in (default 0) — NOT part of the model catalog, same reasoning as INSTALL_IMAGES" ;;
     VOICE_PROJECT_DIR)           echo "Where ensure_voice_project() clones+builds FluidAudio's macos-speech-server (git clone + swift build -c release, one-time during --apply, several minutes)" ;;
-    VOICE_REPO_REF)              echo "Pinned macos-speech-server commit — full 40-char SHA so it stays fetchable (default = upstream HEAD as of 2026-11-18, bec2344: the stt 'language' form field is now honoured as a script filter — ISO 639-1 code of a loaded-model language such as de/ru/en, or omitted/'auto'; anything else, e.g. 'de-DE', is rejected with HTTP 400 instead of being ignored — and verbose_json reports the detected language; before that cce7baf, 2026-11-02: FluidAudio 0.17.7 + Parakeet Ultra, Qwen3 STT engine removed; includes the Wyoming close-on-EOF fix #42 and GET /health). Same pin discipline as OMLX_REPO_REF; bump deliberately + --apply. Any local patches/macos-speech-server-*.patch must still apply — if upstream merges an equivalent fix, retire the patch instead of fighting the conflict (done 2026-09-16 for Wyoming-languages, 2a03e7d, and 2026-10-30 for Wyoming close-on-EOF, #42)" ;;
+    VOICE_REPO_REF)              echo "Pinned macos-speech-server commit — full 40-char SHA so it stays fetchable (default = upstream HEAD as of 2026-12-07, 68d050a: verbose_json segments now carry the 'tokens' key that OpenAI client libraries require — always an empty list, Parakeet's token ids are not Whisper's; FluidAudio stays 0.17.7 via Package.resolved; test build in a separate clone 2026-12-19: DE/RU transcription unchanged. Before that bec2344, 2026-11-18: the stt 'language' form field is now honoured as a script filter — ISO 639-1 code of a loaded-model language such as de/ru/en, or omitted/'auto'; anything else, e.g. 'de-DE', is rejected with HTTP 400 instead of being ignored — and verbose_json reports the detected language; before that cce7baf, 2026-11-02: FluidAudio 0.17.7 + Parakeet Ultra, Qwen3 STT engine removed; includes the Wyoming close-on-EOF fix #42 and GET /health). Same pin discipline as OMLX_REPO_REF; bump deliberately + --apply. Any local patches/macos-speech-server-*.patch must still apply — if upstream merges an equivalent fix, retire the patch instead of fighting the conflict (done 2026-09-16 for Wyoming-languages, 2a03e7d, and 2026-10-30 for Wyoming close-on-EOF, #42)" ;;
     VOICE_STT_MODEL)             echo "Parakeet model for stt + the Wyoming/Home-Assistant STT: ultra (default since 2026-11-06 — post-trained v3, same 25 languages and speed, lower WER, ~630 MB downloaded on first start) | v3 (Parakeet TDT 0.6B v3, multilingual) | v2 (English-only). Upstream rejects any other value at startup, so setup.sh falls back to v3 with a warning" ;;
     VOICESTT_PUBLIC_PORT)        echo "Public on-demand-proxy port for the Speech-to-Text backend (default 5006)" ;;
     VOICESTT_BACKEND_PORT)       echo "Internal port the speech-server binary binds (127.0.0.1 only, default 15006)" ;;
@@ -522,6 +655,67 @@ config_hint() {
     PAPERLESS_OCR_VLM_TIMEOUT_SEC) echo "HTTP timeout (seconds) for a VLM page request (default 300; a big model can be slow)" ;;
     PAPERLESS_OCR_PICTURE_DETECT) echo "1 = when Apple Vision reads (almost) nothing, one VLM call checks whether the page is a picture (drawing/painting, photo, graphic). A picture gets a short title, an invisible 'Bildbeschreibung' text layer and a tag; documents (handwriting) take the VLM route as before. 0 = off" ;;
     PAPERLESS_OCR_PICTURE_TAG_PREFIX) echo "Tag prefix for detected pictures (default bild: -> bild:zeichnung, bild:foto, bild:grafik). Map them to a document type / person with a paperless workflow" ;;
+    INSTALL_MEETINGS)            echo "1 = meeting recorder: records the USB mic (MEETINGS_DEVICE) whenever it is plugged in, transcribes it live with the stt backend (needs INSTALL_VOICE=1) and serves the transcripts on MEETINGS_PORT. Opt-in (default 0). One-time: click Allow on the microphone prompt on the Mac screen (VNC) after the first --apply" ;;
+    MEETINGS_PORT)               echo "Web page + API of the meeting recorder (default 8765): http://<mac>:8765/. LAN, no login — like the gateway" ;;
+    MEETINGS_DATA_DIR)           echo "Where audio chunks, transcripts and meeting audio live (default /Users/Shared/meetings — shared by TARGET_USER and MEETINGS_SESSION_USER)" ;;
+    MEETINGS_SESSION_USER)       echo "Auto-login account whose GUI session runs the capture agent (default colima-svc, same account as IMMICH_SESSION_USER). macOS only grants microphone access to a GUI session, never over SSH or to a LaunchDaemon" ;;
+    MEETINGS_DEVICE)             echo "Part of the audio input's name to record from (default ReSpeaker; see: ffmpeg -f avfoundation -list_devices true -i '')" ;;
+    MEETINGS_LANGUAGE)           echo "Default transcription language: a two-letter code of Parakeet's 25 languages (en, de, ru, …) or auto. Changeable on the web page (default auto)" ;;
+    MEETINGS_CHUNK_SEC)          echo "Length of the recorded chunks = delay of the live text in seconds (default 10). Shorter = faster live text, more cut words between chunks (the final pass fixes those)" ;;
+    MEETINGS_REFINE_SEC)         echo "Live text comes as a quick draft per chunk (grey on the page); every this many seconds of speech the drafts are transcribed again as one block with full context and replaced (default 60; 0 = drafts only). The final pass still re-does the whole meeting" ;;
+    MEETINGS_GAP_MIN)            echo "A meeting ends after this many minutes without speech (default 10); the next speech starts a new one" ;;
+    MEETINGS_FINAL_PASS)         echo "1 = after a meeting ends, transcribe its whole audio once more in one piece (replaces the text, so corrections/translation/summary are redone). Default 0: the refined blocks already end in pauses and are the final text" ;;
+    MEETINGS_AI)                 echo "1 = AI layer through the local gateway (needs INSTALL_MLX): corrects misheard words (changes marked on the page, original kept), translates (MEETINGS_TRANSLATE), writes a live summary and checks the user's own goals/questions (default 1)" ;;
+    MEETINGS_AI_MODEL)           echo "Gateway alias for the AI layer (default main-fast = the main model without thinking)" ;;
+    MEETINGS_AI_CONTEXT)         echo "What the meetings are about, one phrase — steers corrections and summaries (e.g. 'a paediatric nephrology study meeting'). Empty = 'a work meeting'" ;;
+    MEETINGS_TRANSLATE)          echo "Two-letter language for the live translation column + the second summary (e.g. ru, de). Empty = no translation" ;;
+    MEETINGS_MCP)                echo "1 = MCP endpoint http://<mac>:MEETINGS_PORT/mcp for agents on the LAN (token below): list meetings, anonymised briefs, project overview, questions — never transcripts, names become roles, private matters are left out. Opt-in (default 0). The web page has no login on purpose (LAN only)" ;;
+    MEETINGS_MCP_TOKEN)          echo "Bearer token for the MCP endpoint. Empty = auto-generated on the next --apply when MEETINGS_MCP=1. Plaintext in this 644 conf — LAN-only, like DASHBOARD_TOKEN" ;;
+    MEETINGS_MCP_REDACT)         echo "Extra words the MCP answers must never contain, comma-separated (e.g. names of patients, partners or places). Speaker names and names the AI finds are redacted automatically" ;;
+    MEETINGS_SUMMARY_MIN)        echo "Minutes between live summary updates while a meeting runs (default 5); a final one is written at the end" ;;
+    MEETINGS_SPEAKERS)           echo "1 = label who speaks (Speaker 1, 2, …) with FluidAudio's offline diarization on the Neural Engine — re-run over the whole meeting after every refine and at the end (measured ~90x real time). Builds the fluidaudiocli once from the FluidAudio version the stt server uses. 0 = no labels (default 1)" ;;
+    MEETINGS_AUDIO_RETENTION_DAYS) echo "Delete a meeting's audio.flac after this many days (default 30; 0 = keep forever). Transcripts are kept" ;;
+    MEETINGS_KEEP_STEREO)        echo "1 = calls from the capture apps also keep both channels separately (stereo.flac in the meeting folder: left = microphone, right = call audio) — to tune the echo suppression and re-mix later. Deleted with the meeting and after MEETINGS_AUDIO_RETENTION_DAYS like audio.flac; not downloadable. Set 0 once the echo handling is reliable (default 1)" ;;
+    MEETINGS_ROOM_CAPTURE)       echo "1 = also record the USB room microphone (MEETINGS_DEVICE) on this Mac whenever it is plugged in (capture agent in the auto-login session). 0 = never touch any microphone here: meetings come only from the capture apps on PCs/Macs (/api/ingest) — e.g. when the USB mic serves something else (default 1)" ;;
+    INSTALL_VOICETODO)           echo "1 = voice to-do list: keeps one Apple Reminders list (VOICETODO_LIST) sorted by urgency/effort with the local LLM — tasks come from Home Assistant (Voice PE, HA app) over a LAN API, and entries made by Siri/typing are assessed afterwards. Needs INSTALL_MLX, iCloud Reminders switched on in VOICETODO_SESSION_USER's account and one Allow click (VNC) for VoiceTodo.app" ;;
+    VOICETODO_PORT)              echo "LAN API of the voice to-do service (default 8766): POST /api/command|add|done|undo, GET /api/next|list|health. LAN, no login — like the gateway" ;;
+    VOICETODO_BRIDGE_PORT)       echo "Loopback port of the EventKit bridge VoiceTodo.app (default 18766; 127.0.0.1 only)" ;;
+    VOICETODO_DATA_DIR)          echo "State of the voice to-do service (default /Users/Shared/voicetodo — shared by TARGET_USER and VOICETODO_SESSION_USER)" ;;
+    VOICETODO_SESSION_USER)      echo "Auto-login account signed in to the iCloud account that owns the list (default colima-svc). macOS only grants Reminders access to a GUI session of that user" ;;
+    VOICETODO_LIST)              echo "Name of the Reminders list to keep sorted (default Дела). Create and share it on the iPhone; the service never creates it" ;;
+    VOICETODO_AI_MODEL)          echo "Gateway alias for the assessment (default main-fast = the main model without thinking)" ;;
+    VOICETODO_QUICK_MIN)         echo "Tasks estimated at up to this many minutes get a ⚡ in front of the title (default 15)" ;;
+    VOICETODO_ASSIGNEE_TAG)      echo "1 = when a sentence names who should do it, the title ends with '→ Name' (Apple's own 'assign' can't be set through EventKit). 0 = off (default 1)" ;;
+    VOICETODO_LISTEN)            echo "1 = living-room listener: wake word on the USB mic (VOICETODO_DEVICE) → spoken command → answer on this Mac's speakers. Needs a second Allow click (microphone) for VoiceTodo.app. Nothing is recorded or stored (default 0)" ;;
+    VOICETODO_DEVICE)            echo "Part of the USB microphone's name (default ReSpeaker; see: ffmpeg -f avfoundation -list_devices true -i '')" ;;
+    VOICETODO_WAKEWORD)          echo "Wake word: okay_nabu, hey_jarvis, hey_mycroft or alexa (microWakeWord models, CPU). Pick a different one than a Voice PE in the same room (default okay_nabu)" ;;
+    VOICETODO_WAKE_CUTOFF)       echo "Wake word threshold 0-1; higher = fewer false triggers, may miss quiet speech. Empty = the model's own value" ;;
+    VOICETODO_TV_SECTOR)         echo "After 'learn the TV direction' (POST /api/calibrate-tv), wake words from the TV ± this many degrees are ignored (default 30)" ;;
+    VOICETODO_DIR_TOL)           echo "During a command, speech more than this many degrees away from the wake-word speaker is checked against the speaker's voice; another voice there (TV, someone else) counts as a pause, so the command ends; 0 = off (default 50)" ;;
+    VOICETODO_VOICE_SAME)        echo "Voice check: speaker-embedding similarity at or above this = the same person (who just moved); lower = more of the own voice kept, more TV let through; 0 = no voice check, then only the learned TV direction cuts (default 0.25)" ;;
+    VOICETODO_HA_URL)            echo "Home Assistant base URL for home questions (car, energy, appliances, weather), e.g. http://homeassistant.home.arpa:8123. Read only: states of the entities listed in VOICETODO_DATA_DIR/ha-entities.txt; the only service call is weather.get_forecasts (response only). Empty = no home questions" ;;
+    VOICETODO_HA_TOKEN)          echo "Long-lived access token of a NON-admin Home Assistant user made for the assistant (Profile -> Security). Created by you in HA, never by setup.sh" ;;
+    VOICETODO_SEARCH_URL)        echo "Own SearXNG base URL (JSON format enabled) for current facts in general questions, e.g. http://vm.home.arpa:8888. Only the short search query leaves the house, every one is logged (web search: ...). Empty = no web search" ;;
+    VOICETODO_CHAT_MODEL)        echo "Gateway model for general questions. Empty = VOICETODO_AI_MODEL (main-fast: about 3 s, now and then a wrong fact); main = thinking, about 4-6 s longer per answer, more reliable facts" ;;
+    VOICETODO_AUDIO_OUT)         echo "Output device for the spoken answers (say -a; list: say -a '?'; the short beep plays on the system default output). Default 'Mac Studio Speakers'; empty = system default" ;;
+    VOICETODO_VOICE)             echo "Voice for the spoken answers. Empty = VOICE_TTS_DEFAULT_VOICE" ;;
+    VOICETODO_VOICE_DE)          echo "Voice for answers in German (the Russian voice mangles whole German sentences; German words inside Russian answers are written in Cyrillic instead). Must be installed: say -v '?' | grep de_DE. Empty = always VOICETODO_VOICE" ;;
+    VOICETODO_PAUSE_IN_CALLS)    echo "1 = ignore the wake word while a capture app records a call (meeting recorder), so nothing of a call ends up in iCloud (default 1)" ;;
+    VOICETODO_CALENDARS)         echo "Calendars read for 'what is planned this weekend / next week' (comma-separated names, see /health). Empty = all except subscribed ones (holidays); '-' = no calendar (default empty)" ;;
+    VOICETODO_PAPERLESS)         echo "1 = answer questions from the paperless-ngx documents ('сколько стоил матрас') through the document search index (needs INSTALL_DOCSEARCH); answers are spoken aloud in the room. 0 = off (default 1)" ;;
+    VOICETODO_BEEP)              echo "Sound after the wake word: a name from /System/Library/Sounds (Glass, Ping, Hero, Submarine, Funk, Tink, …) or a full path (default Glass)" ;;
+    VOICETODO_BEEP_END)          echo "Sound when the recording ends (the command was heard), same naming as VOICETODO_BEEP; empty = none (default Pop)" ;;
+    VOICETODO_BEEP_VOLUME)       echo "afplay volume of both sounds, 1 = normal, 5 = much louder (default 5)" ;;
+    VOICETODO_OUTPUT_VOLUME)     echo "Speaker volume 0-100 the listener sets (and unmutes) at start until one is set by voice ('сделай громче', 'громкость на семьдесят', 'Lautstärke auf 50'); the voice value is kept in VOICETODO_DATA_DIR/run/volume and wins from then on (default 60; empty and nothing said = never touch)" ;;
+    VOICETODO_USB_CONTROL)       echo "1 = use the array's USB controls: direction (TV filter), LED ring (green = speak now), USB reset when the mic stops delivering audio. 0 = audio only (default 1)" ;;
+    VOICETODO_NUMBERING)         echo "1 = strict order: 'NN ' in front of every open title, renumbered on every change (sort the list by title). 0 = order by priority only (default 0)" ;;
+    INSTALL_DOCSEARCH)           echo "1 = own search index over the paperless-ngx documents (read only, PAPERLESS_OCR_URL/_TOKEN): hybrid vector + keyword search with rerank, LLM-enriched passages, change detection every minute. Search page, API and MCP (Open WebUI) on DOCSEARCH_PORT with DOCSEARCH_TOKEN. Needs INSTALL_MLX (embed/rerank/main-fast)" ;;
+    DOCSEARCH_PORT)              echo "Port of the document search: page /, API /api/*, MCP /mcp, /health (default 8767)" ;;
+    DOCSEARCH_DATA_DIR)          echo "Index of the document search, SQLite (default /Users/Shared/docsearch, owner TARGET_USER, mode 700)" ;;
+    DOCSEARCH_TOKEN)             echo "Bearer token for the search page, /api/* and /mcp. Empty = generated on --apply" ;;
+    DOCSEARCH_WORK_HOURS)        echo "Hours in which the LLM enrichment and big re-index runs may use the GPU, e.g. 9-19. Outside them only new documents are indexed (no LLM, at most 20 an hour) (default 9-19)" ;;
+    DOCSEARCH_ENRICH)            echo "1 = the local model writes a card per document and a context sentence per passage (inside DOCSEARCH_WORK_HOURS) - better results. 0 = search on the raw text only, no background LLM work (default 1)" ;;
+    DOCSEARCH_EXCLUDE_TAGS)      echo "Comma-separated paperless tags whose documents stay out of the index. Empty = PAPERLESS_OCR_SUPERSEDED_TAG (ocr:superseded)" ;;
     *)                           echo "" ;;
   esac
 }
@@ -708,6 +902,9 @@ motd_services() {
   # The dashboard gets its full URL (not just the port): the Paperless-OCR MOTD block links
   # into it, and it is the one web UI people actually open from the banner.
   [ "${INSTALL_DASHBOARD:-1}" = 1 ] && web+=("dashboard http://$(/bin/hostname 2>/dev/null || echo localhost):${DASHBOARD_PORT:-8090}")
+  [ "${INSTALL_MEETINGS:-0}" = 1 ] && web+=("meetings :${MEETINGS_PORT:-8765}")
+  [ "${INSTALL_VOICETODO:-0}" = 1 ] && web+=("voice to-do :${VOICETODO_PORT:-8766}")
+  [ "${INSTALL_DOCSEARCH:-0}" = 1 ] && web+=("docsearch :${DOCSEARCH_PORT:-8767}")
   if [ "${INSTALL_REMOTE:-1}" = 1 ]; then
     web+=("VNC :5900")
     [ "${INSTALL_NOVNC:-1}" = 1 ] && web+=("noVNC :${NOVNC_PORT:-6080}")
@@ -819,6 +1016,12 @@ load_config() {
         [ "${INSTALL_PAPERLESS_OCR:-0}" = 1 ] || continue ;;
       com.local.beszel.agent)
         [ "${INSTALL_BESZEL:-0}" = 1 ] || continue ;;
+      com.local.meetings)
+        [ "${INSTALL_MEETINGS:-0}" = 1 ] || continue ;;
+      com.local.voicetodo)
+        [ "${INSTALL_VOICETODO:-0}" = 1 ] || continue ;;
+      com.local.docsearch)
+        [ "${INSTALL_DOCSEARCH:-0}" = 1 ] || continue ;;
     esac
     ACTIVE_LABELS+=("$_lbl")
   done
@@ -875,6 +1078,9 @@ label_log() {
     com.local.novnc)             echo "$LOG_DIR/novnc.log" ;;
     com.local.paperless.ocr)     echo "$LOG_DIR/paperless-ocr.log" ;;
     com.local.beszel.agent)      echo "$LOG_DIR/beszel-agent.log" ;;
+    com.local.meetings)          echo "$LOG_DIR/meetings.log" ;;
+    com.local.voicetodo)         echo "$LOG_DIR/voicetodo.log" ;;
+    com.local.docsearch)         echo "$LOG_DIR/docsearch.log" ;;
     *) echo "$LOG_DIR/${1#com.local.}.log" ;;
   esac
 }
@@ -902,9 +1108,15 @@ bootstrap_plist() {
 }
 
 bootout_plist() {
-  local label=$1
+  local label=$1 i=0
   daemon_loaded "$label" || return 0
   /bin/launchctl bootout "system/$label" 2>/dev/null || true
+  # bootout can return while the job is still being torn down (seen 2026-12-09 right after a
+  # code-update kickstart of com.local.meetings): bootstrap_plist then still saw it "loaded",
+  # silently skipped, and the daemon was gone afterwards. Wait until it really is unloaded.
+  while daemon_loaded "$label" && [ "$i" -lt 40 ]; do sleep 0.25; i=$((i + 1)); done
+  daemon_loaded "$label" && warn "$label still loaded 10 s after bootout"
+  return 0
 }
 
 disable_plist() {
@@ -1073,7 +1285,16 @@ ensure_formulas() {
   # response_format afconvert can't produce (mp3/opus/aac/flac) — wav/aiff
   # work with zero extra dependencies. say-tts-server.py degrades gracefully
   # (501 with a clear message) if this is missing.
-  [ "${INSTALL_VOICE:-0}" = 1 ] && ensure_formula ffmpeg
+  # The meeting recorder captures and concatenates audio with ffmpeg.
+  if [ "${INSTALL_VOICE:-0}" = 1 ] || [ "${INSTALL_MEETINGS:-0}" = 1 ]; then
+    ensure_formula ffmpeg
+  fi
+  # The voice to-do listener reads the USB mic with ffmpeg and the array's direction /
+  # LED ring through libusb (pyusb).
+  if [ "${INSTALL_VOICETODO:-0}" = 1 ] && [ "${VOICETODO_LISTEN:-0}" = 1 ]; then
+    ensure_formula ffmpeg
+    ensure_formula libusb
+  fi
   # oMLX ≥ v0.7.1 builds its native Metal kernels via `make kernels` (CMake +
   # nanobind), no longer during `pip install -e` — see ensure_omlx_kernels().
   [ "${INSTALL_MLX:-1}" = 1 ] && ensure_formula cmake
@@ -2069,13 +2290,13 @@ ensure_omlx_project() {
   # $VENV_DIR/omlx (matches litellm/mflux — every wrapper execs
   # "$VENV_DIR/<name>/bin/...", zero special-casing needed).
   #
-  # OMLX_REPO_REF is a PINNED TAG (v0.8.5), not a floating branch: we
+  # OMLX_REPO_REF is a PINNED TAG (v0.8.7), not a floating branch: we
   # `fetch` + explicit `checkout "$ref"` every run — a no-op when already on
   # that tag.
   [ "${INSTALL_MLX:-1}" = 1 ] || return 0
   local dir="${OMLX_PROJECT_DIR:-$TARGET_HOME/projects/omlx}"
   local repo="${OMLX_REPO:-https://github.com/jundot/omlx}"
-  local ref="${OMLX_REPO_REF:-v0.8.5}"
+  local ref="${OMLX_REPO_REF:-v0.8.7}"
   local vdir="${VENV_DIR:-/Users/mac/.macstudio-venvs}/omlx"
   local changed=0
 
@@ -2147,6 +2368,11 @@ ensure_omlx_project() {
   # 0/6. The new patch adds `_forced_tool_instruction()` and calls it right
   # after `_resolve_template_tools(request, …)`; the awk check below makes a
   # mis-placed hunk loud instead of silent.
+  # Re-based 2026-12-19 for v0.8.7: the v0.8.5 hunk no longer applied (v0.8.6
+  # resolves the template tools BEFORE the response_format/json-instruction
+  # block). The call now sits right after that block, just before "Resolve
+  # template defaults…" — the same position relative to the prompt build as
+  # before; the helpers are unchanged.
   # Upstream fixed the identical gap for the Anthropic endpoint (jundot/omlx#1258,
   # closed completed 2026-07-07) but never for OpenAI chat — retire this patch
   # if that lands. oMLX is installed editable (`pip install -e`), so a source
@@ -2388,6 +2614,11 @@ ensure_python_venvs() {
   # routes). Second-venv test on :11435: gw.py + gw2.py all pass. Check the port
   # is FREE before such a test (lsof -ti tcp:11435): a forgotten test proxy from
   # the previous round answered the first run instead of the new version.
+  # 2026-12-19: 1.108.26 -> 1.108.33 (LTS patches .27-.33: .30 adds meteorjson
+  # to the [proxy] extra — our pin installs it; .32 /v1/messages fix; .33 checks
+  # that Content-Type matches the body — every client of ours sends
+  # application/json, and a JSON body posted as form data got the same 400 on
+  # 1.108.26 already). Second-venv test on :11435: gw.py + gw2.py --image all pass.
   # The proxy daemon loads litellm at start, so a pin bump must restart it —
   # but NOT here: a new LiteLLM can need a config key the file on disk does not
   # carry yet, and restarting now would crash-loop the gateway until
@@ -2396,7 +2627,7 @@ ensure_python_venvs() {
   local _litellm_before=""
   [ -x "$vdir/litellm/bin/pip" ] && _litellm_before=$(/usr/bin/sudo -u "$TARGET_USER" -H \
       "$vdir/litellm/bin/pip" show litellm 2>/dev/null | /usr/bin/awk '/^Version:/{print $2; exit}')
-  _ensure_venv litellm bin:litellm       'litellm[proxy]==1.108.26'
+  _ensure_venv litellm bin:litellm       'litellm[proxy]==1.108.33'
   local _litellm_after=""
   [ -x "$vdir/litellm/bin/pip" ] && _litellm_after=$(/usr/bin/sudo -u "$TARGET_USER" -H \
       "$vdir/litellm/bin/pip" show litellm 2>/dev/null | /usr/bin/awk '/^Version:/{print $2; exit}')
@@ -2425,9 +2656,14 @@ ensure_python_venvs() {
   # flags --small-decoder/--small-text-encoder deliberately NOT used yet (A/B
   # first). Our flags (--model/--prompt/--steps/--seed/--height/--width/
   # --output/--low-ram) are unchanged. huggingface_hub 1.22.0
-  # satisfies mflux's >=1.1.6,<2.0.
+  # satisfies mflux's >=1.1.6,<2.0. 0.24.0 -> 0.25.0 on 2026-12-19: `-q` now
+  # pulls pre-quantized mflux-community repos (moot: we pass a local checkpoint
+  # via --model), SIGTERM stops a generation cleanly (exit 143 within 5 s),
+  # mlx 0.32.2 -> 0.32.5. Side-venv test with our checkpoint and flags: same
+  # image for the same seed (tiny detail differences), 15 s at 512px and 41 s
+  # at 1024px, exactly like 0.24.0.
   if [ "${INSTALL_IMAGES:-0}" = 1 ]; then
-    _ensure_venv mflux bin:mflux-generate 'mflux==0.24.0' 'flask==3.1.3' 'huggingface_hub[cli]==1.22.0'
+    _ensure_venv mflux bin:mflux-generate 'mflux==0.25.0' 'flask==3.1.3' 'huggingface_hub[cli]==1.22.0'
   fi
 }
 
@@ -2490,7 +2726,7 @@ ensure_voice_project() {
   # boundary silence-dropping bug).
   [ "${INSTALL_VOICE:-0}" = 1 ] || return 0
   local dir="${VOICE_PROJECT_DIR:-/Users/mac/projects/macos-speech-server}"
-  local ref="${VOICE_REPO_REF:-bec23445cfc76cdd4b27c2bc93d13bc348601dbe}"
+  local ref="${VOICE_REPO_REF:-68d050ad27baf47dc32530dbc94b414ee30e0025}"
   local port="${VOICESTT_BACKEND_PORT:-15006}"
   local wport="${VOICE_WYOMING_BACKEND_PORT:-15008}"
 
@@ -2913,6 +3149,9 @@ service_py_label() {
     silicon-exporter.py)   echo com.local.silicon.exporter ;;
     ondemand-exporter.py)  echo com.local.ondemand.exporter ;;
     paperless-ocr.py)      echo com.local.paperless.ocr ;;
+    meetings-server.py)    echo com.local.meetings ;;
+    voicetodo.py)          echo com.local.voicetodo ;;
+    docsearch.py)          echo com.local.docsearch ;;
     vnc-secfilter.py)      echo com.local.vncfilter ;;
     *) echo "" ;;
   esac
@@ -2959,6 +3198,16 @@ render_services() {
   if [ -f "$REPO_DIR/services/dashboard-ui.html" ] \
      && install_if_different "$REPO_DIR/services/dashboard-ui.html" "$LIBEXEC_DIR/dashboard-ui.html" 644; then
     changed=$((changed+1)); ok "updated $LIBEXEC_DIR/dashboard-ui.html"
+  fi
+  # Same for the meeting recorder's page (meetings-server.py reads it per request).
+  if [ -f "$REPO_DIR/services/meetings-ui.html" ] \
+     && install_if_different "$REPO_DIR/services/meetings-ui.html" "$LIBEXEC_DIR/meetings-ui.html" 644; then
+    changed=$((changed+1)); ok "updated $LIBEXEC_DIR/meetings-ui.html"
+  fi
+  # And the document search page (docsearch.py reads it per request).
+  if [ -f "$REPO_DIR/services/docsearch-ui.html" ] \
+     && install_if_different "$REPO_DIR/services/docsearch-ui.html" "$LIBEXEC_DIR/docsearch-ui.html" 644; then
+    changed=$((changed+1)); ok "updated $LIBEXEC_DIR/docsearch-ui.html"
   fi
   # A .py-only change doesn't touch the plist, so render_all_plists sees no
   # diff and never restarts the daemon — it would keep running stale code.
@@ -3042,6 +3291,19 @@ render_all_plists() {
         # that only runs while TARGET_USER is logged in — nobody is after a reboot) and
         # not TARGET_USER (Local Network Privacy blocks non-Apple binaries from the LAN).
         [ "${INSTALL_BESZEL:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
+      com.local.meetings)
+        # Meeting transcription server + web page (stdlib python, TARGET_USER). The
+        # microphone side is the LaunchAgent com.local.meetings.capture, handled by
+        # ensure_meetings_capture() — not in ALL_LABELS (different launchd domain).
+        [ "${INSTALL_MEETINGS:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
+      com.local.voicetodo)
+        # Voice to-do logic + LAN API (stdlib python, TARGET_USER). Reminders access goes
+        # through the LaunchAgent com.local.voicetodo.bridge (ensure_voicetodo_bridge).
+        [ "${INSTALL_VOICETODO:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
+      com.local.docsearch)
+        # Own search index over paperless-ngx (stdlib python, TARGET_USER). The index in
+        # DOCSEARCH_DATA_DIR is kept when it is switched off.
+        [ "${INSTALL_DOCSEARCH:-0}" = 1 ] || { remove_plist "$label"; continue; } ;;
     esac
     local before_hash; before_hash=$(hash_file "$dst")
     render_template "$src" "$dst" 644 root:wheel || true
@@ -3241,6 +3503,485 @@ mqtt_apply_warnings() {
   fi
 }
 
+# --- Meeting recorder (INSTALL_MEETINGS) -------------------------------------
+# Two halves, because macOS grants microphone access (TCC) only to a process in a
+# GUI session, attributed to its "responsible" app. Verified 2026-11-30: ffmpeg
+# started over SSH → tccd "Refusing TCCAccessRequest for service
+# kTCCServiceMicrophone … in background session", and ffmpeg hangs forever.
+#   - com.local.meetings.capture: LaunchAgent in MEETINGS_SESSION_USER's auto-login
+#     session (the account Colima already uses). It runs MeetingRecorder.app
+#     (services/meetings-app, ad-hoc signed), which asks for the microphone once and
+#     runs wrappers/start-meetings-capture.sh; that script's ffmpeg inherits the
+#     grant (tccd logs the app as "responsible"). It only writes WAV chunks.
+#   - com.local.meetings: normal LaunchDaemon (TARGET_USER) — transcription via the
+#     stt backend, meetings, web page. In ALL_LABELS like every other service.
+# Both share MEETINGS_DATA_DIR through group staff.
+# Re-load a LaunchAgent in gui/<uid> after its plist changed. bootout returns before the
+# old process has exited, and a bootstrap right after it fails ("Input/output error") —
+# seen 2026-12-09: com.local.voicetodo.bridge stayed unloaded until bootstrapped by hand.
+# Wait until the label is gone, then retry the bootstrap for a while.
+gui_agent_reload() {
+  local uid=$1 label=$2 plist=$3 i
+  /bin/launchctl bootout "gui/$uid/$label" 2>/dev/null || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    /bin/launchctl print "gui/$uid/$label" >/dev/null 2>&1 || break
+    /bin/sleep 1
+  done
+  for i in 1 2 3 4 5; do
+    /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null && return 0
+    /bin/sleep 2
+  done
+  return 1
+}
+
+meetings_agent_plist() {
+  echo "/Users/${MEETINGS_SESSION_USER:-colima-svc}/Library/LaunchAgents/$MEETINGS_AGENT_LABEL.plist"
+}
+
+ensure_meetings_dirs() {
+  [ "${INSTALL_MEETINGS:-0}" = 1 ] || return 0
+  # MCP token: generated once (same idempotent pattern as DASHBOARD_TOKEN)
+  if [ "${MEETINGS_MCP:-0}" = 1 ] && [ -z "${MEETINGS_MCP_TOKEN:-}" ]; then
+    MEETINGS_MCP_TOKEN=$(/usr/bin/openssl rand -hex 24)
+    save_config_key MEETINGS_MCP_TOKEN "$MEETINGS_MCP_TOKEN"
+    export MEETINGS_MCP_TOKEN
+    ok "generated MEETINGS_MCP_TOKEN (in $CONF_FILE)"
+  fi
+  local d="${MEETINGS_DATA_DIR:-/Users/Shared/meetings}"
+  /bin/mkdir -p "$d/spool" "$d/run" "$d/sessions"
+  /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d" "$d/spool" "$d/run" "$d/sessions"
+  /bin/chmod 2775 "$d" "$d/spool" "$d/run" "$d/sessions"
+  # launchd opens the agent's log as the session user; ensure_dirs keeps LOG_DIR
+  # files group-staff-writable (660), so it only has to exist.
+  [ -f "$LOG_DIR/meetings-capture.log" ] || /usr/bin/install -m 660 -o "${MEETINGS_SESSION_USER:-colima-svc}" -g staff /dev/null "$LOG_DIR/meetings-capture.log"
+}
+
+remove_meetings_capture() {
+  local uid plist; plist=$(meetings_agent_plist)
+  if uid=$(/usr/bin/id -u "${MEETINGS_SESSION_USER:-colima-svc}" 2>/dev/null); then
+    /bin/launchctl bootout "gui/$uid/$MEETINGS_AGENT_LABEL" 2>/dev/null || true
+  fi
+  if [ -f "$plist" ]; then /bin/rm -f "$plist"; ok "removed $plist (disabled by config)"; fi
+  if [ -d "$MEETINGS_APP" ]; then /bin/rm -rf "$MEETINGS_APP"; ok "removed $MEETINGS_APP"; fi
+  /bin/rm -f /var/macstudio/meetings-capture.sha256
+  # the agent's state files would otherwise show a stale "capture agent" on the page
+  local r="${MEETINGS_DATA_DIR:-/Users/Shared/meetings}/run"
+  /bin/rm -f "$r/capture" "$r/paused" "$r/mic_access" "$r/rotate"
+}
+
+# Builds MeetingRecorder.app ONLY when its source changed: every build gets a new
+# ad-hoc signature, and macOS then asks for the microphone again (Allow on the Mac
+# screen). Runs after render_wrappers (needs the installed capture script).
+ensure_meetings_capture() {
+  if [ "${INSTALL_MEETINGS:-0}" != 1 ] || [ "${MEETINGS_ROOM_CAPTURE:-1}" != 1 ]; then remove_meetings_capture; return 0; fi
+  local user="${MEETINGS_SESSION_USER:-colima-svc}" uid plist
+  plist=$(meetings_agent_plist)
+  if ! uid=$(/usr/bin/id -u "$user" 2>/dev/null); then
+    warn "MEETINGS_SESSION_USER '$user' does not exist — create the auto-login account first (see CLAUDE.md, Immich-ML), then re-run --apply"
+    return 1
+  fi
+
+  local src="$REPO_DIR/services/meetings-app" want have rebuilt=0
+  want=$(/bin/cat "$src/main.swift" "$src/Info.plist" | /usr/bin/shasum -a 256 | awk '{print $1}')
+  have=$(/bin/cat "$MEETINGS_APP/Contents/Resources/source.sha256" 2>/dev/null || true)
+  if [ "$want" != "$have" ] || [ ! -x "$MEETINGS_APP/Contents/MacOS/MeetingRecorder" ]; then
+    local tmp b; tmp=$(/usr/bin/mktemp -d -t meetings-app); b="$tmp/MeetingRecorder.app"
+    /bin/mkdir -p "$b/Contents/MacOS" "$b/Contents/Resources"
+    /bin/cp "$src/Info.plist" "$b/Contents/Info.plist"
+    # The source stamp goes in BEFORE codesign — writing into the bundle afterwards
+    # would break its seal, and TCC checks the signature.
+    echo "$want" >"$b/Contents/Resources/source.sha256"
+    if /usr/bin/xcrun --sdk macosx swiftc -O -module-cache-path "$tmp/mc" \
+          -o "$b/Contents/MacOS/MeetingRecorder" "$src/main.swift" >"$tmp/build.log" 2>&1 \
+       && /usr/bin/codesign -s - --force --identifier com.local.meetings.recorder "$b" >>"$tmp/build.log" 2>&1; then
+      /bin/rm -rf "$MEETINGS_APP"
+      /bin/mv "$b" "$MEETINGS_APP"
+      /usr/sbin/chown -R root:wheel "$MEETINGS_APP"
+      rebuilt=1
+      ok "built $MEETINGS_APP"
+      warn "MeetingRecorder.app was (re)built — macOS asks for microphone access again: click Allow on the Mac screen (VNC)"
+    else
+      warn "building MeetingRecorder.app failed: $(/usr/bin/tail -3 "$tmp/build.log")"
+      /bin/rm -rf "$tmp"
+      return 1
+    fi
+    /bin/rm -rf "$tmp"
+  else
+    ok "MeetingRecorder.app up to date (no rebuild = microphone permission kept)"
+  fi
+
+  local changed=0
+  if render_template "$REPO_DIR/agents/$MEETINGS_AGENT_LABEL.plist" "$plist" 644 "$user:staff"; then
+    changed=1; ok "agent plist updated: $plist"
+  fi
+  # bash reads the capture script once at start — a changed script needs a restart.
+  local stamp=/var/macstudio/meetings-capture.sha256 sh_now sh_old
+  /bin/mkdir -p /var/macstudio
+  sh_now=$(hash_file "$LIBEXEC_DIR/start-meetings-capture.sh")
+  sh_old=$(/bin/cat "$stamp" 2>/dev/null || true)
+  echo "$sh_now" >"$stamp"
+
+  if ! /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then
+    warn "no GUI session for '$user' (auto-login off, or nobody logged in since boot) — $MEETINGS_AGENT_LABEL starts at its next login"
+    return 0
+  fi
+  if /bin/launchctl print "gui/$uid/$MEETINGS_AGENT_LABEL" >/dev/null 2>&1; then
+    if [ "$changed" = 1 ]; then
+      gui_agent_reload "$uid" "$MEETINGS_AGENT_LABEL" "$plist" \
+        && ok "reloaded $MEETINGS_AGENT_LABEL" || warn "re-bootstrap of $MEETINGS_AGENT_LABEL into gui/$uid failed"
+    elif [ "$rebuilt" = 1 ] || [ "$sh_now" != "$sh_old" ]; then
+      /bin/launchctl kickstart -k "gui/$uid/$MEETINGS_AGENT_LABEL" >/dev/null 2>&1 \
+        && ok "restarted $MEETINGS_AGENT_LABEL with updated code"
+    fi
+  else
+    /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
+      && ok "bootstrapped $MEETINGS_AGENT_LABEL (gui/$uid)" \
+      || warn "bootstrap of $MEETINGS_AGENT_LABEL into gui/$uid failed"
+  fi
+}
+
+# Echo canceller for calls on loudspeakers (services/meetings-aec/aec.cc): WebRTC's AEC3 from
+# freedesktop's webrtc-audio-processing at a pinned commit. Everything is linked statically —
+# including abseil, from the source archive the project pins by hash — because the weekly
+# `brew upgrade` renames Homebrew's abseil libraries and would break the program. Without it
+# the server falls back to its echo gate. Rebuilt only when aec.cc or the pin changes.
+MEETINGS_AEC_REPO="https://gitlab.freedesktop.org/pulseaudio/webrtc-audio-processing.git"
+MEETINGS_AEC_REF="d0569cfa50c1858ee279d77b3fc8870be6902441"   # 2.1 + examples fix
+meetings_aec_dir() { echo "${TARGET_HOME:-/Users/mac}/projects/meetings-aec"; }
+
+ensure_meetings_aec() {
+  [ "${INSTALL_MEETINGS:-0}" = 1 ] || return 0
+  local src="$REPO_DIR/services/meetings-aec/aec.cc" dir u="${TARGET_USER:-mac}" want
+  dir=$(meetings_aec_dir)
+  want="$MEETINGS_AEC_REF $(hash_file "$src")"
+  if [ -x "$dir/meetings-aec" ] && [ "$(/bin/cat "$dir/.stamp" 2>/dev/null)" = "$want" ]; then
+    ok "echo canceller up to date (webrtc-audio-processing ${MEETINGS_AEC_REF:0:8})"
+    return 0
+  fi
+  ensure_formula meson
+  ensure_formula ninja
+  log "building the echo canceller for calls on loudspeakers (about a minute; log: $LOG_DIR/meetings-aec-build.log)…"
+  /usr/bin/sudo -u "$u" -H /bin/mkdir -p "$dir"
+  /usr/bin/sudo -u "$u" -H /usr/bin/tee "$dir/aec.cc" <"$src" >/dev/null
+  if /usr/bin/sudo -u "$u" -H /usr/bin/env PATH="/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+       /bin/bash -s -- "$dir" "$MEETINGS_AEC_REPO" "$MEETINGS_AEC_REF" >"$LOG_DIR/meetings-aec-build.log" 2>&1 <<'BUILD'
+set -e
+cd "$1"
+[ -d src/.git ] || git clone -q "$2" src
+git -C src cat-file -e "$3^{commit}" 2>/dev/null || git -C src fetch -q origin
+git -C src checkout -q --force "$3"
+cd src
+rm -rf build
+meson setup build --buildtype=release --default-library=static --force-fallback-for=abseil-cpp
+# only the libraries: the project's own examples do not link on macOS (CoreFoundation missing)
+libs=$(ninja -C build -t targets all | sed -n 's/^\([^ :]*\.a\): .*/\1/p')
+ninja -C build $libs
+absl=$(ls -d subprojects/abseil-cpp-*/ | head -1)
+clang++ -std=c++17 -O2 -DNDEBUG -DWEBRTC_POSIX -DWEBRTC_MAC -DWEBRTC_LIBRARY_IMPL \
+  -DWEBRTC_ARCH_ARM64 -DWEBRTC_APM_DEBUG_DUMP=0 \
+  -D_LIBCPP_HARDENING_MODE=_LIBCPP_HARDENING_MODE_FAST -Iwebrtc -I"$absl" ../aec.cc \
+  $(for l in $libs; do echo "build/$l"; done) -framework CoreFoundation -framework Foundation \
+  -o ../meetings-aec.new
+# 1 s of silence in → exactly 1 s out, or the program is not used
+[ "$(head -c 64000 /dev/zero | ../meetings-aec.new 60 | wc -c | tr -d ' ')" = 32000 ]
+mv -f ../meetings-aec.new ../meetings-aec
+BUILD
+  then
+    echo "$want" | /usr/bin/sudo -u "$u" -H /usr/bin/tee "$dir/.stamp" >/dev/null
+    ok "built $dir/meetings-aec"
+    # the wrapper only passes the path on when the program exists — pick it up now
+    daemon_loaded com.local.meetings && /bin/launchctl kickstart -k system/com.local.meetings >/dev/null 2>&1 || true
+  else
+    warn "building the echo canceller failed — see $LOG_DIR/meetings-aec-build.log; calls on loudspeakers use the echo gate"
+    return 1
+  fi
+}
+
+# Speaker labels (MEETINGS_SPEAKERS): FluidAudio's own CLI (`fluidaudiocli process
+# --mode offline`, VBx diarization on the Neural Engine — no GPU, so no main-model
+# slowdown, same reasoning as the stt choice). Built from the SAME FluidAudio commit
+# the stt server resolved in its SwiftPM checkout, so a VOICE_REPO_REF bump carries
+# it along and there is no second pin to maintain. Rebuilt only when that commit moves.
+meetings_diarizer_dir() { echo "${TARGET_HOME:-/Users/mac}/projects/fluidaudio-cli"; }
+
+ensure_meetings_diarizer() {
+  { [ "${INSTALL_MEETINGS:-0}" = 1 ] && [ "${MEETINGS_SPEAKERS:-1}" = 1 ]; } || return 0
+  local src="${VOICE_PROJECT_DIR:-${TARGET_HOME:-/Users/mac}/projects/macos-speech-server}/.build/checkouts/FluidAudio"
+  local dir; dir=$(meetings_diarizer_dir)
+  local bin="$dir/.build/release/fluidaudiocli" stamp="$dir/.fluidaudiocli.ref" ref u="${TARGET_USER:-mac}"
+  if ! ref=$(/usr/bin/git -C "$src" rev-parse HEAD 2>/dev/null); then
+    warn "FluidAudio checkout missing ($src) — the stt server (INSTALL_VOICE=1) must be built first; no speaker labels until then"
+    return 1
+  fi
+  if [ -x "$bin" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" = "$ref" ]; then
+    ok "fluidaudiocli up to date (FluidAudio ${ref:0:8})"
+    return 0
+  fi
+  if [ ! -d "$dir/.git" ]; then
+    /usr/bin/sudo -u "$u" -H /usr/bin/git clone -q "$src" "$dir" || { warn "git clone of FluidAudio into $dir failed"; return 1; }
+  fi
+  /usr/bin/sudo -u "$u" -H /usr/bin/git -C "$dir" fetch -q origin 2>/dev/null || true
+  /usr/bin/sudo -u "$u" -H /usr/bin/git -C "$dir" checkout -q "$ref" || { warn "FluidAudio checkout of ${ref:0:8} failed"; return 1; }
+  log "building fluidaudiocli @ ${ref:0:8} for speaker labels (one-time, a few minutes; log: $LOG_DIR/fluidaudiocli-build.log)…"
+  if /usr/bin/sudo -u "$u" -H /bin/bash -c "cd '$dir' && /usr/bin/xcrun swift build -c release --product fluidaudiocli" \
+       >"$LOG_DIR/fluidaudiocli-build.log" 2>&1 && [ -x "$bin" ]; then
+    echo "$ref" | /usr/bin/sudo -u "$u" -H /usr/bin/tee "$stamp" >/dev/null
+    ok "built $bin"
+    # meetings-server checks for the binary at start — pick it up now.
+    daemon_loaded com.local.meetings && /bin/launchctl kickstart -k system/com.local.meetings >/dev/null 2>&1 || true
+  else
+    warn "fluidaudiocli build failed — see $LOG_DIR/fluidaudiocli-build.log; meetings run without speaker labels"
+    return 1
+  fi
+}
+
+meetings_apply_warnings() {
+  [ "${INSTALL_MEETINGS:-0}" = 1 ] || return 0
+  if [ "${INSTALL_VOICE:-0}" != 1 ]; then
+    warn "INSTALL_MEETINGS=1 but INSTALL_VOICE=0 — the meeting recorder transcribes through the stt backend; set INSTALL_VOICE=1"
+  fi
+  [ "${MEETINGS_ROOM_CAPTURE:-1}" = 1 ] || return 0   # no room microphone → no permission needed
+  local acc; acc=$(/bin/cat "${MEETINGS_DATA_DIR:-/Users/Shared/meetings}/run/mic_access" 2>/dev/null || echo unknown)
+  if [ "$acc" != granted ]; then
+    warn "meeting recorder: microphone permission is '$acc' — click Allow on the Mac screen (VNC),"
+    warn "  or System Settings → Privacy & Security → Microphone → MeetingRecorder"
+  fi
+}
+
+# --- Voice to-do (INSTALL_VOICETODO) -------------------------------------------
+# Two halves, for the same TCC reason as the meeting recorder:
+#   - com.local.voicetodo.bridge: LaunchAgent in VOICETODO_SESSION_USER's auto-login
+#     session running VoiceTodo.app (services/voicetodo-app, ad-hoc signed). It holds
+#     "full access to reminders" — macOS grants that only to an app in a GUI session
+#     of the account signed in to iCloud — and serves EventKit as JSON on
+#     127.0.0.1:VOICETODO_BRIDGE_PORT. No logic, so it rarely needs a rebuild
+#     (a rebuild = a new Allow click via VNC).
+#   - com.local.voicetodo: normal LaunchDaemon (TARGET_USER, stdlib python) — LLM
+#     assessment, ranking, spoken answers, LAN API :VOICETODO_PORT. In ALL_LABELS.
+# Both share VOICETODO_DATA_DIR (run/reminders_access, state.json) through group staff.
+# Living-room listener venv (VOICETODO_LISTEN=1): microWakeWord + microVAD (tflite on the
+# CPU — no GPU, so no main-model slowdown) + pyusb for the array's direction/LED ring.
+# Root-owned under LIBEXEC_DIR and world-readable: the listener runs as
+# VOICETODO_SESSION_USER, which must not depend on TARGET_USER's home permissions.
+VOICETODO_VENV="$LIBEXEC_DIR/voicetodo-venv"
+# sherpa-onnx = speaker embeddings for the voice check (a command is cut only where the
+# direction AND the voice say "someone else" — the direction alone cut a user walking around).
+VOICETODO_PIP_PINS="pymicro-wakeword==2.5.0 pymicro-vad==2.1.0 pymicro-features==2.0.2 numpy==2.5.5 pyusb==1.3.1 sherpa-onnx==2.0.4 sherpa-onnx-core==2.0.4"
+# 3D-Speaker CAM++ (VoxCeleb, 512-dim, ~20 ms per check on the M1 Max CPU), from the sherpa-onnx
+# release assets (the tag's spelling is theirs). Pinned by sha256.
+VOICETODO_SPEAKER_MODEL="$VOICETODO_VENV/share/voicetodo/speaker-campplus.onnx"
+VOICETODO_SPEAKER_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
+VOICETODO_SPEAKER_SHA256="98daf9bcf1c8abf3db374fec4c27a5eda7c58705bb3f180d057b085a72a88bb5"
+ensure_voicetodo_speaker_model() {
+  local dst="$VOICETODO_SPEAKER_MODEL" tmp="$VOICETODO_SPEAKER_MODEL.part"
+  if [ -s "$dst" ] && [ "$(/usr/bin/shasum -a 256 "$dst" | awk '{print $1}')" = "$VOICETODO_SPEAKER_SHA256" ]; then
+    ok "voice to-do voice-check model present"
+    return 0
+  fi
+  /bin/mkdir -p "${dst%/*}"
+  if /usr/bin/curl -sSfL --retry 2 -o "$tmp" "$VOICETODO_SPEAKER_URL"      && [ "$(/usr/bin/shasum -a 256 "$tmp" | awk '{print $1}')" = "$VOICETODO_SPEAKER_SHA256" ]; then
+    /bin/mv -f "$tmp" "$dst"
+    /bin/chmod -R a+rX "${dst%/*}"
+    ok "voice to-do voice-check model downloaded"
+  else
+    /bin/rm -f "$tmp"
+    warn "voice to-do: voice-check model download failed — the listener runs without it (only the learned TV direction ends a command early)"
+    return 1
+  fi
+}
+ensure_voicetodo_venv() {
+  { [ "${INSTALL_VOICETODO:-0}" = 1 ] && [ "${VOICETODO_LISTEN:-0}" = 1 ]; } || return 0
+  local py="$VOICETODO_VENV/bin/python" stamp="$VOICETODO_VENV/.pins"
+  if [ -x "$py" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" = "$VOICETODO_PIP_PINS" ]      && "$py" -c 'import pymicro_wakeword, pymicro_vad, usb, sherpa_onnx' >/dev/null 2>&1; then
+    ok "voice to-do listener venv up to date ($VOICETODO_VENV)"
+    ensure_voicetodo_speaker_model || true
+    return 0
+  fi
+  if [ ! -x /opt/homebrew/bin/python3.12 ]; then
+    warn "the voice to-do listener needs python@3.12 (Homebrew) — re-run --apply once it is installed"
+    return 1
+  fi
+  log "building the voice to-do listener venv at $VOICETODO_VENV"
+  [ -x "$py" ] || /opt/homebrew/bin/python3.12 -m venv "$VOICETODO_VENV"
+  # shellcheck disable=SC2086
+  if "$VOICETODO_VENV/bin/pip" install -q --upgrade pip >/dev/null 2>&1      && "$VOICETODO_VENV/bin/pip" install -q $VOICETODO_PIP_PINS >"$LOG_DIR/voicetodo-venv-install.log" 2>&1      && "$py" -c 'import pymicro_wakeword, pymicro_vad, usb, sherpa_onnx' >/dev/null 2>&1; then
+    echo "$VOICETODO_PIP_PINS" >"$stamp"
+    /bin/chmod -R a+rX "$VOICETODO_VENV"
+    ok "voice to-do listener venv built"
+    ensure_voicetodo_speaker_model || true
+  else
+    warn "voice to-do listener venv install failed — see $LOG_DIR/voicetodo-venv-install.log"
+    return 1
+  fi
+}
+
+voicetodo_agent_plist() {
+  echo "/Users/${VOICETODO_SESSION_USER:-colima-svc}/Library/LaunchAgents/$VOICETODO_AGENT_LABEL.plist"
+}
+
+ensure_voicetodo_dirs() {
+  [ "${INSTALL_VOICETODO:-0}" = 1 ] || return 0
+  local d="${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}"
+  /bin/mkdir -p "$d/run"
+  /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d" "$d/run"
+  /bin/chmod 2775 "$d" "$d/run"
+  # launchd opens the agent's log as the session user — it has to exist and be writable.
+  [ -f "$LOG_DIR/voicetodo-bridge.log" ] || /usr/bin/install -m 660 -o "${VOICETODO_SESSION_USER:-colima-svc}" -g staff /dev/null "$LOG_DIR/voicetodo-bridge.log"
+  # Which Home Assistant entities the assistant may read (home questions). Created once,
+  # never overwritten: the list is yours to edit, it is read on every question.
+  if [ ! -f "$d/ha-entities.txt" ]; then
+    printf '%s\n' "# Home Assistant entity ids the voice assistant may READ, one per line (# = comment)." \
+      "# Only state + unit go to the model (weather: temperature, humidity, wind, clouds) - never" \
+      "# other attributes. Changes apply to the next question, no restart." >"$d/ha-entities.txt"
+    /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d/ha-entities.txt"
+    /bin/chmod 664 "$d/ha-entities.txt"
+  fi
+}
+
+remove_voicetodo_bridge() {
+  local uid plist; plist=$(voicetodo_agent_plist)
+  if uid=$(/usr/bin/id -u "${VOICETODO_SESSION_USER:-colima-svc}" 2>/dev/null); then
+    /bin/launchctl bootout "gui/$uid/$VOICETODO_AGENT_LABEL" 2>/dev/null || true
+  fi
+  if [ -f "$plist" ]; then /bin/rm -f "$plist"; ok "removed $plist (disabled by config)"; fi
+  if [ -d "$VOICETODO_APP" ]; then /bin/rm -rf "$VOICETODO_APP"; ok "removed $VOICETODO_APP"; fi
+  if [ -d "$VOICETODO_VENV" ]; then /bin/rm -rf "$VOICETODO_VENV"; ok "removed $VOICETODO_VENV"; fi
+  /bin/rm -f /var/macstudio/voicetodo-listener.sha256
+}
+
+# Builds VoiceTodo.app ONLY when its source changed (sha stamp inside the bundle,
+# written before codesign so the seal stays valid): every build gets a new ad-hoc
+# signature, and macOS then asks for Reminders access again.
+ensure_voicetodo_bridge() {
+  if [ "${INSTALL_VOICETODO:-0}" != 1 ]; then remove_voicetodo_bridge; return 0; fi
+  local user="${VOICETODO_SESSION_USER:-colima-svc}" uid plist
+  plist=$(voicetodo_agent_plist)
+  if ! uid=$(/usr/bin/id -u "$user" 2>/dev/null); then
+    warn "VOICETODO_SESSION_USER '$user' does not exist — create the auto-login account first (see CLAUDE.md, Immich-ML), then re-run --apply"
+    return 1
+  fi
+
+  local src="$REPO_DIR/services/voicetodo-app" want have rebuilt=0
+  want=$(/bin/cat "$src/main.swift" "$src/Info.plist" | /usr/bin/shasum -a 256 | awk '{print $1}')
+  have=$(/bin/cat "$VOICETODO_APP/Contents/Resources/source.sha256" 2>/dev/null || true)
+  if [ "$want" != "$have" ] || [ ! -x "$VOICETODO_APP/Contents/MacOS/VoiceTodo" ]; then
+    local tmp b; tmp=$(/usr/bin/mktemp -d -t voicetodo-app); b="$tmp/VoiceTodo.app"
+    /bin/mkdir -p "$b/Contents/MacOS" "$b/Contents/Resources"
+    /bin/cp "$src/Info.plist" "$b/Contents/Info.plist"
+    echo "$want" >"$b/Contents/Resources/source.sha256"
+    if /usr/bin/xcrun --sdk macosx swiftc -O -module-cache-path "$tmp/mc" \
+          -o "$b/Contents/MacOS/VoiceTodo" "$src/main.swift" >"$tmp/build.log" 2>&1 \
+       && /usr/bin/codesign -s - --force --identifier com.local.voicetodo.bridge "$b" >>"$tmp/build.log" 2>&1; then
+      /bin/rm -rf "$VOICETODO_APP"
+      /bin/mv "$b" "$VOICETODO_APP"
+      /usr/sbin/chown -R root:wheel "$VOICETODO_APP"
+      rebuilt=1
+      ok "built $VOICETODO_APP"
+      warn "VoiceTodo.app was (re)built — macOS asks for Reminders access again: click Allow on the Mac screen (VNC, session '$user')"
+    else
+      warn "building VoiceTodo.app failed: $(/usr/bin/tail -3 "$tmp/build.log")"
+      /bin/rm -rf "$tmp"
+      return 1
+    fi
+    /bin/rm -rf "$tmp"
+  else
+    ok "VoiceTodo.app up to date (no rebuild = Reminders permission kept)"
+  fi
+
+  local changed=0
+  if render_template "$REPO_DIR/agents/$VOICETODO_AGENT_LABEL.plist" "$plist" 644 "$user:staff"; then
+    changed=1; ok "agent plist updated: $plist"
+  fi
+  # The listener is a child of the app: new listener code needs an agent restart.
+  local stamp=/var/macstudio/voicetodo-listener.sha256 sh_now sh_old
+  /bin/mkdir -p /var/macstudio
+  sh_now=$({ /bin/cat "$LIBEXEC_DIR/start-voicetodo-listener.sh" "$LIBEXEC_DIR/voicetodo-listener.py" 2>/dev/null
+             [ -s "$VOICETODO_SPEAKER_MODEL" ] && echo "speaker model"; } | /usr/bin/shasum -a 256 | awk '{print $1}')
+  sh_old=$(/bin/cat "$stamp" 2>/dev/null || true)
+  echo "$sh_now" >"$stamp"
+  if ! /bin/launchctl print "gui/$uid" >/dev/null 2>&1; then
+    warn "no GUI session for '$user' (auto-login off, or nobody logged in since boot) — $VOICETODO_AGENT_LABEL starts at its next login"
+    return 0
+  fi
+  if /bin/launchctl print "gui/$uid/$VOICETODO_AGENT_LABEL" >/dev/null 2>&1; then
+    if [ "$changed" = 1 ]; then
+      gui_agent_reload "$uid" "$VOICETODO_AGENT_LABEL" "$plist" \
+        && ok "reloaded $VOICETODO_AGENT_LABEL" || warn "re-bootstrap of $VOICETODO_AGENT_LABEL into gui/$uid failed"
+    elif [ "$rebuilt" = 1 ] || { [ "${VOICETODO_LISTEN:-0}" = 1 ] && [ "$sh_now" != "$sh_old" ]; }; then
+      /bin/launchctl kickstart -k "gui/$uid/$VOICETODO_AGENT_LABEL" >/dev/null 2>&1 \
+        && ok "restarted $VOICETODO_AGENT_LABEL with updated code"
+    fi
+  else
+    /bin/launchctl bootstrap "gui/$uid" "$plist" 2>/dev/null \
+      && ok "bootstrapped $VOICETODO_AGENT_LABEL (gui/$uid)" \
+      || warn "bootstrap of $VOICETODO_AGENT_LABEL into gui/$uid failed"
+  fi
+}
+
+voicetodo_apply_warnings() {
+  [ "${INSTALL_VOICETODO:-0}" = 1 ] || return 0
+  if [ "${INSTALL_MLX:-1}" != 1 ]; then
+    warn "INSTALL_VOICETODO=1 but INSTALL_MLX=0 — the voice to-do service assesses tasks through the local gateway"
+  fi
+  local acc; acc=$(/bin/cat "${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}/run/reminders_access" 2>/dev/null || echo unknown)
+  if [ "$acc" != granted ]; then
+    warn "voice to-do: Reminders permission is '$acc' — click Allow on the Mac screen (VNC, session '${VOICETODO_SESSION_USER:-colima-svc}'),"
+    warn "  or System Settings → Privacy & Security → Reminders → VoiceTodo (full access)"
+  fi
+  if [ "${VOICETODO_CALENDARS:-}" != "-" ]; then
+    local cal; cal=$(/bin/cat "${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}/run/calendar_access" 2>/dev/null || echo unknown)
+    if [ "$cal" != granted ]; then
+      warn "voice to-do: calendar permission is '$cal' — click Allow on the Mac screen (VNC), or System Settings → Privacy & Security → Calendars → VoiceTodo (full access)"
+    fi
+  fi
+  if [ "${VOICETODO_LISTEN:-0}" = 1 ]; then
+    local mic; mic=$(/bin/cat "${VOICETODO_DATA_DIR:-/Users/Shared/voicetodo}/run/mic_access" 2>/dev/null || echo unknown)
+    if [ "$mic" != granted ]; then
+      warn "voice to-do: microphone permission is '$mic' — click Allow on the Mac screen (VNC, session '${VOICETODO_SESSION_USER:-colima-svc}'),"
+      warn "  or System Settings → Privacy & Security → Microphone → VoiceTodo"
+    fi
+    if [ "${INSTALL_MEETINGS:-0}" = 1 ] && [ "${MEETINGS_ROOM_CAPTURE:-1}" = 1 ]; then
+      warn "VOICETODO_LISTEN=1 and MEETINGS_ROOM_CAPTURE=1 — both would record from the USB microphone; set one of them to 0"
+    fi
+  fi
+}
+
+# --- Document search (INSTALL_DOCSEARCH) -------------------------------------
+# com.local.docsearch: stdlib daemon (TARGET_USER) with its own SQLite index over the
+# paperless-ngx documents in DOCSEARCH_DATA_DIR (700 - it holds every document's full
+# text). One token guards the page, /api/* and /mcp alike.
+ensure_docsearch_dirs() {
+  [ "${INSTALL_DOCSEARCH:-0}" = 1 ] || return 0
+  if [ -z "${DOCSEARCH_TOKEN:-}" ]; then
+    local t; t=$(/usr/bin/openssl rand -hex 24 2>/dev/null)
+    if [ -n "$t" ]; then
+      DOCSEARCH_TOKEN=$t
+      save_config_key DOCSEARCH_TOKEN "$DOCSEARCH_TOKEN"
+      export DOCSEARCH_TOKEN
+      ok "generated DOCSEARCH_TOKEN (in $CONF_FILE)"
+    else
+      warn "openssl rand failed - DOCSEARCH_TOKEN not generated (the search refuses every request)"
+    fi
+  fi
+  local d="${DOCSEARCH_DATA_DIR:-/Users/Shared/docsearch}"
+  /bin/mkdir -p "$d"
+  /usr/sbin/chown "${TARGET_USER:-mac}:staff" "$d"
+  /bin/chmod 700 "$d"
+}
+
+docsearch_apply_warnings() {
+  [ "${INSTALL_DOCSEARCH:-0}" = 1 ] || return 0
+  if [ "${INSTALL_MLX:-1}" != 1 ]; then
+    warn "INSTALL_DOCSEARCH=1 but INSTALL_MLX=0 - the document search needs the gateway's embed/rerank/main-fast"
+  fi
+  if [ -z "${ALIAS_EMBED:-}" ] || [ -z "${ALIAS_RERANK:-}" ]; then
+    warn "INSTALL_DOCSEARCH=1 but ALIAS_EMBED or ALIAS_RERANK is empty - pick both in llm-models"
+  fi
+  if [ -z "${PAPERLESS_OCR_URL:-}" ] || [ -z "${PAPERLESS_OCR_TOKEN:-}" ]; then
+    warn "INSTALL_DOCSEARCH=1 but PAPERLESS_OCR_URL/PAPERLESS_OCR_TOKEN not set - the index stays empty"
+  fi
+}
+
 beszel_apply_warnings() {
   [ "${INSTALL_BESZEL:-0}" = 1 ] || return 0
   if [ -z "${BESZEL_HUB_URL:-}" ] || [ -z "${BESZEL_KEY:-}" ] || [ -z "${BESZEL_TOKEN:-}" ]; then
@@ -3284,18 +4025,29 @@ apply_everything() {
   dbg "step: ensure_python_venvs";     ensure_python_venvs || true
   dbg "step: ensure_mflux_model";      ensure_mflux_model || true
   dbg "step: ensure_voice_project";    ensure_voice_project || true
+  dbg "step: ensure_meetings_diarizer"; ensure_meetings_diarizer || true
+  dbg "step: ensure_meetings_aec";     ensure_meetings_aec || true
   dbg "step: ensure_model_catalog";    ensure_model_catalog
   dbg "step: ensure_omlx_model_dir";   ensure_omlx_model_dir || true
   dbg "step: ensure_omlx_settings";    ensure_omlx_settings || true
   dbg "step: ensure_omlx_api_key";     ensure_omlx_api_key || true
+  dbg "step: ensure_meetings_dirs";    ensure_meetings_dirs || true
+  dbg "step: ensure_voicetodo_dirs";   ensure_voicetodo_dirs || true
+  dbg "step: ensure_voicetodo_venv";   ensure_voicetodo_venv || true
+  dbg "step: ensure_docsearch_dirs";   ensure_docsearch_dirs || true
   dbg "step: render_wrappers";        render_wrappers
   dbg "step: render_services";        render_services
   dbg "step: render_bin";             render_bin
   dbg "step: render_litellm_config";   render_litellm_config
   dbg "step: ensure_dashboard_token";  ensure_dashboard_token
   dbg "step: render_all_plists";      render_all_plists
+  dbg "step: ensure_meetings_capture"; ensure_meetings_capture || true
+  dbg "step: ensure_voicetodo_bridge"; ensure_voicetodo_bridge || true
   dbg "step: mqtt_apply_warnings";    mqtt_apply_warnings
   dbg "step: beszel_apply_warnings";  beszel_apply_warnings
+  dbg "step: meetings_apply_warnings"; meetings_apply_warnings
+  dbg "step: voicetodo_apply_warnings"; voicetodo_apply_warnings
+  dbg "step: docsearch_apply_warnings"; docsearch_apply_warnings
   dbg "step: render_motd";            render_motd
   dbg "step: apply_iogpu_wired_limit"; apply_iogpu_wired_limit
   dbg "step: apply_pmset";            apply_pmset
@@ -3379,6 +4131,28 @@ verify_and_summary() {
       "$(/bin/hostname 2>/dev/null || echo localhost)" "${DASHBOARD_PORT:-8090}" "$CONF_FILE"
   fi
 
+  if [ "${INSTALL_MEETINGS:-0}" = 1 ]; then
+    local _muid _mstate
+    _muid=$(/usr/bin/id -u "${MEETINGS_SESSION_USER:-colima-svc}" 2>/dev/null || echo 0)
+    _mstate=$(/bin/launchctl print "gui/$_muid/$MEETINGS_AGENT_LABEL" 2>/dev/null \
+      | awk '/^[[:space:]]*state[[:space:]]*=/{print $3; exit}')
+    printf "Meeting recorder: http://%s:%s/  (capture agent gui/%s: %s, microphone: %s)\n" \
+      "$(/bin/hostname 2>/dev/null || echo localhost)" "${MEETINGS_PORT:-8765}" "$_muid" "${_mstate:-not loaded}" \
+      "$(/bin/cat "${MEETINGS_DATA_DIR:-/Users/Shared/meetings}/run/mic_access" 2>/dev/null || echo unknown)"
+  fi
+
+  if [ "${INSTALL_DOCSEARCH:-0}" = 1 ]; then
+    # /health needs no token and returns counts only.
+    local _dh
+    _dh=$(/usr/bin/curl -s -m 3 "http://127.0.0.1:${DOCSEARCH_PORT:-8767}/health" 2>/dev/null \
+      | /usr/bin/python3 -c 'import json, sys
+d = json.load(sys.stdin)
+print("%s documents, %s passages, cards %s, contexts %s%s" % (d.get("docs"), d.get("passages"),
+      d.get("cards_done"), d.get("contexts_done"), "" if d.get("ok") else ", ERROR - llm-logs docsearch"))' 2>/dev/null)
+    printf "Document search: http://%s:%s/  (%s; token: DOCSEARCH_TOKEN in %s; MCP: /mcp)\n" \
+      "$(/bin/hostname 2>/dev/null || echo localhost)" "${DOCSEARCH_PORT:-8767}" "${_dh:-not answering}" "$CONF_FILE"
+  fi
+
   if [ "${INSTALL_REMOTE:-1}" = 1 ]; then
     local _host; _host=$(/bin/hostname 2>/dev/null || echo localhost)
     printf "Remote desktop (VNC client): %s:%s  (password: VNC_PASSWORD in %s; NOT :5900 — that offers macOS account login first)\n" \
@@ -3449,9 +4223,13 @@ menu_select_services() {
       INSTALL_NOVNC     "$(onoff_label "${INSTALL_NOVNC:-1}")" "${NOVNC_PORT:-6080}"
     printf " 10) %-18s [%s]   Beszel monitoring agent -> hub %s\n" \
       INSTALL_BESZEL    "$(onoff_label "${INSTALL_BESZEL:-0}")" "${BESZEL_HUB_URL:-<unset>}"
+    printf " 11) %-18s [%s]   Meeting recorder: USB mic -> live transcripts :%s (needs voice/stt)\n" \
+      INSTALL_MEETINGS  "$(onoff_label "${INSTALL_MEETINGS:-0}")" "${MEETINGS_PORT:-8765}"
+    printf " 12) %-18s [%s]   Document search over paperless-ngx: page, API, MCP :%s (needs #1)\n" \
+      INSTALL_DOCSEARCH "$(onoff_label "${INSTALL_DOCSEARCH:-0}")" "${DOCSEARCH_PORT:-8767}"
     echo
     echo "   a) Apply these choices now     q) Back (don't apply)"
-    read -r -p "Toggle which? [1-10 / a / q]: " c
+    read -r -p "Toggle which? [1-12 / a / q]: " c
     case "$c" in
       1) toggle_install_flag INSTALL_MLX       ;;
       2) toggle_install_flag INSTALL_IMMICH    ;;
@@ -3463,6 +4241,8 @@ menu_select_services() {
       8) toggle_install_flag INSTALL_REMOTE    ;;
       9) toggle_install_flag INSTALL_NOVNC    ;;
       10) toggle_install_flag INSTALL_BESZEL  ;;
+      11) toggle_install_flag INSTALL_MEETINGS ;;
+      12) toggle_install_flag INSTALL_DOCSEARCH ;;
       a|A) apply_everything; pause_enter; return 0 ;;
       q|Q|"") return 0 ;;
       *) warn "unknown: $c"; sleep 1 ;;
@@ -4148,7 +4928,7 @@ menu_models() {
 menu_updates() {
   load_config
   printf "\n${C_BOLD}── Check for updates (read-only) ──────────────${C_RST}\n"
-  printf "oMLX pin: OMLX_REPO_REF=%s   (engine — frozen unless you bump it)\n\n" "${OMLX_REPO_REF:-v0.8.5}"
+  printf "oMLX pin: OMLX_REPO_REF=%s   (engine — frozen unless you bump it)\n\n" "${OMLX_REPO_REF:-v0.8.7}"
   local odir="${OMLX_PROJECT_DIR:-/Users/mac/projects/omlx}"
   if [ -d "$odir/.git" ]; then
     local installed latest
@@ -4338,6 +5118,9 @@ menu_uninstall() {
     bootout_plist "$label"
     /bin/rm -f "$PLIST_DIR/$label.plist"
   done
+  remove_meetings_capture
+  /bin/rm -rf "$LIBEXEC_DIR"/meetings-server.py "$LIBEXEC_DIR"/meetings-ui.html
+  /bin/rm -f "$LIBEXEC_DIR"/docsearch.py "$LIBEXEC_DIR"/docsearch-ui.html
   /bin/rm -rf "$LIBEXEC_DIR"/start-*.sh "$LIBEXEC_DIR"/ondemand-proxy.py \
               "$LIBEXEC_DIR"/silicon-exporter.py \
               "$LIBEXEC_DIR"/ondemand-exporter.py "$LIBEXEC_DIR"/llm-watchdog.sh \
@@ -4347,7 +5130,8 @@ menu_uninstall() {
               "$LIBEXEC_DIR"/vnc-secfilter.py
   /bin/rm -rf /usr/local/etc/macstudio-models
   /bin/rm -f /usr/local/etc/litellm.config.yaml
-  /bin/rm -f "$SBIN_DIR/set-iogpu-wired-limit.sh" "$SBIN_DIR/weekly-autoupdate.sh" \n             "$SBIN_DIR/motd-compose.sh" "$MOTD_BASE"
+  /bin/rm -f "$SBIN_DIR/set-iogpu-wired-limit.sh" "$SBIN_DIR/weekly-autoupdate.sh" \
+             "$SBIN_DIR/motd-compose.sh" "$MOTD_BASE"
   for b in llm-status llm-restart llm-update llm-service-ctl llm-logs llm-models paperless-ocr; do
     /bin/rm -f "$BIN_DIR/$b"
   done
@@ -4357,6 +5141,8 @@ menu_uninstall() {
   /bin/rm -f /etc/sudoers.d/macstudio-tui /etc/sudoers.d/macstudio-ondemand \
              /etc/sudoers.d/99-macstudio-bootstrap
   /bin/rm -rf /usr/local/share/novnc
+  warn "Kept: meeting transcripts/audio in ${MEETINGS_DATA_DIR:-/Users/Shared/meetings}"
+  warn "Kept: document search index in ${DOCSEARCH_DATA_DIR:-/Users/Shared/docsearch}"
   warn "Kept: Python venvs ($VENV_DIR) and the HuggingFace model cache"
   warn "      (${HF_CACHE_DIR:-~/.cache/huggingface}). Delete those by hand to reclaim disk."
   warn "Left ON (system settings, one-way like install): Screen Sharing/VNC, the SMB share,"
