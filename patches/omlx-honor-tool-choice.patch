@@ -1,11 +1,11 @@
 diff --git a/omlx/server.py b/omlx/server.py
-index 7ba966c2..8206fd48 100644
+index 87c7156d..492adc7e 100644
 --- a/omlx/server.py
 +++ b/omlx/server.py
-@@ -5026,6 +5026,13 @@ async def create_chat_completion(
+@@ -5378,6 +5378,13 @@ async def create_chat_completion(
+             if json_instruction:
                  messages = _inject_json_instruction(messages, json_instruction)
  
-         tools_for_template = _resolve_template_tools(request, engine, resolved_model)
 +        # Honour tool_choice="required"/"any" and the named-function object
 +        # (see _forced_tool_instruction).
 +        tool_instruction = _forced_tool_instruction(
@@ -16,7 +16,7 @@ index 7ba966c2..8206fd48 100644
          # Resolve template defaults before preparing the prompt for reuse.
          _apply_preserve_thinking_default(resolved_model, merged_ct_kwargs)
          await _ensure_tokenizer_for_system_probe(engine, messages)
-@@ -5418,6 +5425,94 @@ def _inject_json_instruction(messages: list, instruction: str) -> list:
+@@ -5801,6 +5808,94 @@ def _inject_json_instruction(messages: list, instruction: str) -> list:
      return messages
  
  
