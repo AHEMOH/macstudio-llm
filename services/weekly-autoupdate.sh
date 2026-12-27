@@ -112,7 +112,11 @@ if [ -d "$omlx_dir/.git" ]; then
 fi
 voice_dir="${VOICE_PROJECT_DIR:-$TARGET_HOME/projects/macos-speech-server}"
 if [ "${INSTALL_VOICE:-0}" = "1" ] && [ -d "$voice_dir/.git" ]; then
-  voice_url=$(/usr/bin/git -C "$voice_dir" remote get-url origin 2>/dev/null)
+  # As TARGET_USER: this script runs as root from launchd, and git refuses a
+  # checkout owned by another user ("dubious ownership") unless SUDO_UID names
+  # the owner — an interactive `sudo` sets that, launchd does not, so the line
+  # below printed upstream_head=? in every weekly log until 2026-12-27.
+  voice_url=$(/usr/bin/sudo -u "$TARGET_USER" -H /usr/bin/git -C "$voice_dir" remote get-url origin 2>/dev/null)
   voice_head=$(/usr/bin/git ls-remote "$voice_url" HEAD 2>/dev/null | /usr/bin/cut -c1-7)
   printf "  %-10s pinned=%s  upstream_head=%s\n" voice \
     "$(printf '%s' "${VOICE_REPO_REF:-?}" | /usr/bin/cut -c1-7)" "${voice_head:-?}"
