@@ -2619,6 +2619,18 @@ ensure_python_venvs() {
   # that Content-Type matches the body — every client of ours sends
   # application/json, and a JSON body posted as form data got the same 400 on
   # 1.108.26 already). Second-venv test on :11435: gw.py + gw2.py --image all pass.
+  # 2026-12-27: 1.108.33 -> 1.108.35 (LTS patches .34/.35: guardrails on
+  # /v1/messages, SSO/JWT first sign-in matching, bundled PgBouncer, Docker base
+  # images — none of it is used here; no advisory open against .33). The reason
+  # for this round is the SECOND pin, starlette: pip only installs what a spec
+  # asks for, so the venv still carried starlette 1.2.1 from an earlier resolve
+  # (litellm[proxy] allows >=1.0.1,<2.0) — GHSA-82w8-qh3p-5jfq (high, fixed in
+  # 1.3.1: request.form() size limits ignored for urlencoded bodies = memory DoS
+  # by any unauthenticated LAN client of :11434) and GHSA-jp82-jpqv-5vv3. 1.10.0
+  # is the version the docling venv has run since 2026-12-10 and is clean in
+  # OSV; 1.11.0-1.11.2 were three releases in two days (12-18/19), not taken.
+  # Tested in a copy of the production venv (pip freeze -> same two specs) on
+  # :11435: gw.py + gw2.py --image all pass.
   # The proxy daemon loads litellm at start, so a pin bump must restart it —
   # but NOT here: a new LiteLLM can need a config key the file on disk does not
   # carry yet, and restarting now would crash-loop the gateway until
@@ -2627,7 +2639,7 @@ ensure_python_venvs() {
   local _litellm_before=""
   [ -x "$vdir/litellm/bin/pip" ] && _litellm_before=$(/usr/bin/sudo -u "$TARGET_USER" -H \
       "$vdir/litellm/bin/pip" show litellm 2>/dev/null | /usr/bin/awk '/^Version:/{print $2; exit}')
-  _ensure_venv litellm bin:litellm       'litellm[proxy]==1.108.33'
+  _ensure_venv litellm bin:litellm       'litellm[proxy]==1.108.35' 'starlette==1.10.0'
   local _litellm_after=""
   [ -x "$vdir/litellm/bin/pip" ] && _litellm_after=$(/usr/bin/sudo -u "$TARGET_USER" -H \
       "$vdir/litellm/bin/pip" show litellm 2>/dev/null | /usr/bin/awk '/^Version:/{print $2; exit}')
